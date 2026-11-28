@@ -1,8 +1,10 @@
 #include "core/CliOptions.hpp"
 #include "core/Config.hpp"
 #include "platform/Window.hpp"
+#include "renderer/VulkanCommandPool.hpp"
 #include "renderer/VulkanDevice.hpp"
 #include "renderer/VulkanDevicePlan.hpp"
+#include "renderer/VulkanFrameExecutor.hpp"
 #include "renderer/VulkanFrameSync.hpp"
 #include "renderer/VulkanGpuSelector.hpp"
 #include "renderer/VulkanInstance.hpp"
@@ -14,6 +16,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
@@ -425,6 +428,9 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanSwapchain> swapchain;
     std::optional<offroad::renderer::VulkanSwapchainImageViews> swapchainImageViews;
     std::optional<offroad::renderer::VulkanFrameSync> frameSync;
+    std::optional<offroad::renderer::VulkanCommandPool> commandPool;
+    std::optional<offroad::renderer::VulkanFrameExecutor> frameExecutor;
+    std::size_t selectedDeviceIndex = 0;
     {
         std::vector<std::string> presentWarnings;
         const auto surfaceDiags = surface->queryDeviceDiagnostics(*physicalDevices, presentWarnings);
@@ -473,10 +479,11 @@ int main(int argc, char** argv) {
         }
         printGpuSelectionDiagnostics(gpuSelection);
 
+        selectedDeviceIndex = gpuSelection.selected_device_index;
         const auto& selectedPhysicalDevice =
-            physicalDevices->devices()[gpuSelection.selected_device_index];
+            physicalDevices->devices()[selectedDeviceIndex];
         const auto& selectedSurfaceDiag =
-            surfaceDiags[gpuSelection.selected_device_index];
+            surfaceDiags[selectedDeviceIndex];
 
         const auto queueSelection = offroad::renderer::selectQueueFamilies(selectedSurfaceDiag);
         if (!queueSelection.succeeded) {
@@ -558,10 +565,225 @@ int main(int argc, char** argv) {
             return 1;
         }
         printFrameSyncDiagnostics(*frameSync);
+
+        std::string cmdError;
+        commandPool = offroad::renderer::VulkanCommandPool::create(
+            *logicalDevice,
+            *frameSync,
+            cmdError
+        );
+        if (!commandPool) {
+            std::cerr << "Error: " << cmdError << '\n';
+            return 1;
+        }
+        std::cout << "Vulkan Command Pool:\n"
+                  << "  queue_family:    " << commandPool->queueFamilyIndex() << '\n'
+                  << "  command_buffers: " << commandPool->commandBufferCount() << '\n';
+
+        std::string execError;
+        frameExecutor = offroad::renderer::VulkanFrameExecutor::create(
+            *logicalDevice,
+            execError
+        );
+        if (!frameExecutor) {
+            std::cerr << "Error: " << execError << '\n';
+            return 1;
+        }
     }
 
+    auto recreateSwapchain = [&]() -> bool {
+        auto [drawableWidth, drawableHeight] = window->drawableSize();
+        while (!window->shouldClose() &&
+               (window->isMinimized() || drawableWidth <= 0 || drawableHeight <= 0)) {
+            window->waitAndProcessEvents();
+            std::tie(drawableWidth, drawableHeight) = window->drawableSize();
+        }
+        if (window->shouldClose()) {
+            return true;
+        }
+
+        const VkResult idleRes = vkDeviceWaitIdle(logicalDevice->handle());
+        if (idleRes != VK_SUCCESS) {
+            std::cerr << "Error: vkDeviceWaitIdle failed during swapchain recreation (VkResult "
+                      << static_cast<int>(idleRes) << ").\n";
+            return false;
+        }
+
+        swapchainImageViews.reset();
+        swapchain.reset();
+
+        std::vector<std::string> presentWarnings;
+        const auto surfaceDiags = surface->queryDeviceDiagnostics(*physicalDevices, presentWarnings);
+        for (const auto& warning : presentWarnings) {
+            std::cerr << "Vulkan presentation warning: " << warning << '\n';
+        }
+        if (selectedDeviceIndex >= surfaceDiags.size()) {
+            std::cerr << "Error: selected GPU index out of range during swapchain recreation.\n";
+            return false;
+        }
+        const auto& surfDiag = surfaceDiags[selectedDeviceIndex];
+
+        offroad::renderer::SwapchainConfigRequest swapRequest;
+        swapRequest.capabilities = surfDiag.capabilities;
+        swapRequest.formats = surfDiag.formats;
+        swapRequest.present_modes = surfDiag.present_modes;
+        swapRequest.graphics_queue_family = logicalDevice->graphicsQueueFamily();
+        swapRequest.present_queue_family = logicalDevice->presentQueueFamily();
+        swapRequest.drawable_width = drawableWidth;
+        swapRequest.drawable_height = drawableHeight;
+        swapRequest.vsync = result.config.graphics.vsync;
+
+        std::string swapError;
+        std::vector<std::string> swapWarnings;
+        swapchain = offroad::renderer::VulkanSwapchain::create(
+            logicalDevice->handle(),
+            surface->handle(),
+            swapRequest,
+            swapError,
+            swapWarnings
+        );
+        for (const auto& warning : swapWarnings) {
+            std::cerr << "Vulkan swapchain warning: " << warning << '\n';
+        }
+        if (!swapchain) {
+            std::cerr << "Error: " << swapError << '\n';
+            return false;
+        }
+
+        std::string viewsError;
+        swapchainImageViews = offroad::renderer::VulkanSwapchainImageViews::create(
+            logicalDevice->handle(),
+            *swapchain,
+            viewsError
+        );
+        if (!swapchainImageViews) {
+            std::cerr << "Error: " << viewsError << '\n';
+            return false;
+        }
+
+        if (swapchain->images().size() == frameSync->swapchainImageCount()) {
+            frameSync->clearImageTracking();
+        } else {
+            std::string syncError;
+            auto replacementSync = offroad::renderer::VulkanFrameSync::create(
+                logicalDevice->handle(),
+                offroad::renderer::kDefaultFramesInFlight,
+                swapchain->images().size(),
+                syncError
+            );
+            if (!replacementSync) {
+                std::cerr << "Error: " << syncError << '\n';
+                return false;
+            }
+            *frameSync = std::move(*replacementSync);
+        }
+
+        std::cout << "Swapchain recreated: "
+                  << swapchain->extent().width << "x" << swapchain->extent().height
+                  << ", images=" << swapchain->images().size() << '\n';
+        return true;
+    };
+
+    constexpr auto kResizeDebounceDelay = std::chrono::milliseconds(150);
+    constexpr int kDebounceWaitTimeoutMs = 16;
+    bool recreatePending = false;
+    bool swapchainUsable = true;
+    auto lastObservedSize = window->drawableSize();
+    auto lastResizeEventTime = std::chrono::steady_clock::now() - kResizeDebounceDelay;
+
+    // Drain any initial window-creation events that match the initial swapchain extent.
+    window->pollEvents();
+    if (window->consumeFramebufferResized()) {
+        const auto currentSize = window->drawableSize();
+        if (currentSize != lastObservedSize) {
+            lastObservedSize = currentSize;
+            lastResizeEventTime = std::chrono::steady_clock::now();
+            recreatePending = true;
+        }
+    }
+
+    const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
     while (!window->shouldClose()) {
-        window->waitAndProcessEvents();
+        if (window->isMinimized()) {
+            window->waitAndProcessEvents();
+            continue;
+        }
+
+        if (!swapchainUsable) {
+            window->waitEventsTimeout(kDebounceWaitTimeoutMs);
+        } else {
+            window->pollEvents();
+        }
+        if (window->shouldClose()) {
+            break;
+        }
+
+        const bool resizeEvent = window->consumeFramebufferResized();
+        const auto currentSize = window->drawableSize();
+        if (currentSize.first <= 0 || currentSize.second <= 0) {
+            continue;
+        }
+
+        if (resizeEvent || currentSize != lastObservedSize) {
+            lastObservedSize = currentSize;
+            lastResizeEventTime = std::chrono::steady_clock::now();
+            recreatePending = true;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const bool debounceSettled = (now - lastResizeEventTime) >= kResizeDebounceDelay;
+        if (recreatePending && debounceSettled) {
+            recreatePending = false;
+            if (!recreateSwapchain()) {
+                return 1;
+            }
+            swapchainUsable = true;
+            lastObservedSize = window->drawableSize();
+            if (window->shouldClose()) {
+                break;
+            }
+        }
+
+        if (!swapchainUsable) {
+            continue;
+        }
+
+        std::string frameError;
+        const auto status = frameExecutor->renderFrame(
+            *swapchain,
+            *swapchainImageViews,
+            *frameSync,
+            *commandPool,
+            clearColor,
+            frameError
+        );
+
+        switch (status) {
+            case offroad::renderer::FrameStatus::Rendered:
+                break;
+            case offroad::renderer::FrameStatus::SwapchainSuboptimal:
+                recreatePending = true;
+                break;
+            case offroad::renderer::FrameStatus::SwapchainOutOfDate:
+                swapchainUsable = false;
+                recreatePending = true;
+                if (currentSize.first != static_cast<int>(swapchain->extent().width) ||
+                    currentSize.second != static_cast<int>(swapchain->extent().height)) {
+                    lastObservedSize = currentSize;
+                    lastResizeEventTime = std::chrono::steady_clock::now();
+                }
+                break;
+            case offroad::renderer::FrameStatus::DeviceLost:
+            case offroad::renderer::FrameStatus::Error:
+                std::cerr << "Frame render error: " << frameError << '\n';
+                return 1;
+        }
+    }
+
+    const VkResult shutdownIdleRes = vkDeviceWaitIdle(logicalDevice->handle());
+    if (shutdownIdleRes != VK_SUCCESS) {
+        std::cerr << "Warning: vkDeviceWaitIdle on shutdown failed (VkResult "
+                  << static_cast<int>(shutdownIdleRes) << ").\n";
     }
 
     if (!window->lastError().empty()) {

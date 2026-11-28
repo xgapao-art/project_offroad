@@ -211,6 +211,8 @@ Window::Window(Window&& other) noexcept
     : window_(std::exchange(other.window_, nullptr))
     , owns_video_subsystem_(std::exchange(other.owns_video_subsystem_, false))
     , should_close_(std::exchange(other.should_close_, false))
+    , minimized_(std::exchange(other.minimized_, false))
+    , framebuffer_resized_(std::exchange(other.framebuffer_resized_, false))
     , last_error_(std::move(other.last_error_))
     , video_driver_(std::move(other.video_driver_))
     , mode_(other.mode_)
@@ -224,6 +226,8 @@ Window& Window::operator=(Window&& other) noexcept {
         window_ = std::exchange(other.window_, nullptr);
         owns_video_subsystem_ = std::exchange(other.owns_video_subsystem_, false);
         should_close_ = std::exchange(other.should_close_, false);
+        minimized_ = std::exchange(other.minimized_, false);
+        framebuffer_resized_ = std::exchange(other.framebuffer_resized_, false);
         last_error_ = std::move(other.last_error_);
         video_driver_ = std::move(other.video_driver_);
         mode_ = other.mode_;
@@ -245,33 +249,54 @@ void Window::release() noexcept {
     }
 }
 
+void Window::processEvent(const SDL_Event& event) {
+    const SDL_WindowID windowId = window_ ? SDL_GetWindowID(window_) : 0;
+    switch (event.type) {
+        case SDL_EVENT_QUIT:
+            should_close_ = true;
+            break;
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            if (event.window.windowID == windowId) {
+                should_close_ = true;
+            }
+            break;
+        case SDL_EVENT_WINDOW_MINIMIZED:
+            if (event.window.windowID == windowId) {
+                minimized_ = true;
+            }
+            break;
+        case SDL_EVENT_WINDOW_RESTORED:
+            if (event.window.windowID == windowId) {
+                minimized_ = false;
+                framebuffer_resized_ = true;
+            }
+            break;
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            if (event.window.windowID == windowId) {
+                const auto [w, h] = drawableSize();
+                if (w > 0 && h > 0) {
+                    minimized_ = false;
+                }
+                framebuffer_resized_ = true;
+            }
+            break;
+        case SDL_EVENT_KEY_DOWN:
+            if (event.key.windowID == windowId &&
+                event.key.key == SDLK_F4 &&
+                (event.key.mod & SDL_KMOD_ALT) != 0) {
+                should_close_ = true;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 void Window::waitAndProcessEvents() {
     if (!window_ || should_close_) {
         return;
     }
-
-    const SDL_WindowID windowId = SDL_GetWindowID(window_);
-    auto handleEvent = [this, windowId](const SDL_Event& event) {
-        switch (event.type) {
-            case SDL_EVENT_QUIT:
-                should_close_ = true;
-                break;
-            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-                if (event.window.windowID == windowId) {
-                    should_close_ = true;
-                }
-                break;
-            case SDL_EVENT_KEY_DOWN:
-                if (event.key.windowID == windowId &&
-                    event.key.key == SDLK_F4 &&
-                    (event.key.mod & SDL_KMOD_ALT) != 0) {
-                    should_close_ = true;
-                }
-                break;
-            default:
-                break;
-        }
-    };
 
     SDL_Event event{};
     if (!SDL_WaitEvent(&event)) {
@@ -279,15 +304,64 @@ void Window::waitAndProcessEvents() {
         should_close_ = true;
         return;
     }
-    handleEvent(event);
+    processEvent(event);
 
     while (!should_close_ && SDL_PollEvent(&event)) {
-        handleEvent(event);
+        processEvent(event);
+    }
+}
+
+void Window::pollEvents() {
+    if (!window_ || should_close_) {
+        return;
+    }
+
+    SDL_Event event{};
+    while (!should_close_ && SDL_PollEvent(&event)) {
+        processEvent(event);
+    }
+}
+
+void Window::waitEventsTimeout(int timeoutMs) {
+    if (!window_ || should_close_) {
+        return;
+    }
+
+    SDL_Event event{};
+    if (SDL_WaitEventTimeout(&event, timeoutMs)) {
+        processEvent(event);
+        while (!should_close_ && SDL_PollEvent(&event)) {
+            processEvent(event);
+        }
     }
 }
 
 bool Window::shouldClose() const noexcept {
     return should_close_;
+}
+
+bool Window::isMinimized() const noexcept {
+    if (minimized_) {
+        return true;
+    }
+    const auto [w, h] = drawableSize();
+    return w <= 0 || h <= 0;
+}
+
+bool Window::consumeFramebufferResized() noexcept {
+    return std::exchange(framebuffer_resized_, false);
+}
+
+std::pair<int, int> Window::drawableSize() const noexcept {
+    if (!window_) {
+        return {0, 0};
+    }
+    int width = 0;
+    int height = 0;
+    if (!SDL_GetWindowSizeInPixels(window_, &width, &height)) {
+        return {0, 0};
+    }
+    return {width, height};
 }
 
 const std::string& Window::lastError() const noexcept {

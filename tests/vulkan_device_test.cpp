@@ -36,6 +36,7 @@ VulkanDevicePlanResult makeCombinedPlan() {
     plan.queue_requests = {{0, 1, {1.0f}}};
     plan.enabled_extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     plan.enabled_features = VkPhysicalDeviceFeatures{};
+    plan.enable_dynamic_rendering = true;
     return plan;
 }
 
@@ -61,6 +62,12 @@ void testPrepareCombinedDeviceCreateInfo() {
 
     const VkPhysicalDeviceFeatures zeroed{};
     CHECK(std::memcmp(prepared.create_info.pEnabledFeatures, &zeroed, sizeof(zeroed)) == 0);
+
+    CHECK(prepared.create_info.pNext == &prepared.vulkan13_features);
+    CHECK(prepared.vulkan13_features.sType ==
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    CHECK(prepared.vulkan13_features.dynamicRendering == VK_TRUE);
+    CHECK(prepared.vulkan13_features.synchronization2 == VK_FALSE);
 }
 
 void testPrepareMultiQueueDeviceCreateInfo() {

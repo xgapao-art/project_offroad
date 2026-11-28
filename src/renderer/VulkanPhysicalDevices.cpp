@@ -207,6 +207,18 @@ std::optional<VulkanPhysicalDevices> VulkanPhysicalDevices::enumerate(
         info.driver_uuid_str = formatUuid(info.driver_uuid);
         info.has_valid_device_uuid = !isZeroUuid(info.device_uuid);
 
+        if (info.api_version >= VK_API_VERSION_1_3) {
+            VkPhysicalDeviceVulkan13Features vulkan13Features{};
+            vulkan13Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+
+            VkPhysicalDeviceFeatures2 features2{};
+            features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            features2.pNext = &vulkan13Features;
+
+            vkGetPhysicalDeviceFeatures2(handle, &features2);
+            info.supports_dynamic_rendering = (vulkan13Features.dynamicRendering == VK_TRUE);
+        }
+
         std::string extError;
         if (!checkDeviceSwapchainExtension(
                 handle,

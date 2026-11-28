@@ -24,6 +24,7 @@ struct PreparedDeviceCreateInfo {
     std::vector<VkDeviceQueueCreateInfo> queue_create_infos;
     std::vector<const char*> extension_names;
     VkPhysicalDeviceFeatures enabled_features{};
+    VkPhysicalDeviceVulkan13Features vulkan13_features{};
     VkDeviceCreateInfo create_info{};
 };
 

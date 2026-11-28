@@ -180,3 +180,33 @@ add_test(
     NAME "Renderer.VulkanFrameSync"
     COMMAND vulkan_frame_sync_tests
 )
+
+add_executable(vulkan_command_pool_tests
+    vulkan_command_pool_test.cpp
+)
+
+target_link_libraries(vulkan_command_pool_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanCommandPool"
+    COMMAND vulkan_command_pool_tests
+)
+
+add_executable(vulkan_frame_executor_tests
+    vulkan_frame_executor_test.cpp
+)
+
+target_link_libraries(vulkan_frame_executor_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanFrameExecutor"
+    COMMAND vulkan_frame_executor_tests
+)

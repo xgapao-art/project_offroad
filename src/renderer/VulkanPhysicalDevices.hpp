@@ -43,6 +43,7 @@ struct PhysicalDeviceInfo {
     bool has_valid_device_uuid = false;
     DeviceExtensionSupport swapchain_extension_support = DeviceExtensionSupport::Unknown;
     VkResult swapchain_extension_query_result = VK_SUCCESS;
+    bool supports_dynamic_rendering = false;
     std::vector<QueueFamilyInfo> queue_families;
 };
 

@@ -4,9 +4,11 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct SDL_Window;
+union SDL_Event;
 
 namespace offroad::platform {
 
@@ -52,9 +54,20 @@ public:
     Window& operator=(Window&& other) noexcept;
 
     void waitAndProcessEvents();
+    void waitEventsTimeout(int timeoutMs);
+    void pollEvents();
 
     [[nodiscard]]
     bool shouldClose() const noexcept;
+
+    [[nodiscard]]
+    bool isMinimized() const noexcept;
+
+    [[nodiscard]]
+    bool consumeFramebufferResized() noexcept;
+
+    [[nodiscard]]
+    std::pair<int, int> drawableSize() const noexcept;
 
     [[nodiscard]]
     const std::string& lastError() const noexcept;
@@ -77,10 +90,13 @@ private:
     ) noexcept;
 
     void release() noexcept;
+    void processEvent(const SDL_Event& event);
 
     SDL_Window* window_ = nullptr;
     bool owns_video_subsystem_ = false;
     bool should_close_ = false;
+    bool minimized_ = false;
+    bool framebuffer_resized_ = false;
     std::string last_error_;
     std::string video_driver_;
     WindowMode mode_ = WindowMode::Windowed;

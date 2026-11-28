@@ -36,6 +36,7 @@ struct VulkanDevicePlanResult {
     std::vector<DeviceQueueRequest> queue_requests;
     std::vector<std::string> enabled_extensions;
     VkPhysicalDeviceFeatures enabled_features{};
+    bool enable_dynamic_rendering = false;
 
     std::string error_message;
 };

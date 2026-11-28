@@ -70,6 +70,7 @@ PhysicalDeviceInfo makeDevice(
     info.device_name = "Synthetic GPU";
     info.device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     info.swapchain_extension_support = swapchainSupport;
+    info.supports_dynamic_rendering = true;
     info.queue_families = {
         makeDeviceQueueFamily(0, 4, true, true, true)
     };
@@ -378,6 +379,18 @@ void testSurfacePhysicalDeviceIdentityValidation() {
     }
 }
 
+void testDynamicRenderingUnsupportedRejected() {
+    auto dev = makeDevice(1, DeviceExtensionSupport::Supported);
+    dev.supports_dynamic_rendering = false;
+    const auto surf = makeSurfaceDiagnostics(1);
+    const auto sel = selectQueueFamilies(surf);
+    CHECK(sel.succeeded);
+
+    const auto plan = buildVulkanDevicePlan(dev, surf, sel);
+    CHECK(!plan.succeeded);
+    CHECK(plan.error_message.find("dynamicRendering") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -390,6 +403,7 @@ int main() {
     testDuplicateMissingZeroAndInconsistentFamiliesRejected();
     testPresentationValidationInSurfaceDiagnostics();
     testSurfacePhysicalDeviceIdentityValidation();
+    testDynamicRenderingUnsupportedRejected();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed.\n";

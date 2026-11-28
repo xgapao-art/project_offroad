@@ -62,9 +62,15 @@ bool prepareVulkanDeviceCreateInfo(
     }
 
     out.enabled_features = plan.enabled_features;
+    out.vulkan13_features = VkPhysicalDeviceVulkan13Features{};
 
     out.create_info = VkDeviceCreateInfo{};
     out.create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    if (plan.enable_dynamic_rendering) {
+        out.vulkan13_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        out.vulkan13_features.dynamicRendering = VK_TRUE;
+        out.create_info.pNext = &out.vulkan13_features;
+    }
     out.create_info.queueCreateInfoCount =
         static_cast<std::uint32_t>(out.queue_create_infos.size());
     out.create_info.pQueueCreateInfos = out.queue_create_infos.data();

@@ -59,10 +59,14 @@ target_link_libraries(project_offroad_platform
 )
 
 add_library(project_offroad_renderer STATIC
+    src/renderer/VulkanCommandPool.cpp
+    src/renderer/VulkanCommandPool.hpp
     src/renderer/VulkanDevice.cpp
     src/renderer/VulkanDevice.hpp
     src/renderer/VulkanDevicePlan.cpp
     src/renderer/VulkanDevicePlan.hpp
+    src/renderer/VulkanFrameExecutor.cpp
+    src/renderer/VulkanFrameExecutor.hpp
     src/renderer/VulkanFrameSync.cpp
     src/renderer/VulkanFrameSync.hpp
     src/renderer/VulkanGpuSelector.cpp

@@ -60,6 +60,13 @@ VulkanDevicePlanResult buildVulkanDevicePlan(
         return plan;
     }
 
+    if (!physicalDevice.supports_dynamic_rendering) {
+        plan.error_message =
+            "Cannot build Vulkan device plan: device '" + physicalDevice.device_name +
+            "' does not support Vulkan 1.3 dynamicRendering.";
+        return plan;
+    }
+
     if (!queueSelection.succeeded) {
         plan.inconclusive = queueSelection.inconclusive;
         plan.error_message =
@@ -255,6 +262,7 @@ VulkanDevicePlanResult buildVulkanDevicePlan(
 
     plan.enabled_extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     plan.enabled_features = VkPhysicalDeviceFeatures{};
+    plan.enable_dynamic_rendering = true;
     plan.succeeded = true;
     return plan;
 }
