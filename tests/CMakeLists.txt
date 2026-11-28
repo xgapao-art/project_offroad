@@ -1,0 +1,167 @@
+add_executable(config_tests
+    config_smoke_test.cpp
+)
+
+target_link_libraries(config_tests
+    PRIVATE
+        project_offroad_core
+        project_offroad_warnings
+)
+
+set(PROJECT_OFFROAD_TEST_CASES
+    first_run
+    save_reload
+    missing_keys
+    invalid_types
+    out_of_range
+    invalid_gpu
+    malformed_backup
+    missing_default
+    filesystem_failures
+    user_config_dir
+)
+
+foreach(test_case IN LISTS PROJECT_OFFROAD_TEST_CASES)
+    add_test(
+        NAME "Config.${test_case}"
+        COMMAND config_tests
+            --default-config "${CMAKE_SOURCE_DIR}/config/default_settings.json"
+            "${test_case}"
+    )
+endforeach()
+
+add_executable(vulkan_formatting_tests
+    vulkan_formatting_test.cpp
+)
+
+target_link_libraries(vulkan_formatting_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanFormatting"
+    COMMAND vulkan_formatting_tests
+)
+
+add_executable(vulkan_surface_formatting_tests
+    vulkan_surface_formatting_test.cpp
+)
+
+target_link_libraries(vulkan_surface_formatting_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanSurfaceFormatting"
+    COMMAND vulkan_surface_formatting_tests
+)
+
+add_executable(gpu_selector_tests
+    gpu_selector_test.cpp
+)
+
+target_link_libraries(gpu_selector_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.GpuSelector"
+    COMMAND gpu_selector_tests
+)
+
+add_executable(vulkan_queue_selector_tests
+    vulkan_queue_selector_test.cpp
+)
+
+target_link_libraries(vulkan_queue_selector_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanQueueSelector"
+    COMMAND vulkan_queue_selector_tests
+)
+
+add_executable(vulkan_device_plan_tests
+    vulkan_device_plan_test.cpp
+)
+
+target_link_libraries(vulkan_device_plan_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanDevicePlan"
+    COMMAND vulkan_device_plan_tests
+)
+
+add_executable(vulkan_device_tests
+    vulkan_device_test.cpp
+)
+
+target_link_libraries(vulkan_device_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanDevice"
+    COMMAND vulkan_device_tests
+)
+
+add_executable(cli_gpu_override_tests
+    cli_gpu_override_test.cpp
+)
+
+target_link_libraries(cli_gpu_override_tests
+    PRIVATE
+        project_offroad_core
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.CliGpuOverride"
+    COMMAND cli_gpu_override_tests
+)
+
+add_executable(vulkan_swapchain_tests
+    vulkan_swapchain_test.cpp
+)
+
+target_link_libraries(vulkan_swapchain_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanSwapchain"
+    COMMAND vulkan_swapchain_tests
+)
+
+add_executable(vulkan_swapchain_image_views_tests
+    vulkan_swapchain_image_views_test.cpp
+)
+
+target_link_libraries(vulkan_swapchain_image_views_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanSwapchainImageViews"
+    COMMAND vulkan_swapchain_image_views_tests
+)

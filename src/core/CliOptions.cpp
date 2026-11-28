@@ -1,0 +1,124 @@
+#include "core/CliOptions.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <string_view>
+
+namespace offroad::core {
+
+namespace {
+
+bool isHexDigit(char ch) noexcept {
+    return std::isxdigit(static_cast<unsigned char>(ch)) != 0;
+}
+
+bool isValidNonZeroUuid(std::string_view uuid) noexcept {
+    std::string hex;
+    hex.reserve(32);
+
+    if (uuid.size() == 32) {
+        for (char ch : uuid) {
+            if (!isHexDigit(ch)) {
+                return false;
+            }
+            hex.push_back(ch);
+        }
+    } else if (uuid.size() == 36) {
+        for (std::size_t i = 0; i < uuid.size(); ++i) {
+            const char ch = uuid[i];
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (ch != '-') {
+                    return false;
+                }
+            } else {
+                if (!isHexDigit(ch)) {
+                    return false;
+                }
+                hex.push_back(ch);
+            }
+        }
+    } else {
+        return false;
+    }
+
+    return std::any_of(hex.begin(), hex.end(), [](char ch) {
+        return ch != '0';
+    });
+}
+
+} // namespace
+
+CliParseResult parseCliOptions(int argc, char const* const* argv) {
+    CliParseResult result;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+
+        if (arg == "--help" || arg == "-h") {
+            result.help_requested = true;
+            result.succeeded = true;
+            return result;
+        }
+
+        if (arg == "--config-only") {
+            result.config_only = true;
+            continue;
+        }
+
+        if (arg == "--gpu") {
+            if (result.gpu_override.specified) {
+                result.error_message = "Duplicate --gpu option.";
+                return result;
+            }
+            if (i + 1 >= argc) {
+                result.error_message =
+                    "Missing value for --gpu option (expected 'auto' or a valid GPU UUID).";
+                return result;
+            }
+
+            const std::string_view value(argv[++i]);
+            if (value == "auto") {
+                result.gpu_override.specified = true;
+                result.gpu_override.mode = GpuSelection::Automatic;
+                result.gpu_override.device_uuid.reset();
+                continue;
+            }
+
+            if (!isValidNonZeroUuid(value)) {
+                result.error_message =
+                    "Invalid --gpu value '" + std::string(value) +
+                    "': expected 'auto' or a valid non-zero GPU UUID.";
+                return result;
+            }
+
+            result.gpu_override.specified = true;
+            result.gpu_override.mode = GpuSelection::Manual;
+            result.gpu_override.device_uuid = std::string(value);
+            continue;
+        }
+
+        result.error_message =
+            "Unknown command-line argument: '" + std::string(arg) +
+            "' (use --help for usage).";
+        return result;
+    }
+
+    result.succeeded = true;
+    return result;
+}
+
+std::string formatCliUsage(const char* programName) {
+    const std::string prog = (programName && programName[0] != '\0')
+        ? std::string(programName)
+        : "project_offroad";
+
+    return "Usage: " + prog + " [options]\n"
+           "\n"
+           "Options:\n"
+           "  --gpu auto      Force automatic GPU selection for this run\n"
+           "  --gpu <UUID>    Explicitly select the GPU matching <UUID> for this run\n"
+           "  --config-only   Load configuration and exit without creating a window\n"
+           "  --help, -h      Display this help message and exit\n";
+}
+
+} // namespace offroad::core

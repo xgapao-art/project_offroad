@@ -1,0 +1,332 @@
+#include "platform/Window.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <memory>
+#include <string_view>
+#include <utility>
+
+namespace offroad::platform {
+
+namespace {
+
+constexpr const char* kWindowTitle = "Project Offroad";
+
+struct SdlVideoInitGuard {
+    bool active = false;
+
+    ~SdlVideoInitGuard() {
+        if (active) {
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        }
+    }
+
+    bool releaseOwnership() noexcept {
+        const bool wasActive = active;
+        active = false;
+        return wasActive;
+    }
+};
+
+SDL_DisplayID selectDisplay(
+    int requestedMonitor,
+    std::vector<std::string>& warnings
+) {
+    int count = 0;
+    std::unique_ptr<SDL_DisplayID[], decltype(&SDL_free)> displays(
+        SDL_GetDisplays(&count),
+        &SDL_free
+    );
+
+    if (!displays || count <= 0) {
+        warnings.emplace_back(
+            std::string("Failed to enumerate displays (") + SDL_GetError() +
+            "); falling back to primary display."
+        );
+        return SDL_GetPrimaryDisplay();
+    }
+
+    if (requestedMonitor >= 0 && requestedMonitor < count) {
+        return displays[requestedMonitor];
+    }
+
+    warnings.emplace_back(
+        "Configured monitor index " + std::to_string(requestedMonitor) +
+        " is unavailable (detected " + std::to_string(count) +
+        " display(s)); falling back to primary display."
+    );
+
+    const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    if (primary != 0) {
+        return primary;
+    }
+
+    return displays[0];
+}
+
+} // namespace
+
+const char* toString(WindowMode mode) noexcept {
+    switch (mode) {
+        case WindowMode::Windowed: return "windowed";
+        case WindowMode::Fullscreen: return "fullscreen";
+        case WindowMode::Borderless: return "borderless";
+    }
+    return "windowed";
+}
+
+std::optional<Window> Window::create(
+    const offroad::core::DisplayConfig& config,
+    std::string& error,
+    std::vector<std::string>& warnings
+) {
+    SdlVideoInitGuard videoGuard;
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        error = std::string("SDL_InitSubSystem(SDL_INIT_VIDEO) failed: ") + SDL_GetError();
+        return std::nullopt;
+    }
+    videoGuard.active = true;
+
+    WindowMode mode = WindowMode::Windowed;
+    if (config.fullscreen && config.borderless) {
+        warnings.emplace_back(
+            "Both 'fullscreen' and 'borderless' are enabled; fullscreen takes precedence."
+        );
+        mode = WindowMode::Fullscreen;
+    } else if (config.fullscreen) {
+        mode = WindowMode::Fullscreen;
+    } else if (config.borderless) {
+        mode = WindowMode::Borderless;
+    }
+
+    const SDL_DisplayID targetDisplay = selectDisplay(config.monitor, warnings);
+
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    if (props == 0) {
+        error = std::string("SDL_CreateProperties failed: ") + SDL_GetError();
+        return std::nullopt;
+    }
+
+    struct PropertiesGuard {
+        SDL_PropertiesID id = 0;
+        ~PropertiesGuard() {
+            if (id != 0) {
+                SDL_DestroyProperties(id);
+            }
+        }
+    } propsGuard{props};
+
+    auto setProperty = [&error](bool ok, const char* name) -> bool {
+        if (!ok) {
+            error = std::string("Failed to set window property '") + name + "': " + SDL_GetError();
+            return false;
+        }
+        return true;
+    };
+
+    if (!setProperty(SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, kWindowTitle),
+                     SDL_PROP_WINDOW_CREATE_TITLE_STRING) ||
+        !setProperty(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, config.width),
+                     SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER) ||
+        !setProperty(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, config.height),
+                     SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER) ||
+        !setProperty(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true),
+                     SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN) ||
+        !setProperty(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN,
+                                            mode != WindowMode::Fullscreen),
+                     SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN) ||
+        !setProperty(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN,
+                                            mode == WindowMode::Fullscreen),
+                     SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN) ||
+        !setProperty(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN,
+                                            mode == WindowMode::Borderless),
+                     SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN)) {
+        return std::nullopt;
+    }
+
+    if (mode == WindowMode::Fullscreen && targetDisplay != 0) {
+        if (!setProperty(SDL_SetNumberProperty(
+                             props,
+                             SDL_PROP_WINDOW_CREATE_X_NUMBER,
+                             static_cast<Sint64>(SDL_WINDOWPOS_CENTERED_DISPLAY(targetDisplay))),
+                         SDL_PROP_WINDOW_CREATE_X_NUMBER) ||
+            !setProperty(SDL_SetNumberProperty(
+                             props,
+                             SDL_PROP_WINDOW_CREATE_Y_NUMBER,
+                             static_cast<Sint64>(SDL_WINDOWPOS_CENTERED_DISPLAY(targetDisplay))),
+                         SDL_PROP_WINDOW_CREATE_Y_NUMBER)) {
+            return std::nullopt;
+        }
+    }
+
+    const char* rawVideoDriver = SDL_GetCurrentVideoDriver();
+    std::string videoDriver = rawVideoDriver ? rawVideoDriver : "";
+
+    if (mode == WindowMode::Borderless && videoDriver == "wayland") {
+        warnings.emplace_back(
+            "Borderless window on Wayland with SDL_WINDOW_VULKAN may remain invisible "
+            "until a Vulkan swapchain presents its first frame."
+        );
+    }
+
+    SDL_Window* rawWindow = SDL_CreateWindowWithProperties(props);
+    if (!rawWindow) {
+        error = std::string("SDL_CreateWindowWithProperties failed: ") + SDL_GetError();
+        return std::nullopt;
+    }
+
+    return Window(
+        rawWindow,
+        videoGuard.releaseOwnership(),
+        std::move(videoDriver),
+        mode,
+        config.width,
+        config.height,
+        config.monitor
+    );
+}
+
+Window::Window(
+    SDL_Window* window,
+    bool owns_video_subsystem,
+    std::string video_driver,
+    WindowMode mode,
+    int requested_width,
+    int requested_height,
+    int requested_monitor
+) noexcept
+    : window_(window)
+    , owns_video_subsystem_(owns_video_subsystem)
+    , video_driver_(std::move(video_driver))
+    , mode_(mode)
+    , requested_width_(requested_width)
+    , requested_height_(requested_height)
+    , requested_monitor_(requested_monitor) {}
+
+Window::~Window() {
+    release();
+}
+
+Window::Window(Window&& other) noexcept
+    : window_(std::exchange(other.window_, nullptr))
+    , owns_video_subsystem_(std::exchange(other.owns_video_subsystem_, false))
+    , should_close_(std::exchange(other.should_close_, false))
+    , last_error_(std::move(other.last_error_))
+    , video_driver_(std::move(other.video_driver_))
+    , mode_(other.mode_)
+    , requested_width_(other.requested_width_)
+    , requested_height_(other.requested_height_)
+    , requested_monitor_(other.requested_monitor_) {}
+
+Window& Window::operator=(Window&& other) noexcept {
+    if (this != &other) {
+        release();
+        window_ = std::exchange(other.window_, nullptr);
+        owns_video_subsystem_ = std::exchange(other.owns_video_subsystem_, false);
+        should_close_ = std::exchange(other.should_close_, false);
+        last_error_ = std::move(other.last_error_);
+        video_driver_ = std::move(other.video_driver_);
+        mode_ = other.mode_;
+        requested_width_ = other.requested_width_;
+        requested_height_ = other.requested_height_;
+        requested_monitor_ = other.requested_monitor_;
+    }
+    return *this;
+}
+
+void Window::release() noexcept {
+    if (window_) {
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+    }
+    if (owns_video_subsystem_) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        owns_video_subsystem_ = false;
+    }
+}
+
+void Window::waitAndProcessEvents() {
+    if (!window_ || should_close_) {
+        return;
+    }
+
+    const SDL_WindowID windowId = SDL_GetWindowID(window_);
+    auto handleEvent = [this, windowId](const SDL_Event& event) {
+        switch (event.type) {
+            case SDL_EVENT_QUIT:
+                should_close_ = true;
+                break;
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                if (event.window.windowID == windowId) {
+                    should_close_ = true;
+                }
+                break;
+            case SDL_EVENT_KEY_DOWN:
+                if (event.key.windowID == windowId &&
+                    event.key.key == SDLK_F4 &&
+                    (event.key.mod & SDL_KMOD_ALT) != 0) {
+                    should_close_ = true;
+                }
+                break;
+            default:
+                break;
+        }
+    };
+
+    SDL_Event event{};
+    if (!SDL_WaitEvent(&event)) {
+        last_error_ = std::string("SDL_WaitEvent failed: ") + SDL_GetError();
+        should_close_ = true;
+        return;
+    }
+    handleEvent(event);
+
+    while (!should_close_ && SDL_PollEvent(&event)) {
+        handleEvent(event);
+    }
+}
+
+bool Window::shouldClose() const noexcept {
+    return should_close_;
+}
+
+const std::string& Window::lastError() const noexcept {
+    return last_error_;
+}
+
+WindowDiagnostics Window::diagnostics() const {
+    WindowDiagnostics info;
+    info.title = kWindowTitle;
+    info.requested_width = requested_width_;
+    info.requested_height = requested_height_;
+    info.requested_monitor = requested_monitor_;
+    info.video_driver = video_driver_;
+    info.mode = mode_;
+
+    if (!window_) {
+        return info;
+    }
+
+    if (const char* title = SDL_GetWindowTitle(window_)) {
+        info.title = title;
+    }
+
+    SDL_GetWindowSize(window_, &info.actual_width, &info.actual_height);
+    SDL_GetWindowSizeInPixels(window_, &info.pixel_width, &info.pixel_height);
+
+    const SDL_DisplayID displayId = SDL_GetDisplayForWindow(window_);
+    info.display_id = static_cast<unsigned int>(displayId);
+    if (displayId != 0) {
+        if (const char* name = SDL_GetDisplayName(displayId)) {
+            info.display_name = name;
+        }
+    }
+
+    return info;
+}
+
+SDL_Window* Window::nativeHandle() const noexcept {
+    return window_;
+}
+
+} // namespace offroad::platform

@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+
+  "graphics": {
+    "gpu_selection": "automatic",
+    "preferred_gpu_uuid": "",
+    "vsync": true,
+    "validation_layers": true
+  },
+
+  "display": {
+    "width": 1600,
+    "height": 900,
+    "fullscreen": false,
+    "borderless": false,
+    "monitor": 0
+  },
+
+  "performance": {
+    "max_fps": 0
+  },
+
+  "audio": {
+    "master_volume": 1.0,
+    "music_volume": 0.8,
+    "effects_volume": 1.0
+  }
+}

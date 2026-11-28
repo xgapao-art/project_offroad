@@ -1,0 +1,30 @@
+#pragma once
+
+#include "core/Config.hpp"
+
+#include <optional>
+#include <string>
+
+namespace offroad::core {
+
+struct GpuSelectionOverride {
+    bool specified = false;
+    GpuSelection mode = GpuSelection::Automatic;
+    std::optional<std::string> device_uuid;
+};
+
+struct CliParseResult {
+    bool succeeded = false;
+    bool help_requested = false;
+    bool config_only = false;
+    GpuSelectionOverride gpu_override;
+    std::string error_message;
+};
+
+[[nodiscard]]
+CliParseResult parseCliOptions(int argc, char const* const* argv);
+
+[[nodiscard]]
+std::string formatCliUsage(const char* programName);
+
+} // namespace offroad::core

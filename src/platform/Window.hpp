@@ -1,0 +1,92 @@
+#pragma once
+
+#include "core/Config.hpp"
+
+#include <optional>
+#include <string>
+#include <vector>
+
+struct SDL_Window;
+
+namespace offroad::platform {
+
+enum class WindowMode {
+    Windowed,
+    Fullscreen,
+    Borderless
+};
+
+[[nodiscard]]
+const char* toString(WindowMode mode) noexcept;
+
+struct WindowDiagnostics {
+    std::string title;
+    int requested_width = 0;
+    int requested_height = 0;
+    int actual_width = 0;
+    int actual_height = 0;
+    int pixel_width = 0;
+    int pixel_height = 0;
+    int requested_monitor = 0;
+    unsigned int display_id = 0;
+    std::string display_name;
+    std::string video_driver;
+    WindowMode mode = WindowMode::Windowed;
+};
+
+class Window {
+public:
+    [[nodiscard]]
+    static std::optional<Window> create(
+        const offroad::core::DisplayConfig& config,
+        std::string& error,
+        std::vector<std::string>& warnings
+    );
+
+    ~Window();
+
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+
+    Window(Window&& other) noexcept;
+    Window& operator=(Window&& other) noexcept;
+
+    void waitAndProcessEvents();
+
+    [[nodiscard]]
+    bool shouldClose() const noexcept;
+
+    [[nodiscard]]
+    const std::string& lastError() const noexcept;
+
+    [[nodiscard]]
+    WindowDiagnostics diagnostics() const;
+
+    [[nodiscard]]
+    SDL_Window* nativeHandle() const noexcept;
+
+private:
+    Window(
+        SDL_Window* window,
+        bool owns_video_subsystem,
+        std::string video_driver,
+        WindowMode mode,
+        int requested_width,
+        int requested_height,
+        int requested_monitor
+    ) noexcept;
+
+    void release() noexcept;
+
+    SDL_Window* window_ = nullptr;
+    bool owns_video_subsystem_ = false;
+    bool should_close_ = false;
+    std::string last_error_;
+    std::string video_driver_;
+    WindowMode mode_ = WindowMode::Windowed;
+    int requested_width_ = 0;
+    int requested_height_ = 0;
+    int requested_monitor_ = 0;
+};
+
+} // namespace offroad::platform
