@@ -3,6 +3,7 @@
 #include "platform/Window.hpp"
 #include "renderer/VulkanDevice.hpp"
 #include "renderer/VulkanDevicePlan.hpp"
+#include "renderer/VulkanFrameSync.hpp"
 #include "renderer/VulkanGpuSelector.hpp"
 #include "renderer/VulkanInstance.hpp"
 #include "renderer/VulkanPhysicalDevices.hpp"
@@ -294,6 +295,15 @@ void printSwapchainImageViewsDiagnostics(const offroad::renderer::VulkanSwapchai
               << "  format: " << offroad::renderer::formatVkFormat(imageViews.format()) << '\n';
 }
 
+void printFrameSyncDiagnostics(const offroad::renderer::VulkanFrameSync& frameSync) {
+    std::cout << "\nVulkan Frame Sync:\n"
+              << "  created: true\n"
+              << "  frames_in_flight: " << frameSync.framesInFlight() << '\n'
+              << "  image_available_semaphores: " << frameSync.imageAvailableSemaphores().size() << '\n'
+              << "  in_flight_fences: " << frameSync.inFlightFences().size() << '\n'
+              << "  render_finished_semaphores: " << frameSync.renderFinishedSemaphores().size() << '\n';
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -414,6 +424,7 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanDevice> logicalDevice;
     std::optional<offroad::renderer::VulkanSwapchain> swapchain;
     std::optional<offroad::renderer::VulkanSwapchainImageViews> swapchainImageViews;
+    std::optional<offroad::renderer::VulkanFrameSync> frameSync;
     {
         std::vector<std::string> presentWarnings;
         const auto surfaceDiags = surface->queryDeviceDiagnostics(*physicalDevices, presentWarnings);
@@ -534,6 +545,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         printSwapchainImageViewsDiagnostics(*swapchainImageViews);
+
+        std::string syncError;
+        frameSync = offroad::renderer::VulkanFrameSync::create(
+            logicalDevice->handle(),
+            offroad::renderer::kDefaultFramesInFlight,
+            swapchain->images().size(),
+            syncError
+        );
+        if (!frameSync) {
+            std::cerr << "Error: " << syncError << '\n';
+            return 1;
+        }
+        printFrameSyncDiagnostics(*frameSync);
     }
 
     while (!window->shouldClose()) {

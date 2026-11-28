@@ -63,6 +63,8 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanDevice.hpp
     src/renderer/VulkanDevicePlan.cpp
     src/renderer/VulkanDevicePlan.hpp
+    src/renderer/VulkanFrameSync.cpp
+    src/renderer/VulkanFrameSync.hpp
     src/renderer/VulkanGpuSelector.cpp
     src/renderer/VulkanGpuSelector.hpp
     src/renderer/VulkanInstance.cpp

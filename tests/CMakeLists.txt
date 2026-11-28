@@ -165,3 +165,18 @@ add_test(
     NAME "Renderer.VulkanSwapchainImageViews"
     COMMAND vulkan_swapchain_image_views_tests
 )
+
+add_executable(vulkan_frame_sync_tests
+    vulkan_frame_sync_test.cpp
+)
+
+target_link_libraries(vulkan_frame_sync_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanFrameSync"
+    COMMAND vulkan_frame_sync_tests
+)
