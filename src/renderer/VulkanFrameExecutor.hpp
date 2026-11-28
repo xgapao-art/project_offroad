@@ -1,19 +1,36 @@
 #pragma once
 
+#include "renderer/VulkanMeshPipeline.hpp"
+
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace offroad::renderer {
 
 class VulkanCommandPool;
+class VulkanDepthImage;
 class VulkanDevice;
 class VulkanFrameSync;
 class VulkanSwapchain;
 class VulkanSwapchainImageViews;
+
+struct StaticMeshDrawCommand {
+    VkBuffer vertex_buffer = VK_NULL_HANDLE;
+    VkBuffer index_buffer = VK_NULL_HANDLE;
+    std::uint32_t index_count = 0;
+    StaticMeshPushConstants push_constants{};
+};
+
+struct StaticMeshDrawBatch {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    std::span<const StaticMeshDrawCommand> commands;
+};
 
 enum class FrameStatus {
     Rendered,
@@ -68,6 +85,52 @@ struct FrameExecutorOps {
         VkQueue,
         const VkPresentInfoKHR*
     );
+    using CmdBindPipelineFn = void (*)(
+        VkCommandBuffer,
+        VkPipelineBindPoint,
+        VkPipeline
+    );
+    using CmdSetViewportFn = void (*)(
+        VkCommandBuffer,
+        std::uint32_t,
+        std::uint32_t,
+        const VkViewport*
+    );
+    using CmdSetScissorFn = void (*)(
+        VkCommandBuffer,
+        std::uint32_t,
+        std::uint32_t,
+        const VkRect2D*
+    );
+    using CmdBindVertexBuffersFn = void (*)(
+        VkCommandBuffer,
+        std::uint32_t,
+        std::uint32_t,
+        const VkBuffer*,
+        const VkDeviceSize*
+    );
+    using CmdBindIndexBufferFn = void (*)(
+        VkCommandBuffer,
+        VkBuffer,
+        VkDeviceSize,
+        VkIndexType
+    );
+    using CmdPushConstantsFn = void (*)(
+        VkCommandBuffer,
+        VkPipelineLayout,
+        VkShaderStageFlags,
+        std::uint32_t,
+        std::uint32_t,
+        const void*
+    );
+    using CmdDrawIndexedFn = void (*)(
+        VkCommandBuffer,
+        std::uint32_t,
+        std::uint32_t,
+        std::uint32_t,
+        std::int32_t,
+        std::uint32_t
+    );
 
     AcquireNextImageFn acquire_next_image = vkAcquireNextImageKHR;
     BeginCommandBufferFn begin_command_buffer = vkBeginCommandBuffer;
@@ -77,6 +140,13 @@ struct FrameExecutorOps {
     CmdEndRenderingFn cmd_end_rendering = vkCmdEndRendering;
     QueueSubmitFn queue_submit = vkQueueSubmit;
     QueuePresentFn queue_present = vkQueuePresentKHR;
+    CmdBindPipelineFn cmd_bind_pipeline = vkCmdBindPipeline;
+    CmdSetViewportFn cmd_set_viewport = vkCmdSetViewport;
+    CmdSetScissorFn cmd_set_scissor = vkCmdSetScissor;
+    CmdBindVertexBuffersFn cmd_bind_vertex_buffers = vkCmdBindVertexBuffers;
+    CmdBindIndexBufferFn cmd_bind_index_buffer = vkCmdBindIndexBuffer;
+    CmdPushConstantsFn cmd_push_constants = vkCmdPushConstants;
+    CmdDrawIndexedFn cmd_draw_indexed = vkCmdDrawIndexed;
 };
 
 // Non-owning Vulkan 1.3 dynamic-rendering frame coordinator.
@@ -120,10 +190,38 @@ public:
 
     [[nodiscard]]
     FrameStatus renderFrame(
+        const VulkanSwapchain& swapchain,
+        const VulkanSwapchainImageViews& imageViews,
+        const VulkanDepthImage* depthImage,
+        const StaticMeshDrawBatch* drawBatch,
+        VulkanFrameSync& frameSync,
+        VulkanCommandPool& commandPool,
+        const VkClearColorValue& clearColor,
+        std::string& error
+    );
+
+    [[nodiscard]]
+    FrameStatus renderFrame(
         VkSwapchainKHR swapchain,
         VkExtent2D extent,
         const std::vector<VkImage>& images,
         const std::vector<VkImageView>& imageViews,
+        VulkanFrameSync& frameSync,
+        VulkanCommandPool& commandPool,
+        const VkClearColorValue& clearColor,
+        std::string& error
+    );
+
+    [[nodiscard]]
+    FrameStatus renderFrame(
+        VkSwapchainKHR swapchain,
+        VkExtent2D extent,
+        const std::vector<VkImage>& images,
+        const std::vector<VkImageView>& imageViews,
+        VkImage depthImage,
+        VkImageView depthImageView,
+        VkFormat depthFormat,
+        const StaticMeshDrawBatch* drawBatch,
         VulkanFrameSync& frameSync,
         VulkanCommandPool& commandPool,
         const VkClearColorValue& clearColor,

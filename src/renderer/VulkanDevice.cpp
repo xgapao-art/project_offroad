@@ -106,6 +106,7 @@ std::optional<VulkanDevice> VulkanDevice::create(
     }
 
     VulkanDevice device(rawDevice);
+    device.physical_device_ = plan.physical_device;
     device.graphics_family_ = *plan.graphics_family;
     device.present_family_ = *plan.present_family;
     device.compute_family_ = plan.compute_family;
@@ -146,6 +147,7 @@ VulkanDevice::~VulkanDevice() {
 
 VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     : device_(std::exchange(other.device_, VK_NULL_HANDLE))
+    , physical_device_(std::exchange(other.physical_device_, VK_NULL_HANDLE))
     , graphics_queue_(std::exchange(other.graphics_queue_, VK_NULL_HANDLE))
     , present_queue_(std::exchange(other.present_queue_, VK_NULL_HANDLE))
     , compute_queue_(std::exchange(other.compute_queue_, VK_NULL_HANDLE))
@@ -154,12 +156,14 @@ VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     , present_family_(other.present_family_)
     , compute_family_(other.compute_family_)
     , transfer_family_(other.transfer_family_)
-    , graphics_and_present_shared_(other.graphics_and_present_shared_) {}
+    , graphics_and_present_shared_(other.graphics_and_present_shared_)
+    , fatal_in_flight_(std::exchange(other.fatal_in_flight_, false)) {}
 
 VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept {
     if (this != &other) {
         release();
         device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+        physical_device_ = std::exchange(other.physical_device_, VK_NULL_HANDLE);
         graphics_queue_ = std::exchange(other.graphics_queue_, VK_NULL_HANDLE);
         present_queue_ = std::exchange(other.present_queue_, VK_NULL_HANDLE);
         compute_queue_ = std::exchange(other.compute_queue_, VK_NULL_HANDLE);
@@ -169,23 +173,30 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept {
         compute_family_ = other.compute_family_;
         transfer_family_ = other.transfer_family_;
         graphics_and_present_shared_ = other.graphics_and_present_shared_;
+        fatal_in_flight_ = std::exchange(other.fatal_in_flight_, false);
     }
     return *this;
 }
 
 void VulkanDevice::release() noexcept {
-    if (device_ != VK_NULL_HANDLE) {
+    if (device_ != VK_NULL_HANDLE && !fatal_in_flight_) {
         vkDestroyDevice(device_, nullptr);
-        device_ = VK_NULL_HANDLE;
     }
+    device_ = VK_NULL_HANDLE;
+    physical_device_ = VK_NULL_HANDLE;
     graphics_queue_ = VK_NULL_HANDLE;
     present_queue_ = VK_NULL_HANDLE;
     compute_queue_ = VK_NULL_HANDLE;
     transfer_queue_ = VK_NULL_HANDLE;
+    fatal_in_flight_ = false;
 }
 
 VkDevice VulkanDevice::handle() const noexcept {
     return device_;
+}
+
+VkPhysicalDevice VulkanDevice::physicalDevice() const noexcept {
+    return physical_device_;
 }
 
 VkQueue VulkanDevice::graphicsQueue() const noexcept {
@@ -222,6 +233,14 @@ std::optional<std::uint32_t> VulkanDevice::transferQueueFamily() const noexcept 
 
 bool VulkanDevice::graphicsAndPresentShared() const noexcept {
     return graphics_and_present_shared_;
+}
+
+void VulkanDevice::markSessionFatalInFlight() noexcept {
+    fatal_in_flight_ = true;
+}
+
+bool VulkanDevice::isSessionFatalInFlight() const noexcept {
+    return fatal_in_flight_;
 }
 
 } // namespace offroad::renderer

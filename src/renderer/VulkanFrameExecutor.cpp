@@ -1,6 +1,7 @@
 #include "renderer/VulkanFrameExecutor.hpp"
 
 #include "renderer/VulkanCommandPool.hpp"
+#include "renderer/VulkanDepthImage.hpp"
 #include "renderer/VulkanDevice.hpp"
 #include "renderer/VulkanFrameSync.hpp"
 #include "renderer/VulkanSwapchain.hpp"
@@ -38,7 +39,11 @@ std::optional<VulkanFrameExecutor> VulkanFrameExecutor::create(
     if (!ops.acquire_next_image || !ops.begin_command_buffer ||
         !ops.end_command_buffer || !ops.cmd_pipeline_barrier ||
         !ops.cmd_begin_rendering || !ops.cmd_end_rendering ||
-        !ops.queue_submit || !ops.queue_present) {
+        !ops.queue_submit || !ops.queue_present ||
+        !ops.cmd_bind_pipeline || !ops.cmd_set_viewport ||
+        !ops.cmd_set_scissor || !ops.cmd_bind_vertex_buffers ||
+        !ops.cmd_bind_index_buffer || !ops.cmd_push_constants ||
+        !ops.cmd_draw_indexed) {
         error = "Cannot create VulkanFrameExecutor: invalid Vulkan function pointers.";
         return std::nullopt;
     }
@@ -83,10 +88,36 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     std::string& error
 ) {
     return renderFrame(
+        swapchain,
+        imageViews,
+        nullptr,
+        nullptr,
+        frameSync,
+        commandPool,
+        clearColor,
+        error
+    );
+}
+
+FrameStatus VulkanFrameExecutor::renderFrame(
+    const VulkanSwapchain& swapchain,
+    const VulkanSwapchainImageViews& imageViews,
+    const VulkanDepthImage* depthImage,
+    const StaticMeshDrawBatch* drawBatch,
+    VulkanFrameSync& frameSync,
+    VulkanCommandPool& commandPool,
+    const VkClearColorValue& clearColor,
+    std::string& error
+) {
+    return renderFrame(
         swapchain.handle(),
         swapchain.extent(),
         swapchain.images(),
         imageViews.views(),
+        depthImage ? depthImage->image() : VK_NULL_HANDLE,
+        depthImage ? depthImage->imageView() : VK_NULL_HANDLE,
+        depthImage ? depthImage->format() : VK_FORMAT_UNDEFINED,
+        drawBatch,
         frameSync,
         commandPool,
         clearColor,
@@ -99,6 +130,36 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     VkExtent2D extent,
     const std::vector<VkImage>& images,
     const std::vector<VkImageView>& imageViews,
+    VulkanFrameSync& frameSync,
+    VulkanCommandPool& commandPool,
+    const VkClearColorValue& clearColor,
+    std::string& error
+) {
+    return renderFrame(
+        swapchain,
+        extent,
+        images,
+        imageViews,
+        VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        VK_FORMAT_UNDEFINED,
+        nullptr,
+        frameSync,
+        commandPool,
+        clearColor,
+        error
+    );
+}
+
+FrameStatus VulkanFrameExecutor::renderFrame(
+    VkSwapchainKHR swapchain,
+    VkExtent2D extent,
+    const std::vector<VkImage>& images,
+    const std::vector<VkImageView>& imageViews,
+    VkImage depthImage,
+    VkImageView depthImageView,
+    VkFormat depthFormat,
+    const StaticMeshDrawBatch* drawBatch,
     VulkanFrameSync& frameSync,
     VulkanCommandPool& commandPool,
     const VkClearColorValue& clearColor,
@@ -133,6 +194,30 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     if (commandPool.commandBufferCount() < frameSync.framesInFlight()) {
         error = "Cannot render frame: VulkanCommandPool has fewer command buffers than frames in flight.";
         return FrameStatus::Error;
+    }
+
+    const bool hasAnyDepthArg =
+        (depthImage != VK_NULL_HANDLE) || (depthImageView != VK_NULL_HANDLE);
+    const bool hasCompleteDepthArg =
+        (depthImage != VK_NULL_HANDLE) && (depthImageView != VK_NULL_HANDLE);
+    if (hasAnyDepthArg && !hasCompleteDepthArg) {
+        error = "Cannot render frame: depthImage and depthImageView must both be valid or both be null.";
+        return FrameStatus::Error;
+    }
+
+    const VkImageAspectFlags depthAspectMask =
+        hasCompleteDepthArg ? depthImageAspectMask(depthFormat) : 0;
+    if (hasCompleteDepthArg && depthAspectMask == 0) {
+        error = "Cannot render frame: invalid or unsupported depthFormat for depth attachment.";
+        return FrameStatus::Error;
+    }
+
+    if (drawBatch != nullptr && !drawBatch->commands.empty()) {
+        if (drawBatch->pipeline == VK_NULL_HANDLE ||
+            drawBatch->pipeline_layout == VK_NULL_HANDLE) {
+            error = "Cannot render frame: invalid static mesh pipeline or layout handle.";
+            return FrameStatus::Error;
+        }
     }
 
     const std::uint32_t frameIndex = frameSync.currentFrameIndex();
@@ -237,14 +322,93 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     colorAttachment.clearValue.color = clearColor;
 
+    VkRenderingAttachmentInfo depthAttachment{};
+    if (hasCompleteDepthArg) {
+        // Queue-ordered memory dependency: ensures prior frame's depth-stencil
+        // writes complete and are available before UNDEFINED -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        // and LOAD_OP_CLEAR execute on the shared depth image.
+        VkImageMemoryBarrier toDepthBarrier{};
+        toDepthBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toDepthBarrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        toDepthBarrier.dstAccessMask =
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        toDepthBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toDepthBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        toDepthBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDepthBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDepthBarrier.image = depthImage;
+        toDepthBarrier.subresourceRange.aspectMask = depthAspectMask;
+        toDepthBarrier.subresourceRange.baseMipLevel = 0;
+        toDepthBarrier.subresourceRange.levelCount = 1;
+        toDepthBarrier.subresourceRange.baseArrayLayer = 0;
+        toDepthBarrier.subresourceRange.layerCount = 1;
+
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            0,
+            0, nullptr,
+            0, nullptr,
+            1, &toDepthBarrier
+        );
+
+        depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depthAttachment.imageView = depthImageView;
+        depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depthAttachment.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
+    }
+
     VkRenderingInfo renderingInfo{};
     renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     renderingInfo.renderArea = VkRect2D{{0, 0}, extent};
     renderingInfo.layerCount = 1;
     renderingInfo.colorAttachmentCount = 1;
     renderingInfo.pColorAttachments = &colorAttachment;
+    if (hasCompleteDepthArg) {
+        renderingInfo.pDepthAttachment = &depthAttachment;
+    }
 
     ops_.cmd_begin_rendering(cmd, &renderingInfo);
+
+    if (drawBatch != nullptr && !drawBatch->commands.empty()) {
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawBatch->pipeline);
+
+        VkViewport viewport{};
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = static_cast<float>(extent.width);
+        viewport.height = static_cast<float>(extent.height);
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+        ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
+
+        VkRect2D scissor{{0, 0}, extent};
+        ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
+
+        const VkDeviceSize zeroOffset = 0;
+        for (const auto& draw : drawBatch->commands) {
+            if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
+                draw.index_count == 0) {
+                continue;
+            }
+            ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+            ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+            ops_.cmd_push_constants(
+                cmd,
+                drawBatch->pipeline_layout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(StaticMeshPushConstants),
+                &draw.push_constants
+            );
+            ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+        }
+    }
+
     ops_.cmd_end_rendering(cmd);
 
     VkImageMemoryBarrier toPresentBarrier{};

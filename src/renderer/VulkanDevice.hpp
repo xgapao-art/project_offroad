@@ -55,6 +55,9 @@ public:
     VkDevice handle() const noexcept;
 
     [[nodiscard]]
+    VkPhysicalDevice physicalDevice() const noexcept;
+
+    [[nodiscard]]
     VkQueue graphicsQueue() const noexcept;
 
     [[nodiscard]]
@@ -81,12 +84,21 @@ public:
     [[nodiscard]]
     bool graphicsAndPresentShared() const noexcept;
 
+    // Marks the logical device session as fatally wedged with unconfirmed
+    // in-flight GPU work. Disables vkDestroyDevice() in teardown so in-flight
+    // child handles are not destroyed illegally during fatal process exit.
+    void markSessionFatalInFlight() noexcept;
+
+    [[nodiscard]]
+    bool isSessionFatalInFlight() const noexcept;
+
 private:
     explicit VulkanDevice(VkDevice device) noexcept;
 
     void release() noexcept;
 
     VkDevice device_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     VkQueue present_queue_ = VK_NULL_HANDLE;
     VkQueue compute_queue_ = VK_NULL_HANDLE;
@@ -97,6 +109,7 @@ private:
     std::optional<std::uint32_t> compute_family_;
     std::optional<std::uint32_t> transfer_family_;
     bool graphics_and_present_shared_ = false;
+    bool fatal_in_flight_ = false;
 };
 
 } // namespace offroad::renderer

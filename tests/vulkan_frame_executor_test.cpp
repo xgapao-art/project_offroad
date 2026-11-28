@@ -44,9 +44,19 @@ struct FrameMockTracker {
     int barrier_calls = 0;
     int begin_rendering_calls = 0;
     int end_rendering_calls = 0;
+    int bind_pipeline_calls = 0;
+    int set_viewport_calls = 0;
+    int set_scissor_calls = 0;
+    int bind_vertex_calls = 0;
+    int bind_index_calls = 0;
+    int push_constants_calls = 0;
+    int draw_indexed_calls = 0;
     int submit_calls = 0;
     int present_calls = 0;
     int acquire_calls = 0;
+
+    std::uint32_t last_drawn_index_count = 0;
+    bool last_rendering_had_depth = false;
 
     std::vector<VkFence> waited_fences;
     std::vector<VkFence> reset_fences;
@@ -227,6 +237,7 @@ void mockCmdBeginRendering(VkCommandBuffer, const VkRenderingInfo* pRenderingInf
     auto* t = FrameMockTracker::active();
     ++t->begin_rendering_calls;
     t->last_rendering_info = *pRenderingInfo;
+    t->last_rendering_had_depth = (pRenderingInfo->pDepthAttachment != nullptr);
     if (pRenderingInfo->colorAttachmentCount > 0 && pRenderingInfo->pColorAttachments) {
         t->last_color_attachment = pRenderingInfo->pColorAttachments[0];
     }
@@ -234,6 +245,30 @@ void mockCmdBeginRendering(VkCommandBuffer, const VkRenderingInfo* pRenderingInf
 
 void mockCmdEndRendering(VkCommandBuffer) {
     ++FrameMockTracker::active()->end_rendering_calls;
+}
+
+void mockCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {
+    ++FrameMockTracker::active()->bind_pipeline_calls;
+}
+void mockCmdSetViewport(VkCommandBuffer, std::uint32_t, std::uint32_t, const VkViewport*) {
+    ++FrameMockTracker::active()->set_viewport_calls;
+}
+void mockCmdSetScissor(VkCommandBuffer, std::uint32_t, std::uint32_t, const VkRect2D*) {
+    ++FrameMockTracker::active()->set_scissor_calls;
+}
+void mockCmdBindVertexBuffers(VkCommandBuffer, std::uint32_t, std::uint32_t, const VkBuffer*, const VkDeviceSize*) {
+    ++FrameMockTracker::active()->bind_vertex_calls;
+}
+void mockCmdBindIndexBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType) {
+    ++FrameMockTracker::active()->bind_index_calls;
+}
+void mockCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*) {
+    ++FrameMockTracker::active()->push_constants_calls;
+}
+void mockCmdDrawIndexed(VkCommandBuffer, std::uint32_t indexCount, std::uint32_t, std::uint32_t, std::int32_t, std::uint32_t) {
+    auto* t = FrameMockTracker::active();
+    ++t->draw_indexed_calls;
+    t->last_drawn_index_count = indexCount;
 }
 
 VkResult mockQueueSubmit(
@@ -303,6 +338,13 @@ TestRig makeRig(std::uint32_t framesInFlight = 2, std::size_t imageCount = 3) {
     execOps.cmd_end_rendering = mockCmdEndRendering;
     execOps.queue_submit = mockQueueSubmit;
     execOps.queue_present = mockQueuePresent;
+    execOps.cmd_bind_pipeline = mockCmdBindPipeline;
+    execOps.cmd_set_viewport = mockCmdSetViewport;
+    execOps.cmd_set_scissor = mockCmdSetScissor;
+    execOps.cmd_bind_vertex_buffers = mockCmdBindVertexBuffers;
+    execOps.cmd_bind_index_buffer = mockCmdBindIndexBuffer;
+    execOps.cmd_push_constants = mockCmdPushConstants;
+    execOps.cmd_draw_indexed = mockCmdDrawIndexed;
     rig.executor = VulkanFrameExecutor::create(
         fakeDevice(1), fakeQueue(2), fakeQueue(3), error, execOps
     );
@@ -578,6 +620,72 @@ void testValidationAndRecreationBookkeeping() {
     CHECK(rig.sync->imagesInFlight()[1] == VK_NULL_HANDLE);
 }
 
+void testDepthAttachmentAndStaticMeshDrawBatch() {
+    FrameMockTracker tracker{};
+    FrameMockTracker::active() = &tracker;
+    auto rig = makeRig(2, 2);
+    std::string error;
+
+    const VkImage fakeDepthImg = reinterpret_cast<VkImage>(0x7701);
+    const VkImageView fakeDepthView = reinterpret_cast<VkImageView>(0x7702);
+    const VkPipeline fakePipe = reinterpret_cast<VkPipeline>(0x8801);
+    const VkPipelineLayout fakeLayout = reinterpret_cast<VkPipelineLayout>(0x8802);
+
+    // 1. Mismatched depth arguments must fail (never silently downgrade to clear-only)
+    CHECK(rig.executor->renderFrame(
+        rig.swapchain, rig.extent, rig.images, rig.views,
+        fakeDepthImg, VK_NULL_HANDLE, VK_FORMAT_D32_SFLOAT, nullptr,
+        *rig.sync, *rig.pool, {}, error
+    ) == FrameStatus::Error);
+    CHECK(rig.executor->renderFrame(
+        rig.swapchain, rig.extent, rig.images, rig.views,
+        VK_NULL_HANDLE, fakeDepthView, VK_FORMAT_D32_SFLOAT, nullptr,
+        *rig.sync, *rig.pool, {}, error
+    ) == FrameStatus::Error);
+    CHECK(rig.executor->renderFrame(
+        rig.swapchain, rig.extent, rig.images, rig.views,
+        fakeDepthImg, fakeDepthView, VK_FORMAT_UNDEFINED, nullptr,
+        *rig.sync, *rig.pool, {}, error
+    ) == FrameStatus::Error);
+
+    // 2. Invalid draw batch pipeline/layout fails before fence reset
+    const std::vector<StaticMeshDrawCommand> cmds = {
+        {reinterpret_cast<VkBuffer>(0x9001), reinterpret_cast<VkBuffer>(0x9002), 36, {}},
+        {reinterpret_cast<VkBuffer>(0x9003), reinterpret_cast<VkBuffer>(0x9004), 72, {}}
+    };
+    StaticMeshDrawBatch badBatch{VK_NULL_HANDLE, fakeLayout, cmds};
+    CHECK(rig.executor->renderFrame(
+        rig.swapchain, rig.extent, rig.images, rig.views,
+        fakeDepthImg, fakeDepthView, VK_FORMAT_D24_UNORM_S8_UINT, &badBatch,
+        *rig.sync, *rig.pool, {}, error
+    ) == FrameStatus::Error);
+    CHECK(tracker.reset_fence_calls == 0);
+
+    // 3. Valid depth (D24_UNORM_S8_UINT) + 2-primitive draw batch
+    StaticMeshDrawBatch goodBatch{fakePipe, fakeLayout, cmds};
+    CHECK(rig.executor->renderFrame(
+        rig.swapchain, rig.extent, rig.images, rig.views,
+        fakeDepthImg, fakeDepthView, VK_FORMAT_D24_UNORM_S8_UINT, &goodBatch,
+        *rig.sync, *rig.pool, {}, error
+    ) == FrameStatus::Rendered);
+    CHECK(tracker.last_rendering_had_depth);
+    CHECK(tracker.barriers.size() == 3); // color_to_attach, depth_to_attach, color_to_present
+    CHECK(tracker.barriers[1].image == fakeDepthImg);
+    CHECK(tracker.barriers[1].subresourceRange.aspectMask ==
+          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+    CHECK(tracker.barriers[1].srcAccessMask == VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    CHECK(tracker.barriers[1].dstAccessMask ==
+          (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT));
+    CHECK(tracker.bind_pipeline_calls == 1);
+    CHECK(tracker.set_viewport_calls == 1);
+    CHECK(tracker.set_scissor_calls == 1);
+    CHECK(tracker.bind_vertex_calls == 2);
+    CHECK(tracker.bind_index_calls == 2);
+    CHECK(tracker.push_constants_calls == 2);
+    CHECK(tracker.draw_indexed_calls == 2);
+    CHECK(tracker.last_drawn_index_count == 72);
+}
+
 } // namespace
 
 int main() {
@@ -587,6 +695,7 @@ int main() {
     testSubmitFailureInvalidatesSessionAndPreventsFenceWait();
     testRecordingFailuresOccurBeforeFenceReset();
     testValidationAndRecreationBookkeeping();
+    testDepthAttachmentAndStaticMeshDrawBatch();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

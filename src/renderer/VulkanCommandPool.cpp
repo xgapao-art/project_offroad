@@ -109,7 +109,8 @@ VulkanCommandPool::VulkanCommandPool(VulkanCommandPool&& other) noexcept
     , queue_family_index_(std::exchange(other.queue_family_index_, 0))
     , pool_(std::exchange(other.pool_, VK_NULL_HANDLE))
     , ops_(other.ops_)
-    , command_buffers_(std::move(other.command_buffers_)) {
+    , command_buffers_(std::move(other.command_buffers_))
+    , fatal_in_flight_(std::exchange(other.fatal_in_flight_, false)) {
     other.command_buffers_.clear();
 }
 
@@ -121,6 +122,7 @@ VulkanCommandPool& VulkanCommandPool::operator=(VulkanCommandPool&& other) noexc
         pool_ = std::exchange(other.pool_, VK_NULL_HANDLE);
         ops_ = other.ops_;
         command_buffers_ = std::move(other.command_buffers_);
+        fatal_in_flight_ = std::exchange(other.fatal_in_flight_, false);
         other.command_buffers_.clear();
     }
     return *this;
@@ -157,6 +159,11 @@ bool VulkanCommandPool::resetCommandBuffer(
     std::uint32_t frameIndex,
     std::string& error
 ) {
+    if (fatal_in_flight_) {
+        error = "Cannot reset command buffer: Vulkan session is marked fatal in-flight.";
+        return false;
+    }
+
     if (device_ == VK_NULL_HANDLE || pool_ == VK_NULL_HANDLE) {
         error = "Cannot reset command buffer: VulkanCommandPool is not initialized.";
         return false;
@@ -192,14 +199,24 @@ bool VulkanCommandPool::resetCommandBuffer(
     return true;
 }
 
+void VulkanCommandPool::markSessionFatalInFlight() noexcept {
+    fatal_in_flight_ = true;
+}
+
+bool VulkanCommandPool::isSessionFatalInFlight() const noexcept {
+    return fatal_in_flight_;
+}
+
 void VulkanCommandPool::release() noexcept {
-    if (device_ != VK_NULL_HANDLE && pool_ != VK_NULL_HANDLE && ops_.destroy_command_pool) {
+    if (device_ != VK_NULL_HANDLE && pool_ != VK_NULL_HANDLE &&
+        ops_.destroy_command_pool && !fatal_in_flight_) {
         ops_.destroy_command_pool(device_, pool_, nullptr);
     }
     command_buffers_.clear();
     pool_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;
     queue_family_index_ = 0;
+    fatal_in_flight_ = false;
 }
 
 } // namespace offroad::renderer

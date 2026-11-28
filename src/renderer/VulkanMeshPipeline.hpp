@@ -1,0 +1,133 @@
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+
+namespace offroad::renderer {
+
+struct StaticMeshVertexLayout {
+    std::uint32_t stride = 64; // Matches offroad::assets::AssetVertex
+    std::uint32_t position_offset = 0;
+    std::uint32_t normal_offset = 12;
+};
+
+struct StaticMeshPushConstants {
+    float mvp[16]{};
+    float base_color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+};
+
+static_assert(sizeof(StaticMeshPushConstants) == 80);
+
+struct StaticMeshPipelineConfig {
+    VkFormat color_format = VK_FORMAT_UNDEFINED;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    StaticMeshVertexLayout vertex_layout{};
+    bool enable_depth_test = true;
+};
+
+struct MeshPipelineOps {
+    using CreateShaderModuleFn = VkResult (*)(
+        VkDevice,
+        const VkShaderModuleCreateInfo*,
+        const VkAllocationCallbacks*,
+        VkShaderModule*
+    );
+    using DestroyShaderModuleFn = void (*)(
+        VkDevice,
+        VkShaderModule,
+        const VkAllocationCallbacks*
+    );
+    using CreatePipelineLayoutFn = VkResult (*)(
+        VkDevice,
+        const VkPipelineLayoutCreateInfo*,
+        const VkAllocationCallbacks*,
+        VkPipelineLayout*
+    );
+    using DestroyPipelineLayoutFn = void (*)(
+        VkDevice,
+        VkPipelineLayout,
+        const VkAllocationCallbacks*
+    );
+    using CreateGraphicsPipelinesFn = VkResult (*)(
+        VkDevice,
+        VkPipelineCache,
+        std::uint32_t,
+        const VkGraphicsPipelineCreateInfo*,
+        const VkAllocationCallbacks*,
+        VkPipeline*
+    );
+    using DestroyPipelineFn = void (*)(
+        VkDevice,
+        VkPipeline,
+        const VkAllocationCallbacks*
+    );
+
+    CreateShaderModuleFn create_shader_module = vkCreateShaderModule;
+    DestroyShaderModuleFn destroy_shader_module = vkDestroyShaderModule;
+    CreatePipelineLayoutFn create_pipeline_layout = vkCreatePipelineLayout;
+    DestroyPipelineLayoutFn destroy_pipeline_layout = vkDestroyPipelineLayout;
+    CreateGraphicsPipelinesFn create_graphics_pipelines = vkCreateGraphicsPipelines;
+    DestroyPipelineFn destroy_pipeline = vkDestroyPipeline;
+};
+
+class VulkanMeshPipeline {
+public:
+    [[nodiscard]]
+    static std::optional<VulkanMeshPipeline> create(
+        VkDevice device,
+        std::span<const std::uint8_t> vertexSpirv,
+        std::span<const std::uint8_t> fragmentSpirv,
+        const StaticMeshPipelineConfig& config,
+        std::string& error,
+        MeshPipelineOps ops = {}
+    );
+
+    [[nodiscard]]
+    static std::optional<VulkanMeshPipeline> createFromFiles(
+        VkDevice device,
+        const std::filesystem::path& vertexSpirvPath,
+        const std::filesystem::path& fragmentSpirvPath,
+        const StaticMeshPipelineConfig& config,
+        std::string& error,
+        MeshPipelineOps ops = {}
+    );
+
+    ~VulkanMeshPipeline();
+
+    VulkanMeshPipeline(const VulkanMeshPipeline&) = delete;
+    VulkanMeshPipeline& operator=(const VulkanMeshPipeline&) = delete;
+
+    VulkanMeshPipeline(VulkanMeshPipeline&& other) noexcept;
+    VulkanMeshPipeline& operator=(VulkanMeshPipeline&& other) noexcept;
+
+    [[nodiscard]]
+    VkPipeline handle() const noexcept;
+
+    [[nodiscard]]
+    VkPipelineLayout layout() const noexcept;
+
+    [[nodiscard]]
+    VkDevice device() const noexcept;
+
+private:
+    VulkanMeshPipeline(
+        VkDevice device,
+        VkPipelineLayout layout,
+        VkPipeline pipeline,
+        MeshPipelineOps ops
+    ) noexcept;
+
+    void release() noexcept;
+
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkPipelineLayout layout_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    MeshPipelineOps ops_{};
+};
+
+} // namespace offroad::renderer

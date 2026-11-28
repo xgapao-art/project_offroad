@@ -100,6 +100,14 @@ public:
         std::string& error
     );
 
+    // Marks the command pool session as fatally wedged with unconfirmed
+    // in-flight GPU work. Disables vkDestroyCommandPool() in teardown and
+    // rejects subsequent command-buffer resets.
+    void markSessionFatalInFlight() noexcept;
+
+    [[nodiscard]]
+    bool isSessionFatalInFlight() const noexcept;
+
 private:
     VulkanCommandPool(
         VkDevice device,
@@ -115,6 +123,7 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     CommandPoolOps ops_{};
     std::vector<VkCommandBuffer> command_buffers_;
+    bool fatal_in_flight_ = false;
 };
 
 } // namespace offroad::renderer
