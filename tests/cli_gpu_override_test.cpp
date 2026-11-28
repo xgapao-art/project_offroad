@@ -177,6 +177,29 @@ void testCliParsing() {
         CHECK(!res.succeeded);
         CHECK(res.error_message.find("Duplicate") != std::string::npos);
     }
+
+    // 9. --asset valid path
+    {
+        const char* argv[] = {"project_offroad", "--asset", "assets/vegetation/tree_conifer_lowpoly.glb"};
+        const auto res = parseCliOptions(3, argv);
+        CHECK(res.succeeded);
+        CHECK(res.asset_path.has_value());
+        CHECK(*res.asset_path == std::filesystem::path("assets/vegetation/tree_conifer_lowpoly.glb"));
+    }
+
+    // 10. --asset missing value, empty value, and duplicate
+    {
+        const char* argvMissing[] = {"project_offroad", "--asset"};
+        CHECK(!parseCliOptions(2, argvMissing).succeeded);
+
+        const char* argvEmpty[] = {"project_offroad", "--asset", ""};
+        CHECK(!parseCliOptions(3, argvEmpty).succeeded);
+
+        const char* argvDup[] = {"project_offroad", "--asset", "a.glb", "--asset", "b.glb"};
+        const auto resDup = parseCliOptions(5, argvDup);
+        CHECK(!resDup.succeeded);
+        CHECK(resDup.error_message.find("Duplicate") != std::string::npos);
+    }
 }
 
 void testCliOverrideSelectionBehavior() {

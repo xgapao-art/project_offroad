@@ -210,3 +210,94 @@ add_test(
     NAME "Renderer.VulkanFrameExecutor"
     COMMAND vulkan_frame_executor_tests
 )
+
+add_executable(glb_loader_tests
+    glb_loader_test.cpp
+)
+
+target_link_libraries(glb_loader_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Assets.GlbLoader"
+    COMMAND glb_loader_tests
+)
+
+add_executable(asset_report_tests
+    asset_report_test.cpp
+)
+
+target_link_libraries(asset_report_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Assets.AssetReport"
+    COMMAND asset_report_tests
+)
+
+add_executable(vulkan_buffer_tests
+    vulkan_buffer_test.cpp
+)
+
+target_link_libraries(vulkan_buffer_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanBuffer"
+    COMMAND vulkan_buffer_tests
+)
+
+add_executable(vulkan_depth_image_tests
+    vulkan_depth_image_test.cpp
+)
+
+target_link_libraries(vulkan_depth_image_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanDepthImage"
+    COMMAND vulkan_depth_image_tests
+)
+
+add_executable(vulkan_mesh_pipeline_tests
+    vulkan_mesh_pipeline_test.cpp
+)
+
+target_link_libraries(vulkan_mesh_pipeline_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanMeshPipeline"
+    COMMAND vulkan_mesh_pipeline_tests
+)
+
+add_executable(static_mesh_math_tests
+    static_mesh_math_test.cpp
+)
+
+target_link_libraries(static_mesh_math_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.StaticMeshMath"
+    COMMAND static_mesh_math_tests
+)

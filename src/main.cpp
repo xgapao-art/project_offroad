@@ -1,13 +1,19 @@
+#include "assets/AssetModel.hpp"
+#include "assets/GlbLoader.hpp"
 #include "core/CliOptions.hpp"
 #include "core/Config.hpp"
 #include "platform/Window.hpp"
+#include "renderer/StaticMeshMath.hpp"
+#include "renderer/VulkanBuffer.hpp"
 #include "renderer/VulkanCommandPool.hpp"
+#include "renderer/VulkanDepthImage.hpp"
 #include "renderer/VulkanDevice.hpp"
 #include "renderer/VulkanDevicePlan.hpp"
 #include "renderer/VulkanFrameExecutor.hpp"
 #include "renderer/VulkanFrameSync.hpp"
 #include "renderer/VulkanGpuSelector.hpp"
 #include "renderer/VulkanInstance.hpp"
+#include "renderer/VulkanMeshPipeline.hpp"
 #include "renderer/VulkanPhysicalDevices.hpp"
 #include "renderer/VulkanQueueSelector.hpp"
 #include "renderer/VulkanSurface.hpp"
@@ -16,22 +22,195 @@
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 
-std::filesystem::path resolveDefaultConfigPath() {
+std::filesystem::path resolveBaseRelativePath(const std::filesystem::path& relative) {
     if (const char* basePath = SDL_GetBasePath()) {
-        return std::filesystem::path(basePath) / "config" / "default_settings.json";
+        return std::filesystem::path(basePath) / relative;
     }
-    return std::filesystem::path("config") / "default_settings.json";
+    return relative;
+}
+
+std::filesystem::path resolveDefaultConfigPath() {
+    return resolveBaseRelativePath(std::filesystem::path("config") / "default_settings.json");
+}
+
+std::filesystem::path resolveDefaultAssetPath() {
+    return resolveBaseRelativePath(
+        std::filesystem::path("assets") / "vegetation" / "tree_conifer_lowpoly.glb"
+    );
+}
+
+std::filesystem::path resolveShaderPath(const char* filename) {
+    return resolveBaseRelativePath(std::filesystem::path("shaders") / filename);
+}
+
+struct UploadedPrimitive {
+    offroad::renderer::VulkanBuffer vertex_buffer;
+    offroad::renderer::VulkanBuffer index_buffer;
+    std::uint32_t index_count = 0;
+    std::array<float, 4> base_color{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 16> model_matrix{};
+};
+
+[[noreturn]] void terminateFatalInFlight(const std::string& message) {
+    std::cerr << "Fatal Vulkan in-flight synchronization failure: " << message << '\n' << std::flush;
+    std::cout << std::flush;
+    std::_Exit(EXIT_FAILURE);
+}
+
+bool uploadPrimitive(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    const offroad::assets::Asset& asset,
+    const offroad::assets::AssetPrimitive& primitive,
+    const std::array<float, 16>& modelMatrix,
+    std::vector<UploadedPrimitive>& outPrimitives,
+    std::string& error
+) {
+    if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
+        primitive.vertices.empty() || primitive.indices.empty()) {
+        return true;
+    }
+
+    const auto vertexBytes = std::as_bytes(std::span{primitive.vertices});
+    auto vertexUpload = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+        device,
+        commandPool,
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
+            vertexBytes.size()
+        )
+    );
+    if (vertexUpload.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
+        terminateFatalInFlight(vertexUpload.error);
+    }
+    if (vertexUpload.status != offroad::renderer::BufferUploadStatus::Succeeded || !vertexUpload.buffer) {
+        error = "Vertex buffer upload failed: " + vertexUpload.error;
+        return false;
+    }
+
+    const auto indexBytes = std::as_bytes(std::span{primitive.indices});
+    auto indexUpload = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+        device,
+        commandPool,
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(indexBytes.data()),
+            indexBytes.size()
+        )
+    );
+    if (indexUpload.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
+        terminateFatalInFlight(indexUpload.error);
+    }
+    if (indexUpload.status != offroad::renderer::BufferUploadStatus::Succeeded || !indexUpload.buffer) {
+        error = "Index buffer upload failed: " + indexUpload.error;
+        return false;
+    }
+
+    std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
+    if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
+        const auto& mat = asset.materials[*primitive.material_index];
+        std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), baseColor.begin());
+    }
+
+    outPrimitives.push_back(UploadedPrimitive{
+        std::move(*vertexUpload.buffer),
+        std::move(*indexUpload.buffer),
+        static_cast<std::uint32_t>(primitive.indices.size()),
+        baseColor,
+        modelMatrix
+    });
+    return true;
+}
+
+bool uploadNodeRecursive(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    const offroad::assets::Asset& asset,
+    std::size_t nodeIndex,
+    const std::array<float, 16>& parentModel,
+    std::vector<UploadedPrimitive>& outPrimitives,
+    std::string& error
+) {
+    if (nodeIndex >= asset.nodes.size()) {
+        return true;
+    }
+    const auto& node = asset.nodes[nodeIndex];
+    const auto worldModel = offroad::renderer::mulMat4(
+        parentModel,
+        offroad::assets::toLocalMatrix(node.transform)
+    );
+
+    if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
+        const auto& mesh = asset.meshes[*node.mesh_index];
+        for (const auto& primitive : mesh.primitives) {
+            if (!uploadPrimitive(device, commandPool, asset, primitive, worldModel, outPrimitives, error)) {
+                return false;
+            }
+        }
+    }
+
+    for (std::size_t childIdx : node.children) {
+        if (!uploadNodeRecursive(device, commandPool, asset, childIdx, worldModel, outPrimitives, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool uploadAssetToGpu(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    const offroad::assets::Asset& asset,
+    std::vector<UploadedPrimitive>& outPrimitives,
+    std::string& error
+) {
+    const std::array<float, 16> identity{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+
+    if (!asset.root_nodes.empty()) {
+        for (std::size_t rootIdx : asset.root_nodes) {
+            if (!uploadNodeRecursive(device, commandPool, asset, rootIdx, identity, outPrimitives, error)) {
+                return false;
+            }
+        }
+    } else if (!asset.nodes.empty()) {
+        if (!uploadNodeRecursive(device, commandPool, asset, 0, identity, outPrimitives, error)) {
+            return false;
+        }
+    } else {
+        for (const auto& mesh : asset.meshes) {
+            for (const auto& primitive : mesh.primitives) {
+                if (!uploadPrimitive(device, commandPool, asset, primitive, identity, outPrimitives, error)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (outPrimitives.empty()) {
+        error = "Asset contains no renderable triangle primitives.";
+        return false;
+    }
+    return true;
 }
 
 std::filesystem::path resolveUserConfigPath(std::string& error) {
@@ -430,6 +609,11 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanFrameSync> frameSync;
     std::optional<offroad::renderer::VulkanCommandPool> commandPool;
     std::optional<offroad::renderer::VulkanFrameExecutor> frameExecutor;
+    std::optional<offroad::renderer::VulkanDepthImage> depthImage;
+    std::optional<offroad::renderer::VulkanMeshPipeline> meshPipeline;
+    std::vector<UploadedPrimitive> uploadedPrimitives;
+    const auto vertShaderPath = resolveShaderPath("static_mesh.vert.spv");
+    const auto fragShaderPath = resolveShaderPath("static_mesh.frag.spv");
     std::size_t selectedDeviceIndex = 0;
     {
         std::vector<std::string> presentWarnings;
@@ -589,6 +773,59 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << execError << '\n';
             return 1;
         }
+
+        std::string depthError;
+        depthImage = offroad::renderer::VulkanDepthImage::create(
+            *logicalDevice,
+            *swapchain,
+            depthError
+        );
+        if (!depthImage) {
+            std::cerr << "Error: " << depthError << '\n';
+            return 1;
+        }
+
+        offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
+        pipelineConfig.color_format = swapchain->imageFormat();
+        pipelineConfig.depth_format = depthImage->format();
+        pipelineConfig.enable_depth_test = true;
+
+        std::string pipelineError;
+        meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+            logicalDevice->handle(),
+            vertShaderPath,
+            fragShaderPath,
+            pipelineConfig,
+            pipelineError
+        );
+        if (!meshPipeline) {
+            std::cerr << "Error: " << pipelineError << '\n';
+            return 1;
+        }
+
+        const auto assetPath = cli.asset_path.has_value()
+            ? *cli.asset_path
+            : resolveDefaultAssetPath();
+        std::cout << "Loading asset: " << assetPath << '\n';
+
+        std::string assetError;
+        const auto loadedAsset = offroad::assets::loadAssetFromFile(assetPath, assetError);
+        if (!loadedAsset) {
+            std::cerr << "Error loading asset '" << assetPath << "': " << assetError << '\n';
+            return 1;
+        }
+
+        std::string uploadError;
+        if (!uploadAssetToGpu(
+                *logicalDevice,
+                *commandPool,
+                *loadedAsset,
+                uploadedPrimitives,
+                uploadError)) {
+            std::cerr << "Error uploading asset '" << assetPath << "': " << uploadError << '\n';
+            return 1;
+        }
+        std::cout << "Uploaded " << uploadedPrimitives.size() << " primitive(s) to GPU.\n";
     }
 
     auto recreateSwapchain = [&]() -> bool {
@@ -602,6 +839,9 @@ int main(int argc, char** argv) {
             return true;
         }
 
+        const VkFormat oldColorFormat = swapchain->imageFormat();
+        const VkFormat oldDepthFormat = depthImage->format();
+
         const VkResult idleRes = vkDeviceWaitIdle(logicalDevice->handle());
         if (idleRes != VK_SUCCESS) {
             std::cerr << "Error: vkDeviceWaitIdle failed during swapchain recreation (VkResult "
@@ -609,6 +849,7 @@ int main(int argc, char** argv) {
             return false;
         }
 
+        depthImage.reset();
         swapchainImageViews.reset();
         swapchain.reset();
 
@@ -659,6 +900,39 @@ int main(int argc, char** argv) {
         if (!swapchainImageViews) {
             std::cerr << "Error: " << viewsError << '\n';
             return false;
+        }
+
+        std::string depthError;
+        depthImage = offroad::renderer::VulkanDepthImage::create(
+            *logicalDevice,
+            *swapchain,
+            depthError
+        );
+        if (!depthImage) {
+            std::cerr << "Error: " << depthError << '\n';
+            return false;
+        }
+
+        if (swapchain->imageFormat() != oldColorFormat || depthImage->format() != oldDepthFormat) {
+            meshPipeline.reset();
+
+            offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
+            pipelineConfig.color_format = swapchain->imageFormat();
+            pipelineConfig.depth_format = depthImage->format();
+            pipelineConfig.enable_depth_test = true;
+
+            std::string pipelineError;
+            meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+                logicalDevice->handle(),
+                vertShaderPath,
+                fragShaderPath,
+                pipelineConfig,
+                pipelineError
+            );
+            if (!meshPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
         }
 
         if (swapchain->images().size() == frameSync->swapchainImageCount()) {
@@ -748,10 +1022,44 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        const auto extent = swapchain->extent();
+        const float aspect = (extent.height > 0)
+            ? (static_cast<float>(extent.width) / static_cast<float>(extent.height))
+            : 1.0f;
+        constexpr float kFov45Radians = 45.0f * (3.14159265358979323846f / 180.0f);
+        const auto view = offroad::renderer::lookAt(
+            {2.5f, 2.5f, 6.0f},
+            {0.0f, 2.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f}
+        );
+        const auto proj = offroad::renderer::perspectiveVulkan(kFov45Radians, aspect, 0.1f, 50.0f);
+        const auto viewProj = offroad::renderer::mulMat4(proj, view);
+
+        std::vector<offroad::renderer::StaticMeshDrawCommand> drawCommands;
+        drawCommands.reserve(uploadedPrimitives.size());
+        for (const auto& prim : uploadedPrimitives) {
+            const auto mvp = offroad::renderer::mulMat4(viewProj, prim.model_matrix);
+            offroad::renderer::StaticMeshDrawCommand cmd;
+            cmd.vertex_buffer = prim.vertex_buffer.handle();
+            cmd.index_buffer = prim.index_buffer.handle();
+            cmd.index_count = prim.index_count;
+            std::memcpy(cmd.push_constants.mvp, mvp.data(), sizeof(cmd.push_constants.mvp));
+            std::memcpy(cmd.push_constants.base_color, prim.base_color.data(), sizeof(cmd.push_constants.base_color));
+            drawCommands.push_back(cmd);
+        }
+
+        const offroad::renderer::StaticMeshDrawBatch drawBatch{
+            meshPipeline->handle(),
+            meshPipeline->layout(),
+            drawCommands
+        };
+
         std::string frameError;
         const auto status = frameExecutor->renderFrame(
             *swapchain,
             *swapchainImageViews,
+            &*depthImage,
+            &drawBatch,
             *frameSync,
             *commandPool,
             clearColor,

@@ -9,6 +9,49 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(SDL3 REQUIRED CONFIG)
 find_package(Vulkan REQUIRED)
 find_package(nlohmann_json 3.11 REQUIRED)
+find_program(GLSLC_EXECUTABLE glslc REQUIRED)
+
+include(FetchContent)
+
+find_package(simdjson 5.2.0 EXACT CONFIG QUIET)
+if(NOT simdjson_FOUND)
+    set(SIMDJSON_ENABLE_DEVELOPER_MODE OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        simdjson
+        GIT_REPOSITORY https://github.com/simdjson/simdjson.git
+        GIT_TAG        v5.2.0
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(simdjson)
+endif()
+
+find_package(fastgltf 1.0.1 EXACT CONFIG QUIET)
+if(NOT fastgltf_FOUND)
+    set(FASTGLTF_DOWNLOAD_SIMDJSON OFF CACHE BOOL "" FORCE)
+    set(FASTGLTF_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(FASTGLTF_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+    set(FASTGLTF_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(FASTGLTF_ENABLE_DOCS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        fastgltf
+        GIT_REPOSITORY https://github.com/spnda/fastgltf.git
+        GIT_TAG        v1.0.1
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(fastgltf)
+endif()
+
+if(TARGET fastgltf)
+    get_target_property(FASTGLTF_INCLUDES fastgltf INTERFACE_INCLUDE_DIRECTORIES)
+    if(FASTGLTF_INCLUDES)
+        set_target_properties(fastgltf PROPERTIES
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${FASTGLTF_INCLUDES}"
+        )
+    endif()
+    target_compile_options(fastgltf PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wno-undef>
+    )
+endif()
 
 add_library(project_offroad_warnings INTERFACE)
 target_compile_options(project_offroad_warnings
@@ -40,6 +83,26 @@ target_link_libraries(project_offroad_core
         project_offroad_warnings
 )
 
+add_library(project_offroad_assets STATIC
+    src/assets/AssetModel.cpp
+    src/assets/AssetModel.hpp
+    src/assets/AssetReport.cpp
+    src/assets/AssetReport.hpp
+    src/assets/GlbLoader.cpp
+    src/assets/GlbLoader.hpp
+)
+
+target_include_directories(project_offroad_assets
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(project_offroad_assets
+    PRIVATE
+        fastgltf::fastgltf
+        project_offroad_warnings
+)
+
 add_library(project_offroad_platform STATIC
     src/platform/Window.cpp
     src/platform/Window.hpp
@@ -59,8 +122,14 @@ target_link_libraries(project_offroad_platform
 )
 
 add_library(project_offroad_renderer STATIC
+    src/renderer/StaticMeshMath.cpp
+    src/renderer/StaticMeshMath.hpp
+    src/renderer/VulkanBuffer.cpp
+    src/renderer/VulkanBuffer.hpp
     src/renderer/VulkanCommandPool.cpp
     src/renderer/VulkanCommandPool.hpp
+    src/renderer/VulkanDepthImage.cpp
+    src/renderer/VulkanDepthImage.hpp
     src/renderer/VulkanDevice.cpp
     src/renderer/VulkanDevice.hpp
     src/renderer/VulkanDevicePlan.cpp
@@ -73,6 +142,8 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanGpuSelector.hpp
     src/renderer/VulkanInstance.cpp
     src/renderer/VulkanInstance.hpp
+    src/renderer/VulkanMeshPipeline.cpp
+    src/renderer/VulkanMeshPipeline.hpp
     src/renderer/VulkanPhysicalDevices.cpp
     src/renderer/VulkanPhysicalDevices.hpp
     src/renderer/VulkanQueueSelector.cpp
@@ -103,14 +174,49 @@ add_executable(project_offroad
     src/main.cpp
 )
 
+add_executable(offroad_asset_inspect
+    tools/asset_inspect_main.cpp
+)
+
+target_link_libraries(offroad_asset_inspect
+    PRIVATE
+        project_offroad_assets
+        project_offroad_warnings
+)
+
 target_link_libraries(project_offroad
     PRIVATE
+        project_offroad_assets
         project_offroad_core
         project_offroad_platform
         project_offroad_renderer
         project_offroad_warnings
         SDL3::SDL3
 )
+
+set(PROJECT_OFFROAD_SHADER_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/static_mesh.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/static_mesh.frag"
+)
+set(PROJECT_OFFROAD_SHADER_OUTPUTS)
+foreach(SHADER_SRC IN LISTS PROJECT_OFFROAD_SHADER_SOURCES)
+    get_filename_component(SHADER_NAME "${SHADER_SRC}" NAME)
+    set(SHADER_SPV "${CMAKE_CURRENT_BINARY_DIR}/shaders/${SHADER_NAME}.spv")
+    add_custom_command(
+        OUTPUT "${SHADER_SPV}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        COMMAND "${GLSLC_EXECUTABLE}" "${SHADER_SRC}" -o "${SHADER_SPV}"
+        DEPENDS "${SHADER_SRC}"
+        COMMENT "Compiling GLSL shader ${SHADER_NAME} to SPIR-V"
+        VERBATIM
+    )
+    list(APPEND PROJECT_OFFROAD_SHADER_OUTPUTS "${SHADER_SPV}")
+endforeach()
+
+add_custom_target(project_offroad_shaders ALL
+    DEPENDS ${PROJECT_OFFROAD_SHADER_OUTPUTS}
+)
+add_dependencies(project_offroad project_offroad_shaders)
 
 add_custom_command(
     TARGET project_offroad
@@ -120,7 +226,17 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/config/default_settings.json"
         "$<TARGET_FILE_DIR:project_offroad>/config/default_settings.json"
-    COMMENT "Staging default configuration alongside executable"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:project_offroad>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PROJECT_OFFROAD_SHADER_OUTPUTS}
+        "$<TARGET_FILE_DIR:project_offroad>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:project_offroad>/assets/vegetation"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/tree_conifer_lowpoly.glb"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/vegetation/tree_conifer_lowpoly.glb"
+    COMMENT "Staging default configuration, shaders, and assets alongside executable"
 )
 
 include(CTest)

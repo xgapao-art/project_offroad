@@ -97,6 +97,24 @@ CliParseResult parseCliOptions(int argc, char const* const* argv) {
             continue;
         }
 
+        if (arg == "--asset") {
+            if (result.asset_path.has_value()) {
+                result.error_message = "Duplicate --asset option.";
+                return result;
+            }
+            if (i + 1 >= argc) {
+                result.error_message = "Missing value for --asset option.";
+                return result;
+            }
+            const std::string_view value(argv[++i]);
+            if (value.empty()) {
+                result.error_message = "Empty path for --asset option.";
+                return result;
+            }
+            result.asset_path = std::filesystem::path(value);
+            continue;
+        }
+
         result.error_message =
             "Unknown command-line argument: '" + std::string(arg) +
             "' (use --help for usage).";
@@ -117,6 +135,7 @@ std::string formatCliUsage(const char* programName) {
            "Options:\n"
            "  --gpu auto      Force automatic GPU selection for this run\n"
            "  --gpu <UUID>    Explicitly select the GPU matching <UUID> for this run\n"
+           "  --asset <path>  Load a specific GLB asset file instead of the default\n"
            "  --config-only   Load configuration and exit without creating a window\n"
            "  --help, -h      Display this help message and exit\n";
 }

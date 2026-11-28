@@ -2,6 +2,7 @@
 
 #include "core/Config.hpp"
 
+#include <filesystem>
 #include <optional>
 #include <string>
 
@@ -18,6 +19,7 @@ struct CliParseResult {
     bool help_requested = false;
     bool config_only = false;
     GpuSelectionOverride gpu_override;
+    std::optional<std::filesystem::path> asset_path;
     std::string error_message;
 };
 
