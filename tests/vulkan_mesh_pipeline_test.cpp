@@ -164,7 +164,7 @@ void testCreateMoveAndDestructionOrder() {
         CHECK(error.empty());
         CHECK(tracker.create_shader_calls == 2);
         CHECK(tracker.destroy_shader_calls == 2); // Temporary modules destroyed immediately
-        CHECK(tracker.last_push_range.size == 80);
+        CHECK(tracker.last_push_range.size == sizeof(StaticMeshPushConstants));
         CHECK(tracker.last_color_format == VK_FORMAT_B8G8R8A8_SRGB);
         CHECK(tracker.last_depth_format == VK_FORMAT_D32_SFLOAT);
         CHECK(tracker.last_cull_mode == VK_CULL_MODE_BACK_BIT);
@@ -251,11 +251,28 @@ void testFailureCleanupAndValidation() {
     }
 }
 
+void testDoubleSidedCullMode() {
+    PipelineMockTracker tracker{};
+    PipelineMockTracker::active() = &tracker;
+    const std::vector<std::uint8_t> dummySpv = {0x03, 0x02, 0x23, 0x07};
+    StaticMeshPipelineConfig cfg{};
+    cfg.color_format = VK_FORMAT_B8G8R8A8_SRGB;
+    cfg.depth_format = VK_FORMAT_D32_SFLOAT;
+    cfg.cull_mode = VK_CULL_MODE_NONE;
+    std::string error;
+
+    auto pipe = VulkanMeshPipeline::create(fakeDevice(1), dummySpv, dummySpv, cfg, error, makeOps());
+    CHECK(pipe.has_value());
+    CHECK(error.empty());
+    CHECK(tracker.last_cull_mode == VK_CULL_MODE_NONE);
+}
+
 } // namespace
 
 int main() {
     testCreateMoveAndDestructionOrder();
     testFailureCleanupAndValidation();
+    testDoubleSidedCullMode();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

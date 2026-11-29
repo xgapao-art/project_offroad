@@ -161,6 +161,8 @@ target_link_libraries(project_offroad_platform
 )
 
 add_library(project_offroad_renderer STATIC
+    src/renderer/FpsCounter.cpp
+    src/renderer/FpsCounter.hpp
     src/renderer/FreeFlyCamera.cpp
     src/renderer/FreeFlyCamera.hpp
     src/renderer/StaticMeshMath.cpp
@@ -185,10 +187,16 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanInstance.hpp
     src/renderer/VulkanMeshPipeline.cpp
     src/renderer/VulkanMeshPipeline.hpp
+    src/renderer/VulkanOverlayPipeline.cpp
+    src/renderer/VulkanOverlayPipeline.hpp
     src/renderer/VulkanPhysicalDevices.cpp
     src/renderer/VulkanPhysicalDevices.hpp
     src/renderer/VulkanQueueSelector.cpp
     src/renderer/VulkanQueueSelector.hpp
+    src/renderer/VulkanShadowMap.cpp
+    src/renderer/VulkanShadowMap.hpp
+    src/renderer/VulkanShadowPipeline.cpp
+    src/renderer/VulkanShadowPipeline.hpp
     src/renderer/VulkanSurface.cpp
     src/renderer/VulkanSurface.hpp
     src/renderer/VulkanSwapchain.cpp
@@ -240,6 +248,9 @@ target_link_libraries(project_offroad
 set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/static_mesh.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/static_mesh.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadow_depth.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/overlay.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/overlay.frag"
 )
 set(PROJECT_OFFROAD_SHADER_OUTPUTS)
 foreach(SHADER_SRC IN LISTS PROJECT_OFFROAD_SHADER_SOURCES)

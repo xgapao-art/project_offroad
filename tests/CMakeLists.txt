@@ -363,3 +363,48 @@ add_test(
     NAME "Vehicle.Hierarchy"
     COMMAND vehicle_hierarchy_tests
 )
+
+add_executable(fps_counter_tests
+    fps_counter_test.cpp
+)
+
+target_link_libraries(fps_counter_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.FpsCounter"
+    COMMAND fps_counter_tests
+)
+
+add_executable(vulkan_overlay_pipeline_tests
+    vulkan_overlay_pipeline_test.cpp
+)
+
+target_link_libraries(vulkan_overlay_pipeline_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanOverlayPipeline"
+    COMMAND vulkan_overlay_pipeline_tests
+)
+
+add_executable(vulkan_shadow_tests
+    vulkan_shadow_test.cpp
+)
+
+target_link_libraries(vulkan_shadow_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanShadow"
+    COMMAND vulkan_shadow_tests
+)

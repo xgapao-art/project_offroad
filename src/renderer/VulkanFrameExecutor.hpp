@@ -1,6 +1,9 @@
 #pragma once
 
+#include "renderer/VulkanBuffer.hpp"
 #include "renderer/VulkanMeshPipeline.hpp"
+#include "renderer/VulkanOverlayPipeline.hpp"
+#include "renderer/VulkanShadowPipeline.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -24,12 +27,31 @@ struct StaticMeshDrawCommand {
     VkBuffer index_buffer = VK_NULL_HANDLE;
     std::uint32_t index_count = 0;
     StaticMeshPushConstants push_constants{};
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    ShadowPushConstants shadow_push_constants{};
+    VkPipeline shadow_pipeline = VK_NULL_HANDLE;
 };
 
 struct StaticMeshDrawBatch {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     std::span<const StaticMeshDrawCommand> commands;
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+};
+
+struct ShadowPassData {
+    VkImage shadow_image = VK_NULL_HANDLE;
+    VkImageView shadow_image_view = VK_NULL_HANDLE;
+    VkExtent2D extent{};
+    VkPipeline default_pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+};
+
+struct OverlayDrawData {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    std::span<VulkanBuffer> frame_vertex_buffers;
+    std::span<const OverlayVertex> vertices;
 };
 
 enum class FrameStatus {
@@ -131,6 +153,23 @@ struct FrameExecutorOps {
         std::int32_t,
         std::uint32_t
     );
+    using CmdDrawFn = void (*)(
+        VkCommandBuffer,
+        std::uint32_t,
+        std::uint32_t,
+        std::uint32_t,
+        std::uint32_t
+    );
+    using CmdBindDescriptorSetsFn = void (*)(
+        VkCommandBuffer,
+        VkPipelineBindPoint,
+        VkPipelineLayout,
+        std::uint32_t,
+        std::uint32_t,
+        const VkDescriptorSet*,
+        std::uint32_t,
+        const std::uint32_t*
+    );
 
     AcquireNextImageFn acquire_next_image = vkAcquireNextImageKHR;
     BeginCommandBufferFn begin_command_buffer = vkBeginCommandBuffer;
@@ -147,6 +186,8 @@ struct FrameExecutorOps {
     CmdBindIndexBufferFn cmd_bind_index_buffer = vkCmdBindIndexBuffer;
     CmdPushConstantsFn cmd_push_constants = vkCmdPushConstants;
     CmdDrawIndexedFn cmd_draw_indexed = vkCmdDrawIndexed;
+    CmdDrawFn cmd_draw = vkCmdDraw;
+    CmdBindDescriptorSetsFn cmd_bind_descriptor_sets = vkCmdBindDescriptorSets;
 };
 
 // Non-owning Vulkan 1.3 dynamic-rendering frame coordinator.
@@ -197,7 +238,9 @@ public:
         VulkanFrameSync& frameSync,
         VulkanCommandPool& commandPool,
         const VkClearColorValue& clearColor,
-        std::string& error
+        std::string& error,
+        const OverlayDrawData* overlay = nullptr,
+        const ShadowPassData* shadowPass = nullptr
     );
 
     [[nodiscard]]
@@ -225,7 +268,9 @@ public:
         VulkanFrameSync& frameSync,
         VulkanCommandPool& commandPool,
         const VkClearColorValue& clearColor,
-        std::string& error
+        std::string& error,
+        const OverlayDrawData* overlay = nullptr,
+        const ShadowPassData* shadowPass = nullptr
     );
 
     [[nodiscard]]
@@ -244,6 +289,7 @@ private:
     VkQueue present_queue_ = VK_NULL_HANDLE;
     FrameExecutorOps ops_{};
     bool session_invalidated_ = false;
+    bool shadow_initialized_ = false;
 };
 
 } // namespace offroad::renderer

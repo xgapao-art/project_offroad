@@ -43,7 +43,8 @@ std::optional<VulkanFrameExecutor> VulkanFrameExecutor::create(
         !ops.cmd_bind_pipeline || !ops.cmd_set_viewport ||
         !ops.cmd_set_scissor || !ops.cmd_bind_vertex_buffers ||
         !ops.cmd_bind_index_buffer || !ops.cmd_push_constants ||
-        !ops.cmd_draw_indexed) {
+        !ops.cmd_draw_indexed || !ops.cmd_draw ||
+        !ops.cmd_bind_descriptor_sets) {
         error = "Cannot create VulkanFrameExecutor: invalid Vulkan function pointers.";
         return std::nullopt;
     }
@@ -107,7 +108,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     VulkanFrameSync& frameSync,
     VulkanCommandPool& commandPool,
     const VkClearColorValue& clearColor,
-    std::string& error
+    std::string& error,
+    const OverlayDrawData* overlay,
+    const ShadowPassData* shadowPass
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -121,7 +124,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         frameSync,
         commandPool,
         clearColor,
-        error
+        error,
+        overlay,
+        shadowPass
     );
 }
 
@@ -163,7 +168,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     VulkanFrameSync& frameSync,
     VulkanCommandPool& commandPool,
     const VkClearColorValue& clearColor,
-    std::string& error
+    std::string& error,
+    const OverlayDrawData* overlay,
+    const ShadowPassData* shadowPass
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -222,12 +229,51 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
     const std::uint32_t frameIndex = frameSync.currentFrameIndex();
 
+    const bool hasOverlayDraw = (overlay != nullptr && !overlay->vertices.empty());
+    if (hasOverlayDraw) {
+        if (overlay->pipeline == VK_NULL_HANDLE ||
+            overlay->pipeline_layout == VK_NULL_HANDLE ||
+            frameIndex >= overlay->frame_vertex_buffers.size() ||
+            overlay->frame_vertex_buffers[frameIndex].handle() == VK_NULL_HANDLE) {
+            error = "Cannot render frame: invalid overlay pipeline or vertex buffer.";
+            return FrameStatus::Error;
+        }
+        const VkDeviceSize requiredBytes =
+            static_cast<VkDeviceSize>(overlay->vertices.size() * sizeof(OverlayVertex));
+        if (requiredBytes > overlay->frame_vertex_buffers[frameIndex].size()) {
+            error = "Cannot render frame: overlay vertex data exceeds buffer capacity.";
+            return FrameStatus::Error;
+        }
+    }
+
+    if (shadowPass != nullptr) {
+        if (shadowPass->shadow_image == VK_NULL_HANDLE ||
+            shadowPass->shadow_image_view == VK_NULL_HANDLE ||
+            shadowPass->extent.width == 0 || shadowPass->extent.height == 0 ||
+            shadowPass->default_pipeline == VK_NULL_HANDLE ||
+            shadowPass->pipeline_layout == VK_NULL_HANDLE) {
+            error = "Cannot render frame: invalid shadow pass resources.";
+            return FrameStatus::Error;
+        }
+    }
+
     const FenceWaitStatus frameWait = frameSync.waitForFrame(frameIndex, error);
     if (frameWait != FenceWaitStatus::Signaled) {
         if (frameWait == FenceWaitStatus::Timeout && error.empty()) {
             error = "Timed out waiting for frame fence.";
         }
         return FrameStatus::Error;
+    }
+
+    if (hasOverlayDraw) {
+        const auto vertexBytes = std::as_bytes(overlay->vertices);
+        const std::span<const std::uint8_t> byteSpan(
+            reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
+            vertexBytes.size()
+        );
+        if (!overlay->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
+            return FrameStatus::Error;
+        }
     }
 
     const VkSemaphore imageAvailableSemaphore = frameSync.imageAvailableSemaphores()[frameIndex];
@@ -287,6 +333,129 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         error = "vkBeginCommandBuffer failed (VkResult " +
                 std::to_string(static_cast<int>(beginRes)) + ").";
         return classifyErrorResult(beginRes);
+    }
+
+    if (shadowPass != nullptr) {
+        VkImageMemoryBarrier toShadowDepthBarrier{};
+        toShadowDepthBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toShadowDepthBarrier.srcAccessMask = 0;
+        toShadowDepthBarrier.dstAccessMask =
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        toShadowDepthBarrier.oldLayout = shadow_initialized_
+            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            : VK_IMAGE_LAYOUT_UNDEFINED;
+        toShadowDepthBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        toShadowDepthBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toShadowDepthBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toShadowDepthBarrier.image = shadowPass->shadow_image;
+        toShadowDepthBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        toShadowDepthBarrier.subresourceRange.baseMipLevel = 0;
+        toShadowDepthBarrier.subresourceRange.levelCount = 1;
+        toShadowDepthBarrier.subresourceRange.baseArrayLayer = 0;
+        toShadowDepthBarrier.subresourceRange.layerCount = 1;
+
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            shadow_initialized_
+                ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            0,
+            0, nullptr,
+            0, nullptr,
+            1, &toShadowDepthBarrier
+        );
+
+        VkRenderingAttachmentInfo shadowDepthAttachment{};
+        shadowDepthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        shadowDepthAttachment.imageView = shadowPass->shadow_image_view;
+        shadowDepthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        shadowDepthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        shadowDepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        shadowDepthAttachment.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
+
+        VkRenderingInfo shadowRenderingInfo{};
+        shadowRenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        shadowRenderingInfo.renderArea = VkRect2D{{0, 0}, shadowPass->extent};
+        shadowRenderingInfo.layerCount = 1;
+        shadowRenderingInfo.colorAttachmentCount = 0;
+        shadowRenderingInfo.pColorAttachments = nullptr;
+        shadowRenderingInfo.pDepthAttachment = &shadowDepthAttachment;
+
+        ops_.cmd_begin_rendering(cmd, &shadowRenderingInfo);
+
+        if (drawBatch != nullptr && !drawBatch->commands.empty()) {
+            VkPipeline boundShadowPipeline = shadowPass->default_pipeline;
+            ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boundShadowPipeline);
+
+            VkViewport shadowViewport{};
+            shadowViewport.x = 0.0f;
+            shadowViewport.y = 0.0f;
+            shadowViewport.width = static_cast<float>(shadowPass->extent.width);
+            shadowViewport.height = static_cast<float>(shadowPass->extent.height);
+            shadowViewport.minDepth = 0.0f;
+            shadowViewport.maxDepth = 1.0f;
+            ops_.cmd_set_viewport(cmd, 0, 1, &shadowViewport);
+
+            VkRect2D shadowScissor{{0, 0}, shadowPass->extent};
+            ops_.cmd_set_scissor(cmd, 0, 1, &shadowScissor);
+
+            const VkDeviceSize zeroOffset = 0;
+            for (const auto& draw : drawBatch->commands) {
+                if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
+                    draw.index_count == 0) {
+                    continue;
+                }
+                const VkPipeline targetShadowPipeline =
+                    (draw.shadow_pipeline != VK_NULL_HANDLE)
+                        ? draw.shadow_pipeline
+                        : shadowPass->default_pipeline;
+                if (targetShadowPipeline != boundShadowPipeline) {
+                    ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetShadowPipeline);
+                    boundShadowPipeline = targetShadowPipeline;
+                }
+                ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+                ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                ops_.cmd_push_constants(
+                    cmd,
+                    shadowPass->pipeline_layout,
+                    VK_SHADER_STAGE_VERTEX_BIT,
+                    0,
+                    sizeof(ShadowPushConstants),
+                    &draw.shadow_push_constants
+                );
+                ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+            }
+        }
+
+        ops_.cmd_end_rendering(cmd);
+
+        VkImageMemoryBarrier toShadowSampleBarrier{};
+        toShadowSampleBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toShadowSampleBarrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        toShadowSampleBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toShadowSampleBarrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        toShadowSampleBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toShadowSampleBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toShadowSampleBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toShadowSampleBarrier.image = shadowPass->shadow_image;
+        toShadowSampleBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        toShadowSampleBarrier.subresourceRange.baseMipLevel = 0;
+        toShadowSampleBarrier.subresourceRange.levelCount = 1;
+        toShadowSampleBarrier.subresourceRange.baseArrayLayer = 0;
+        toShadowSampleBarrier.subresourceRange.layerCount = 1;
+
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0,
+            0, nullptr,
+            0, nullptr,
+            1, &toShadowSampleBarrier
+        );
+        shadow_initialized_ = true;
     }
 
     VkImageMemoryBarrier toColorBarrier{};
@@ -375,7 +544,21 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     ops_.cmd_begin_rendering(cmd, &renderingInfo);
 
     if (drawBatch != nullptr && !drawBatch->commands.empty()) {
-        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawBatch->pipeline);
+        VkPipeline boundPipeline = drawBatch->pipeline;
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boundPipeline);
+
+        if (drawBatch->descriptor_set != VK_NULL_HANDLE) {
+            ops_.cmd_bind_descriptor_sets(
+                cmd,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                drawBatch->pipeline_layout,
+                0,
+                1,
+                &drawBatch->descriptor_set,
+                0,
+                nullptr
+            );
+        }
 
         VkViewport viewport{};
         viewport.x = 0.0f;
@@ -395,6 +578,12 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                 draw.index_count == 0) {
                 continue;
             }
+            const VkPipeline targetPipeline =
+                (draw.pipeline != VK_NULL_HANDLE) ? draw.pipeline : drawBatch->pipeline;
+            if (targetPipeline != boundPipeline) {
+                ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
+                boundPipeline = targetPipeline;
+            }
             ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
             ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
             ops_.cmd_push_constants(
@@ -407,6 +596,48 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             );
             ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
         }
+    }
+
+    if (hasOverlayDraw) {
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay->pipeline);
+
+        if (drawBatch == nullptr || drawBatch->commands.empty()) {
+            VkViewport viewport{};
+            viewport.x = 0.0f;
+            viewport.y = 0.0f;
+            viewport.width = static_cast<float>(extent.width);
+            viewport.height = static_cast<float>(extent.height);
+            viewport.minDepth = 0.0f;
+            viewport.maxDepth = 1.0f;
+            ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
+
+            VkRect2D scissor{{0, 0}, extent};
+            ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
+        }
+
+        const VkBuffer overlayVb = overlay->frame_vertex_buffers[frameIndex].handle();
+        const VkDeviceSize zeroOffset = 0;
+        ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &overlayVb, &zeroOffset);
+
+        const OverlayPushConstants overlayPc{
+            static_cast<float>(extent.width),
+            static_cast<float>(extent.height)
+        };
+        ops_.cmd_push_constants(
+            cmd,
+            overlay->pipeline_layout,
+            VK_SHADER_STAGE_VERTEX_BIT,
+            0,
+            sizeof(OverlayPushConstants),
+            &overlayPc
+        );
+        ops_.cmd_draw(
+            cmd,
+            static_cast<std::uint32_t>(overlay->vertices.size()),
+            1,
+            0,
+            0
+        );
     }
 
     ops_.cmd_end_rendering(cmd);

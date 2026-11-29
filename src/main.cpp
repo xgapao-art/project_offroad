@@ -3,6 +3,7 @@
 #include "core/CliOptions.hpp"
 #include "core/Config.hpp"
 #include "platform/Window.hpp"
+#include "renderer/FpsCounter.hpp"
 #include "renderer/FreeFlyCamera.hpp"
 #include "renderer/StaticMeshMath.hpp"
 #include "renderer/VulkanBuffer.hpp"
@@ -15,6 +16,9 @@
 #include "renderer/VulkanGpuSelector.hpp"
 #include "renderer/VulkanInstance.hpp"
 #include "renderer/VulkanMeshPipeline.hpp"
+#include "renderer/VulkanOverlayPipeline.hpp"
+#include "renderer/VulkanShadowMap.hpp"
+#include "renderer/VulkanShadowPipeline.hpp"
 #include "renderer/VulkanPhysicalDevices.hpp"
 #include "renderer/VulkanQueueSelector.hpp"
 #include "renderer/VulkanSurface.hpp"
@@ -28,6 +32,7 @@
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -75,6 +80,7 @@ struct UploadedPrimitive {
     std::array<float, 4> base_color{1.0f, 1.0f, 1.0f, 1.0f};
     std::array<float, 16> model_matrix{};
     std::optional<std::size_t> vehicle_node_index;
+    bool double_sided = false;
     std::uint64_t vertex_hash = 0;
     std::uint64_t index_hash = 0;
 };
@@ -103,7 +109,8 @@ bool uploadIndexedMeshToGpu(
     const std::array<float, 16>& modelMatrix,
     std::vector<UploadedPrimitive>& outPrimitives,
     std::string& error,
-    std::optional<std::size_t> vehicleNodeIndex = std::nullopt
+    std::optional<std::size_t> vehicleNodeIndex = std::nullopt,
+    bool doubleSided = false
 ) {
     if (vertices.empty() || indices.empty()) {
         return true;
@@ -152,6 +159,7 @@ bool uploadIndexedMeshToGpu(
         baseColor,
         modelMatrix,
         vehicleNodeIndex,
+        doubleSided,
         fnv1a64(vertexBytes),
         fnv1a64(indexBytes)
     });
@@ -174,9 +182,11 @@ bool uploadPrimitive(
     }
 
     std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
+    bool doubleSided = false;
     if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
         const auto& mat = asset.materials[*primitive.material_index];
         std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), baseColor.begin());
+        doubleSided = mat.double_sided;
     }
 
     return uploadIndexedMeshToGpu(
@@ -188,7 +198,8 @@ bool uploadPrimitive(
         modelMatrix,
         outPrimitives,
         error,
-        vehicleNodeIndex
+        vehicleNodeIndex,
+        doubleSided
     );
 }
 
@@ -734,18 +745,48 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    struct ScopedSceneDescriptors {
+        VkDevice device = VK_NULL_HANDLE;
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+
+        ~ScopedSceneDescriptors() {
+            if (device != VK_NULL_HANDLE) {
+                if (pool != VK_NULL_HANDLE) {
+                    vkDestroyDescriptorPool(device, pool, nullptr);
+                }
+                if (layout != VK_NULL_HANDLE) {
+                    vkDestroyDescriptorSetLayout(device, layout, nullptr);
+                }
+            }
+        }
+    };
+
     std::optional<offroad::renderer::VulkanDevice> logicalDevice;
+    ScopedSceneDescriptors sceneDescriptors;
     std::optional<offroad::renderer::VulkanSwapchain> swapchain;
     std::optional<offroad::renderer::VulkanSwapchainImageViews> swapchainImageViews;
     std::optional<offroad::renderer::VulkanFrameSync> frameSync;
     std::optional<offroad::renderer::VulkanCommandPool> commandPool;
     std::optional<offroad::renderer::VulkanFrameExecutor> frameExecutor;
     std::optional<offroad::renderer::VulkanDepthImage> depthImage;
+    std::optional<offroad::renderer::VulkanShadowMap> shadowMap;
+    std::optional<offroad::renderer::VulkanShadowPipeline> shadowPipeline;
+    std::optional<offroad::renderer::VulkanShadowPipeline> doubleSidedShadowPipeline;
+    std::vector<offroad::renderer::VulkanBuffer> sceneUniformBuffers;
+    std::vector<VkDescriptorSet> sceneDescriptorSets;
     std::optional<offroad::renderer::VulkanMeshPipeline> meshPipeline;
+    std::optional<offroad::renderer::VulkanMeshPipeline> doubleSidedMeshPipeline;
+    std::optional<offroad::renderer::VulkanOverlayPipeline> overlayPipeline;
+    std::vector<offroad::renderer::VulkanBuffer> overlayVertexBuffers;
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::optional<offroad::vehicle::VehicleHierarchy> vehicle;
+    std::string selectedGpuName;
     const auto vertShaderPath = resolveShaderPath("static_mesh.vert.spv");
     const auto fragShaderPath = resolveShaderPath("static_mesh.frag.spv");
+    const auto shadowVertShaderPath = resolveShaderPath("shadow_depth.vert.spv");
+    const auto overlayVertShaderPath = resolveShaderPath("overlay.vert.spv");
+    const auto overlayFragShaderPath = resolveShaderPath("overlay.frag.spv");
     std::size_t selectedDeviceIndex = 0;
     {
         std::vector<std::string> presentWarnings;
@@ -795,6 +836,7 @@ int main(int argc, char** argv) {
         }
         printGpuSelectionDiagnostics(gpuSelection);
 
+        selectedGpuName = gpuSelection.device_name;
         selectedDeviceIndex = gpuSelection.selected_device_index;
         const auto& selectedPhysicalDevice =
             physicalDevices->devices()[selectedDeviceIndex];
@@ -917,10 +959,150 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        std::string shadowError;
+        shadowMap = offroad::renderer::VulkanShadowMap::create(
+            *logicalDevice,
+            offroad::renderer::VulkanShadowMap::kDefaultResolution,
+            shadowError
+        );
+        if (!shadowMap) {
+            std::cerr << "Error: " << shadowError << '\n';
+            return 1;
+        }
+        std::cout << "Shadow Map: " << shadowMap->extent().width << "x"
+                  << shadowMap->extent().height << " format=" << shadowMap->format()
+                  << " linear_filter=" << (shadowMap->supportsLinearFiltering() ? "true" : "false")
+                  << " mem=" << (shadowMap->memorySize() / 1024) << "KiB\n";
+
+        offroad::renderer::ShadowPipelineConfig shadowConfig;
+        shadowConfig.depth_format = shadowMap->format();
+        shadowConfig.cull_mode = VK_CULL_MODE_BACK_BIT;
+        shadowPipeline = offroad::renderer::VulkanShadowPipeline::createFromFile(
+            logicalDevice->handle(),
+            shadowVertShaderPath,
+            shadowConfig,
+            shadowError
+        );
+        if (!shadowPipeline) {
+            std::cerr << "Error: " << shadowError << '\n';
+            return 1;
+        }
+
+        shadowConfig.cull_mode = VK_CULL_MODE_NONE;
+        doubleSidedShadowPipeline = offroad::renderer::VulkanShadowPipeline::createFromFile(
+            logicalDevice->handle(),
+            shadowVertShaderPath,
+            shadowConfig,
+            shadowError
+        );
+        if (!doubleSidedShadowPipeline) {
+            std::cerr << "Error: " << shadowError << '\n';
+            return 1;
+        }
+
+        sceneDescriptors.device = logicalDevice->handle();
+        std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+        bindings[0].binding = 0;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[0].descriptorCount = 1;
+        bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        bindings[1].binding = 1;
+        bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        bindings[1].descriptorCount = 1;
+        bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+
+        VkDescriptorSetLayoutCreateInfo dslInfo{};
+        dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
+        dslInfo.pBindings = bindings.data();
+        if (vkCreateDescriptorSetLayout(logicalDevice->handle(), &dslInfo, nullptr, &sceneDescriptors.layout) != VK_SUCCESS) {
+            std::cerr << "Error: vkCreateDescriptorSetLayout failed.\n";
+            return 1;
+        }
+
+        const std::uint32_t framesInFlight = frameSync->framesInFlight();
+        std::array<VkDescriptorPoolSize, 2> poolSizes{};
+        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight};
+        poolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight};
+
+        VkDescriptorPoolCreateInfo poolInfo{};
+        poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        poolInfo.maxSets = framesInFlight;
+        poolInfo.poolSizeCount = static_cast<std::uint32_t>(poolSizes.size());
+        poolInfo.pPoolSizes = poolSizes.data();
+        if (vkCreateDescriptorPool(logicalDevice->handle(), &poolInfo, nullptr, &sceneDescriptors.pool) != VK_SUCCESS) {
+            std::cerr << "Error: vkCreateDescriptorPool failed.\n";
+            return 1;
+        }
+
+        std::vector<VkDescriptorSetLayout> setLayouts(framesInFlight, sceneDescriptors.layout);
+        VkDescriptorSetAllocateInfo allocSetInfo{};
+        allocSetInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocSetInfo.descriptorPool = sceneDescriptors.pool;
+        allocSetInfo.descriptorSetCount = framesInFlight;
+        allocSetInfo.pSetLayouts = setLayouts.data();
+        sceneDescriptorSets.resize(framesInFlight, VK_NULL_HANDLE);
+        if (vkAllocateDescriptorSets(logicalDevice->handle(), &allocSetInfo, sceneDescriptorSets.data()) != VK_SUCCESS) {
+            std::cerr << "Error: vkAllocateDescriptorSets failed.\n";
+            return 1;
+        }
+
+        sceneUniformBuffers.reserve(framesInFlight);
+        for (std::uint32_t i = 0; i < framesInFlight; ++i) {
+            std::string uboError;
+            auto ubo = offroad::renderer::VulkanBuffer::create(
+                *logicalDevice,
+                sizeof(offroad::renderer::SceneUniforms),
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                uboError
+            );
+            if (!ubo) {
+                std::cerr << "Error creating scene uniform buffer: " << uboError << '\n';
+                return 1;
+            }
+            sceneUniformBuffers.push_back(std::move(*ubo));
+
+            VkDescriptorImageInfo shadowImgInfo{};
+            shadowImgInfo.sampler = shadowMap->sampler();
+            shadowImgInfo.imageView = shadowMap->imageView();
+            shadowImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            VkDescriptorBufferInfo uboInfo{};
+            uboInfo.buffer = sceneUniformBuffers.back().handle();
+            uboInfo.offset = 0;
+            uboInfo.range = sizeof(offroad::renderer::SceneUniforms);
+
+            std::array<VkWriteDescriptorSet, 2> writes{};
+            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[0].dstSet = sceneDescriptorSets[i];
+            writes[0].dstBinding = 0;
+            writes[0].descriptorCount = 1;
+            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[0].pImageInfo = &shadowImgInfo;
+
+            writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[1].dstSet = sceneDescriptorSets[i];
+            writes[1].dstBinding = 1;
+            writes[1].descriptorCount = 1;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[1].pBufferInfo = &uboInfo;
+
+            vkUpdateDescriptorSets(
+                logicalDevice->handle(),
+                static_cast<std::uint32_t>(writes.size()),
+                writes.data(),
+                0,
+                nullptr
+            );
+        }
+
         offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
         pipelineConfig.color_format = swapchain->imageFormat();
         pipelineConfig.depth_format = depthImage->format();
         pipelineConfig.enable_depth_test = true;
+        pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
 
         std::string pipelineError;
         meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
@@ -933,6 +1115,54 @@ int main(int argc, char** argv) {
         if (!meshPipeline) {
             std::cerr << "Error: " << pipelineError << '\n';
             return 1;
+        }
+
+        pipelineConfig.cull_mode = VK_CULL_MODE_NONE;
+        doubleSidedMeshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+            logicalDevice->handle(),
+            vertShaderPath,
+            fragShaderPath,
+            pipelineConfig,
+            pipelineError
+        );
+        if (!doubleSidedMeshPipeline) {
+            std::cerr << "Error: " << pipelineError << '\n';
+            return 1;
+        }
+
+        offroad::renderer::OverlayPipelineConfig overlayConfig;
+        overlayConfig.color_format = swapchain->imageFormat();
+        overlayConfig.depth_format = depthImage->format();
+        overlayPipeline = offroad::renderer::VulkanOverlayPipeline::createFromFiles(
+            logicalDevice->handle(),
+            overlayVertShaderPath,
+            overlayFragShaderPath,
+            overlayConfig,
+            pipelineError
+        );
+        if (!overlayPipeline) {
+            std::cerr << "Error: " << pipelineError << '\n';
+            return 1;
+        }
+
+        constexpr std::size_t kMaxOverlayVertices = 16384;
+        const VkDeviceSize overlayBufferBytes =
+            static_cast<VkDeviceSize>(kMaxOverlayVertices * sizeof(offroad::renderer::OverlayVertex));
+        overlayVertexBuffers.reserve(frameSync->framesInFlight());
+        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+            std::string overlayBufError;
+            auto vb = offroad::renderer::VulkanBuffer::create(
+                *logicalDevice,
+                overlayBufferBytes,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                overlayBufError
+            );
+            if (!vb) {
+                std::cerr << "Error creating overlay vertex buffer: " << overlayBufError << '\n';
+                return 1;
+            }
+            overlayVertexBuffers.push_back(std::move(*vb));
         }
 
         const auto assetPath = cli.asset_path.has_value()
@@ -981,7 +1211,7 @@ int main(int argc, char** argv) {
             0.0f, 0.0f, 1.0f, 0.0f,
             0.0f, 0.0f, 0.0f, 1.0f
         };
-        const std::array<float, 4> terrainBaseColor{0.14f, 0.16f, 0.09f, 1.0f};
+        const std::array<float, 4> terrainBaseColor{0.21f, 0.25f, 0.13f, 1.0f};
         std::string terrainUploadError;
         if (!uploadIndexedMeshToGpu(
                 *logicalDevice,
@@ -1148,11 +1378,14 @@ int main(int argc, char** argv) {
 
         if (swapchain->imageFormat() != oldColorFormat || depthImage->format() != oldDepthFormat) {
             meshPipeline.reset();
+            doubleSidedMeshPipeline.reset();
+            overlayPipeline.reset();
 
             offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
             pipelineConfig.color_format = swapchain->imageFormat();
             pipelineConfig.depth_format = depthImage->format();
             pipelineConfig.enable_depth_test = true;
+            pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
 
             std::string pipelineError;
             meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
@@ -1163,6 +1396,34 @@ int main(int argc, char** argv) {
                 pipelineError
             );
             if (!meshPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            pipelineConfig.cull_mode = VK_CULL_MODE_NONE;
+            doubleSidedMeshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+                logicalDevice->handle(),
+                vertShaderPath,
+                fragShaderPath,
+                pipelineConfig,
+                pipelineError
+            );
+            if (!doubleSidedMeshPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            offroad::renderer::OverlayPipelineConfig overlayConfig;
+            overlayConfig.color_format = swapchain->imageFormat();
+            overlayConfig.depth_format = depthImage->format();
+            overlayPipeline = offroad::renderer::VulkanOverlayPipeline::createFromFiles(
+                logicalDevice->handle(),
+                overlayVertShaderPath,
+                overlayFragShaderPath,
+                overlayConfig,
+                pipelineError
+            );
+            if (!overlayPipeline) {
                 std::cerr << "Error: " << pipelineError << '\n';
                 return false;
             }
@@ -1215,6 +1476,42 @@ int main(int argc, char** argv) {
         {0.0f, 1.0f, 0.0f}
     );
     auto lastFrameTime = std::chrono::steady_clock::now();
+    offroad::renderer::FpsCounter fpsCounter;
+    constexpr std::size_t kMaxOverlayVertices = 16384;
+    std::array<offroad::renderer::OverlayVertex, kMaxOverlayVertices> overlayVertices{};
+    std::array<char, 256> overlayTextBuf{};
+    std::size_t overlayVertexCount = 0;
+    std::uint32_t lastOverlayFps = std::numeric_limits<std::uint32_t>::max();
+    bool lastOverlayHasSample = false;
+
+    auto rebuildOverlayVertices = [&](bool hasSample, std::uint32_t fpsValue) {
+        const int written = hasSample
+            ? std::snprintf(
+                overlayTextBuf.data(),
+                overlayTextBuf.size(),
+                "GPU: %s\nFPS: %u",
+                selectedGpuName.c_str(),
+                fpsValue
+            )
+            : std::snprintf(
+                overlayTextBuf.data(),
+                overlayTextBuf.size(),
+                "GPU: %s\nFPS: --",
+                selectedGpuName.c_str()
+            );
+        const std::size_t textLen = (written > 0)
+            ? std::min(static_cast<std::size_t>(written), overlayTextBuf.size() - 1)
+            : 0;
+        const offroad::renderer::OverlayTextStyle overlayStyle{};
+        overlayVertexCount = offroad::renderer::buildOverlayTextVertices(
+            std::string_view(overlayTextBuf.data(), textLen),
+            overlayStyle,
+            overlayVertices
+        );
+        lastOverlayHasSample = hasSample;
+        lastOverlayFps = fpsValue;
+    };
+    rebuildOverlayVertices(false, 0);
     bool loggedInitialVehicleDraws = false;
     std::uint32_t tracedFrames = 0;
 
@@ -1295,8 +1592,46 @@ int main(int argc, char** argv) {
         const auto proj = offroad::renderer::perspectiveVulkan(kFov45Radians, aspect, 0.5f, 400.0f);
         const auto viewProj = offroad::renderer::mulMat4(proj, view);
 
+        // Directional sun shadow frustum centered around Defender 90 + nearby trees/terrain.
+        constexpr float kLightDirLen = 0.99644368f; // length of (-0.75, 0.40, 0.52)
+        const std::array<float, 3> sunDir{
+            -0.75f / kLightDirLen,
+            0.40f / kLightDirLen,
+            0.52f / kLightDirLen
+        };
+        const std::array<float, 3> shadowTarget{3.0f, 0.0f, 2.0f};
+        constexpr float kSunDistance = 80.0f;
+        const std::array<float, 3> shadowEye{
+            shadowTarget[0] + sunDir[0] * kSunDistance,
+            shadowTarget[1] + sunDir[1] * kSunDistance,
+            shadowTarget[2] + sunDir[2] * kSunDistance
+        };
+        const auto lightView = offroad::renderer::lookAt(shadowEye, shadowTarget, {0.0f, 1.0f, 0.0f});
+        const auto lightProj = offroad::renderer::orthographicVulkan(-36.0f, 36.0f, -36.0f, 36.0f, 1.0f, 180.0f);
+        const auto lightViewProj = offroad::renderer::mulMat4(lightProj, lightView);
+
         if (vehicle) {
             vehicle->updateWorldTransforms();
+        }
+
+        const std::uint32_t frameIdx = frameSync->currentFrameIndex();
+        {
+            std::string waitError;
+            if (frameSync->waitForFrame(frameIdx, waitError) != offroad::renderer::FenceWaitStatus::Signaled) {
+                std::cerr << "Frame sync wait error: " << waitError << '\n';
+                return 1;
+            }
+            offroad::renderer::SceneUniforms sceneUniforms{};
+            std::memcpy(sceneUniforms.view_proj, viewProj.data(), sizeof(sceneUniforms.view_proj));
+            std::memcpy(sceneUniforms.light_view_proj, lightViewProj.data(), sizeof(sceneUniforms.light_view_proj));
+            const auto uboBytes = std::as_bytes(std::span<const offroad::renderer::SceneUniforms>(&sceneUniforms, 1));
+            std::string uboErr;
+            if (!sceneUniformBuffers[frameIdx].uploadHostData(
+                    std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(uboBytes.data()), uboBytes.size()),
+                    uboErr)) {
+                std::cerr << "Scene UBO upload error: " << uboErr << '\n';
+                return 1;
+            }
         }
 
         std::vector<offroad::renderer::StaticMeshDrawCommand> drawCommands;
@@ -1305,20 +1640,37 @@ int main(int argc, char** argv) {
             const auto& modelMatrix = (prim.vehicle_node_index.has_value() && vehicle)
                 ? vehicle->nodeWorldMatrix(*prim.vehicle_node_index)
                 : prim.model_matrix;
-            const auto mvp = offroad::renderer::mulMat4(viewProj, modelMatrix);
+            const auto lightMvp = offroad::renderer::mulMat4(lightViewProj, modelMatrix);
             offroad::renderer::StaticMeshDrawCommand cmd;
             cmd.vertex_buffer = prim.vertex_buffer.handle();
             cmd.index_buffer = prim.index_buffer.handle();
             cmd.index_count = prim.index_count;
-            std::memcpy(cmd.push_constants.mvp, mvp.data(), sizeof(cmd.push_constants.mvp));
+            cmd.pipeline = prim.double_sided
+                ? doubleSidedMeshPipeline->handle()
+                : meshPipeline->handle();
+            std::memcpy(cmd.push_constants.model, modelMatrix.data(), sizeof(cmd.push_constants.model));
             std::memcpy(cmd.push_constants.base_color, prim.base_color.data(), sizeof(cmd.push_constants.base_color));
+            cmd.push_constants.flags[0] = prim.double_sided ? 1u : 0u;
+            std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
+            cmd.shadow_pipeline = prim.double_sided
+                ? doubleSidedShadowPipeline->handle()
+                : shadowPipeline->handle();
             drawCommands.push_back(cmd);
         }
 
         const offroad::renderer::StaticMeshDrawBatch drawBatch{
             meshPipeline->handle(),
             meshPipeline->layout(),
-            drawCommands
+            drawCommands,
+            sceneDescriptorSets[frameIdx]
+        };
+
+        const offroad::renderer::ShadowPassData shadowPassData{
+            shadowMap->image(),
+            shadowMap->imageView(),
+            shadowMap->extent(),
+            shadowPipeline->handle(),
+            shadowPipeline->layout()
         };
 
         if (!loggedInitialVehicleDraws && vehicle) {
@@ -1364,6 +1716,21 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (fpsCounter.hasSample() != lastOverlayHasSample ||
+            (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps)) {
+            rebuildOverlayVertices(fpsCounter.hasSample(), fpsCounter.fps());
+        }
+
+        const offroad::renderer::OverlayDrawData overlayDrawData{
+            overlayPipeline->handle(),
+            overlayPipeline->layout(),
+            overlayVertexBuffers,
+            std::span<const offroad::renderer::OverlayVertex>(
+                overlayVertices.data(),
+                overlayVertexCount
+            )
+        };
+
         std::string frameError;
         const std::uint32_t frameIdxBefore = frameSync->currentFrameIndex();
         const auto status = frameExecutor->renderFrame(
@@ -1374,7 +1741,9 @@ int main(int argc, char** argv) {
             *frameSync,
             *commandPool,
             clearColor,
-            frameError
+            frameError,
+            &overlayDrawData,
+            &shadowPassData
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore
@@ -1385,8 +1754,10 @@ int main(int argc, char** argv) {
 
         switch (status) {
             case offroad::renderer::FrameStatus::Rendered:
+                fpsCounter.recordFrame(std::chrono::steady_clock::now());
                 break;
             case offroad::renderer::FrameStatus::SwapchainSuboptimal:
+                fpsCounter.recordFrame(std::chrono::steady_clock::now());
                 recreatePending = true;
                 break;
             case offroad::renderer::FrameStatus::SwapchainOutOfDate:

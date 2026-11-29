@@ -80,11 +80,23 @@ void testLookAtAndPerspectiveVulkan() {
     CHECK((topClip[1] / topClip[3]) < 0.0f);
 }
 
+void testOrthographicVulkan() {
+    const auto ortho = orthographicVulkan(-10.0f, 10.0f, -10.0f, 10.0f, 1.0f, 101.0f);
+    const auto nearCenter = transformVec4(ortho, {0.0f, 0.0f, -1.0f, 1.0f});
+    const auto farCenter = transformVec4(ortho, {0.0f, 0.0f, -101.0f, 1.0f});
+    const auto topPoint = transformVec4(ortho, {0.0f, 10.0f, -51.0f, 1.0f});
+
+    CHECK(approx(nearCenter[2], 0.0f));
+    CHECK(approx(farCenter[2], 1.0f));
+    CHECK(approx(topPoint[1], -1.0f)); // Vulkan Y-flip
+}
+
 } // namespace
 
 int main() {
     testMulMat4();
     testLookAtAndPerspectiveVulkan();
+    testOrthographicVulkan();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

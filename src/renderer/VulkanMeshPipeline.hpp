@@ -16,18 +16,28 @@ struct StaticMeshVertexLayout {
     std::uint32_t normal_offset = 12;
 };
 
-struct StaticMeshPushConstants {
-    float mvp[16]{};
-    float base_color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+struct SceneUniforms {
+    float view_proj[16]{};
+    float light_view_proj[16]{};
 };
 
-static_assert(sizeof(StaticMeshPushConstants) == 80);
+static_assert(sizeof(SceneUniforms) == 128);
+
+struct StaticMeshPushConstants {
+    float model[16]{};
+    float base_color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    std::uint32_t flags[4]{};
+};
+
+static_assert(sizeof(StaticMeshPushConstants) == 96);
 
 struct StaticMeshPipelineConfig {
     VkFormat color_format = VK_FORMAT_UNDEFINED;
     VkFormat depth_format = VK_FORMAT_UNDEFINED;
     StaticMeshVertexLayout vertex_layout{};
     bool enable_depth_test = true;
+    VkCullModeFlags cull_mode = VK_CULL_MODE_BACK_BIT;
+    VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
 };
 
 struct MeshPipelineOps {

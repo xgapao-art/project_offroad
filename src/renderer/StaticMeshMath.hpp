@@ -28,4 +28,15 @@ std::array<float, 16> perspectiveVulkan(
     float farZ
 ) noexcept;
 
+/// Right-handed Vulkan orthographic projection matrix with Y-flip and [0, 1] depth.
+[[nodiscard]]
+std::array<float, 16> orthographicVulkan(
+    float left,
+    float right,
+    float bottom,
+    float top,
+    float nearZ,
+    float farZ
+) noexcept;
+
 } // namespace offroad::renderer

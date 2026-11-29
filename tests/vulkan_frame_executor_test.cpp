@@ -270,6 +270,12 @@ void mockCmdDrawIndexed(VkCommandBuffer, std::uint32_t indexCount, std::uint32_t
     ++t->draw_indexed_calls;
     t->last_drawn_index_count = indexCount;
 }
+void mockCmdDraw(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
+void mockCmdBindDescriptorSets(
+    VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+    std::uint32_t, std::uint32_t, const VkDescriptorSet*,
+    std::uint32_t, const std::uint32_t*
+) {}
 
 VkResult mockQueueSubmit(
     VkQueue,
@@ -345,6 +351,8 @@ TestRig makeRig(std::uint32_t framesInFlight = 2, std::size_t imageCount = 3) {
     execOps.cmd_bind_index_buffer = mockCmdBindIndexBuffer;
     execOps.cmd_push_constants = mockCmdPushConstants;
     execOps.cmd_draw_indexed = mockCmdDrawIndexed;
+    execOps.cmd_draw = mockCmdDraw;
+    execOps.cmd_bind_descriptor_sets = mockCmdBindDescriptorSets;
     rig.executor = VulkanFrameExecutor::create(
         fakeDevice(1), fakeQueue(2), fakeQueue(3), error, execOps
     );
@@ -684,6 +692,22 @@ void testDepthAttachmentAndStaticMeshDrawBatch() {
     CHECK(tracker.push_constants_calls == 2);
     CHECK(tracker.draw_indexed_calls == 2);
     CHECK(tracker.last_drawn_index_count == 72);
+
+    // 4. Per-command pipeline override switches only when target pipeline changes
+    const VkPipeline fakeDoubleSidedPipe = reinterpret_cast<VkPipeline>(0x8803);
+    const std::vector<StaticMeshDrawCommand> mixedCmds = {
+        {reinterpret_cast<VkBuffer>(0x9001), reinterpret_cast<VkBuffer>(0x9002), 36, {}, VK_NULL_HANDLE},
+        {reinterpret_cast<VkBuffer>(0x9003), reinterpret_cast<VkBuffer>(0x9004), 72, {}, fakeDoubleSidedPipe},
+        {reinterpret_cast<VkBuffer>(0x9005), reinterpret_cast<VkBuffer>(0x9006), 18, {}, fakeDoubleSidedPipe}
+    };
+    const int bindsBefore = tracker.bind_pipeline_calls;
+    StaticMeshDrawBatch mixedBatch{fakePipe, fakeLayout, mixedCmds};
+    CHECK(rig.executor->renderFrame(
+        rig.swapchain, rig.extent, rig.images, rig.views,
+        fakeDepthImg, fakeDepthView, VK_FORMAT_D24_UNORM_S8_UINT, &mixedBatch,
+        *rig.sync, *rig.pool, {}, error
+    ) == FrameStatus::Rendered);
+    CHECK(tracker.bind_pipeline_calls == bindsBefore + 2);
 }
 
 } // namespace

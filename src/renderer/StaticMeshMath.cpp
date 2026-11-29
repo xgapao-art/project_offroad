@@ -89,4 +89,24 @@ std::array<float, 16> perspectiveVulkan(
     };
 }
 
+std::array<float, 16> orthographicVulkan(
+    float left,
+    float right,
+    float bottom,
+    float top,
+    float nearZ,
+    float farZ
+) noexcept {
+    const float rl = (right != left) ? (right - left) : 1.0f;
+    const float tb = (top != bottom) ? (top - bottom) : 1.0f;
+    const float fn = (farZ != nearZ) ? (farZ - nearZ) : 1.0f;
+
+    return {
+        2.0f / rl, 0.0f, 0.0f, 0.0f,
+        0.0f, -2.0f / tb, 0.0f, 0.0f,
+        0.0f, 0.0f, -1.0f / fn, 0.0f,
+        -(right + left) / rl, (top + bottom) / tb, -nearZ / fn, 1.0f
+    };
+}
+
 } // namespace offroad::renderer
