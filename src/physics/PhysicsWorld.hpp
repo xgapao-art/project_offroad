@@ -1,0 +1,340 @@
+#pragma once
+
+#include "world/TerrainData.hpp"
+#include "world/TireTrackSystem.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace offroad::physics {
+
+struct PhysicsConfig {
+    float fixed_timestep_seconds = 1.0f / 60.0f;
+    float max_frame_delta_seconds = 0.25f;
+    std::uint32_t max_substeps_per_frame = 8;
+    std::array<float, 3> gravity{0.0f, -9.81f, 0.0f};
+    bool start_paused = true;
+};
+
+struct ChassisBodyConfig {
+    // Defender 90 sprung body collision proxy (cleared above tire contact for suspension travel).
+    std::array<float, 3> half_extents{0.935f, 0.850f, 2.020f};
+    // Box center Y in Defender root local space (0.30 m underbody clearance + 0.850 m half-height).
+    float center_offset_y = 1.150f;
+    // Center of mass Y in Defender root local space (lowered via OffsetCenterOfMassShape).
+    float com_offset_y = 0.750f;
+    float mass_kg = 1900.0f;
+    float friction = 0.7f;
+    float restitution = 0.05f;
+    std::array<float, 3> initial_position{0.0f, 0.0f, 0.0f};
+};
+
+struct WheelConfig {
+    // Attachment point of suspension in vehicle root local space (m).
+    // Neutral Defender hub is at Y=0.380 m; with ~0.29 m equilibrium length, attachment is Y=0.670 m.
+    std::array<float, 3> attachment_position{0.0f, 0.670f, 0.0f};
+    float radius = 0.389f;
+    float width = 0.260f;
+    float suspension_min_length = 0.12f;
+    float suspension_max_length = 0.45f;
+    float spring_frequency_hz = 1.25f;
+    float spring_damping_ratio = 0.65f;
+    float max_steer_angle_deg = 0.0f;
+    float max_brake_torque_nm = 1800.0f;
+    float max_hand_brake_torque_nm = 0.0f;
+};
+
+struct VehicleSuspensionConfig {
+    ChassisBodyConfig chassis{};
+    std::array<WheelConfig, 4> wheels{{
+        {{-0.760f, 0.670f, -1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 30.0f, 1800.0f, 0.0f},    // Front-Left
+        {{+0.760f, 0.670f, -1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 30.0f, 1800.0f, 0.0f},    // Front-Right
+        {{-0.760f, 0.670f, +1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 0.0f,  1800.0f, 3500.0f}, // Rear-Left
+        {{+0.760f, 0.670f, +1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 0.0f,  1800.0f, 3500.0f}  // Rear-Right
+    }};
+    /// Maximum rate at which normalized steering input [-1, +1] moves away from neutral per second.
+    float steering_rise_rate_per_sec = 1.5f;
+    /// Maximum rate at which normalized steering input [-1, +1] returns toward neutral per second.
+    float steering_return_rate_per_sec = 2.0f;
+    /// Speed (m/s) below which full steering angle is available.
+    float steering_full_authority_speed_mps = 2.0f;
+    /// Speed (m/s) at which steering authority reaches steering_high_speed_scale.
+    float steering_high_speed_mps = 14.0f;
+    /// Minimum steering scale factor at or above steering_high_speed_mps.
+    float steering_high_speed_scale = 0.25f;
+    /// Engine peak torque (Nm) for low-speed off-road propulsion.
+    float engine_max_torque_nm = 360.0f;
+    /// Reverse throttle cap [0, 1] for controlled reverse speed.
+    float reverse_throttle_scale = 0.55f;
+    /// Rate at which throttle ramps up per second.
+    float throttle_rise_rate_per_sec = 2.5f;
+    /// Rate at which throttle releases per second.
+    float throttle_release_rate_per_sec = 4.0f;
+    /// Rate at which brake input ramps per second.
+    float brake_rate_per_sec = 5.0f;
+    /// Opposite-direction speed threshold (m/s) above which W/S brakes before reversing direction.
+    float direction_switch_speed_threshold_mps = 0.4f;
+    /// Pre-simulation manual placement translation speed in metres per second.
+    float pre_simulation_move_speed_mps = 6.0f;
+    /// Pre-simulation manual placement yaw rotation speed in degrees per second.
+    float pre_simulation_yaw_speed_deg_per_sec = 90.0f;
+    /// Tire-terrain rolling resistance coefficient (F_rr = C_rr * F_normal).
+    float rolling_resistance_coeff = 0.045f;
+    /// Speed (m/s) below which rolling resistance ramps smoothly to zero to avoid static jitter.
+    float rolling_resistance_blend_speed_mps = 0.15f;
+};
+
+struct PhysicsStepResult {
+    std::uint32_t substeps_executed = 0;
+    float clamped_delta_seconds = 0.0f;
+    bool step_succeeded = true;
+};
+
+struct WheelTelemetry {
+    const char* label = "";
+    float suspension_length_m = 0.0f;
+    float compression_norm = 0.0f;
+    float suspension_velocity_mps = 0.0f;
+    float spring_force_n = 0.0f;
+    float steer_angle_deg = 0.0f;
+    float angular_velocity_rad_s = 0.0f;
+    float longitudinal_slip = 0.0f;
+    float lateral_slip_deg = 0.0f;
+    bool has_contact = false;
+    std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> contact_normal_world{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> contact_longitudinal_world{0.0f, 0.0f, -1.0f};
+    std::array<float, 3> contact_lateral_world{1.0f, 0.0f, 0.0f};
+};
+
+struct TerrainSlopeEstimate {
+    bool longitudinal_valid = false;
+    bool lateral_valid = false;
+    /// Longitudinal terrain slope in degrees (+ = uphill ahead, - = downhill ahead).
+    float longitudinal_deg = 0.0f;
+    /// Lateral terrain slope in degrees (+ = slopes down to right, - = slopes down to left).
+    float lateral_deg = 0.0f;
+};
+
+struct VehicleTelemetry {
+    bool valid = false;
+    std::array<WheelTelemetry, 4> wheels{};
+    float steering_input = 0.0f;
+    float throttle_input = 0.0f;
+    float brake_input = 0.0f;
+    float hand_brake_input = 0.0f;
+    int current_gear = 0;
+    float engine_rpm = 0.0f;
+    float chassis_speed_mps = 0.0f;
+    float chassis_vertical_velocity_mps = 0.0f;
+    /// Vehicle pitch in degrees (+ = nose up, - = nose down).
+    float chassis_pitch_deg = 0.0f;
+    /// Vehicle roll in degrees (+ = right side down, - = left side down).
+    float chassis_roll_deg = 0.0f;
+    /// Roll angular velocity around vehicle forward (-Z) axis in deg/s (+ = rolling right).
+    float roll_angular_velocity_deg_s = 0.0f;
+    /// Lateral acceleration along vehicle right (+X) axis in m/s^2 and g.
+    float lateral_acceleration_mps2 = 0.0f;
+    float lateral_acceleration_g = 0.0f;
+    bool com_height_valid = false;
+    float com_height_above_ground_m = 0.0f;
+    TerrainSlopeEstimate terrain_slope{};
+};
+
+/// Computes approximate longitudinal and lateral terrain slope from per-wheel contact normals.
+[[nodiscard]]
+TerrainSlopeEstimate computeTerrainSlopeFromContacts(
+    const std::array<WheelTelemetry, 4>& wheels,
+    const std::array<float, 3>& chassisForwardWorld
+) noexcept;
+
+/// Encapsulates Jolt Physics lifecycle, static terrain collision, and dynamic vehicle chassis body.
+/// Uses SI units (metres, kilograms, seconds) and column-major 4x4 transforms matching the renderer.
+class PhysicsWorld {
+public:
+    [[nodiscard]]
+    static std::optional<PhysicsWorld> create(
+        const PhysicsConfig& config,
+        std::string& error
+    );
+
+    ~PhysicsWorld();
+
+    PhysicsWorld(const PhysicsWorld&) = delete;
+    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
+
+    PhysicsWorld(PhysicsWorld&& other) noexcept;
+    PhysicsWorld& operator=(PhysicsWorld&& other) noexcept;
+
+    [[nodiscard]]
+    bool createTerrainCollider(
+        const offroad::world::TerrainData& terrain,
+        std::string& error
+    );
+
+    [[nodiscard]]
+    bool createChassisBody(
+        const ChassisBodyConfig& config,
+        std::string& error
+    );
+
+    [[nodiscard]]
+    bool createSuspendedVehicle(
+        const VehicleSuspensionConfig& config,
+        std::string& error
+    );
+
+    /// Advances simulation using a fixed timestep accumulator, clamping frameDeltaSeconds
+    /// and capping substeps per frame to handle frame-time spikes safely.
+    PhysicsStepResult stepFrame(float frameDeltaSeconds);
+
+    /// Executes a single fixed physics step of duration `dt` seconds.
+    [[nodiscard]]
+    bool stepFixed(float dt);
+
+    void setPaused(bool paused) noexcept;
+    void togglePaused() noexcept;
+
+    [[nodiscard]]
+    bool isPaused() const noexcept;
+
+    /// Sets desired normalized steering input in [-1, +1] (-1 = left, +1 = right, 0 = neutral).
+    void setSteeringTarget(float targetRightInput) noexcept;
+
+    [[nodiscard]]
+    float steeringInput() const noexcept;
+
+    /// Sets desired drive input in [-1, +1] (+1 = forward W, -1 = brake/reverse S, 0 = coast).
+    void setDriveTarget(float targetDriveInput) noexcept;
+
+    [[nodiscard]]
+    float throttleInput() const noexcept;
+
+    [[nodiscard]]
+    float brakeInput() const noexcept;
+
+    /// Sets desired handbrake input in [0, 1] (applied to rear wheels when simulation is running).
+    void setHandBrakeTarget(float targetHandBrakeInput) noexcept;
+    void toggleHandBrake() noexcept;
+
+    [[nodiscard]]
+    float handBrakeInput() const noexcept;
+
+    [[nodiscard]]
+    bool hasStartedSimulation() const noexcept;
+
+    [[nodiscard]]
+    bool isPlacementModeActive() const noexcept;
+
+    void setPlacementModeActive(bool active) noexcept;
+    void togglePlacementMode() noexcept;
+
+    /// Translates the vehicle chassis and constraint in world space before the first simulation start.
+    /// Returns false if simulation has already started, is not paused, or placement mode is inactive.
+    [[nodiscard]]
+    bool translateVehiclePreSimulation(const std::array<float, 3>& deltaMeters) noexcept;
+
+    /// Rotates the vehicle around the world vertical (+Y) axis before the first simulation start.
+    /// Positive deltaYawRadians rotates left; negative rotates right.
+    [[nodiscard]]
+    bool rotateVehicleYawPreSimulation(float deltaYawRadians) noexcept;
+
+    [[nodiscard]]
+    float preSimulationMoveSpeedMps() const noexcept;
+
+    [[nodiscard]]
+    float preSimulationYawSpeedDegPerSec() const noexcept;
+
+    /// Resets the runtime vehicle and simulation state to the initial startup configuration.
+    [[nodiscard]]
+    bool resetScene(std::string& error);
+
+    [[nodiscard]]
+    bool hasTerrainCollider() const noexcept;
+
+    [[nodiscard]]
+    bool hasChassisBody() const noexcept;
+
+    [[nodiscard]]
+    bool hasVehicleConstraint() const noexcept;
+
+    [[nodiscard]]
+    std::size_t wheelCount() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 16> chassisWorldMatrix() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 16> wheelWorldMatrix(std::size_t wheelIndex) const noexcept;
+
+    /// Interpolation fraction alpha in [0, 1] between previous and current fixed physics states.
+    [[nodiscard]]
+    float interpolationAlpha() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 16> interpolatedChassisWorldMatrix() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 3> interpolatedChassisPosition() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 3> interpolatedChassisForward() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 16> interpolatedWheelWorldMatrix(std::size_t wheelIndex) const noexcept;
+
+    [[nodiscard]]
+    bool wheelHasContact(std::size_t wheelIndex) const noexcept;
+
+    [[nodiscard]]
+    float wheelSuspensionLength(std::size_t wheelIndex) const noexcept;
+
+    [[nodiscard]]
+    VehicleTelemetry vehicleTelemetry() const noexcept;
+
+    void setTireTrackSystem(offroad::world::TireTrackSystem* trackSystem) noexcept;
+
+    [[nodiscard]]
+    std::array<offroad::world::WheelContactSample, 4> wheelContactSamples() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 3> chassisPosition() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 3> chassisLinearVelocity() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 3> chassisCenterOfMassWorld() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 3> chassisCenterOfMassLocal() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 6> chassisWorldBoundsMinMax() const noexcept;
+
+    [[nodiscard]]
+    float chassisMassKg() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 3> chassisPrincipalInertia() const noexcept;
+
+    [[nodiscard]]
+    bool isChassisActive() const noexcept;
+
+    [[nodiscard]]
+    float accumulatorSeconds() const noexcept;
+
+    [[nodiscard]]
+    const PhysicsConfig& config() const noexcept;
+
+private:
+    struct Impl;
+    explicit PhysicsWorld(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace offroad::physics

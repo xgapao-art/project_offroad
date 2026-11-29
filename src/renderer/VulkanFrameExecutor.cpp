@@ -6,6 +6,7 @@
 #include "renderer/VulkanFrameSync.hpp"
 #include "renderer/VulkanSwapchain.hpp"
 #include "renderer/VulkanSwapchainImageViews.hpp"
+#include "renderer/VulkanTrackMask.hpp"
 
 #include <limits>
 
@@ -110,7 +111,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VkClearColorValue& clearColor,
     std::string& error,
     const OverlayDrawData* overlay,
-    const ShadowPassData* shadowPass
+    const ShadowPassData* shadowPass,
+    VulkanTrackMask* trackMask
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -126,7 +128,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         clearColor,
         error,
         overlay,
-        shadowPass
+        shadowPass,
+        trackMask
     );
 }
 
@@ -170,7 +173,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VkClearColorValue& clearColor,
     std::string& error,
     const OverlayDrawData* overlay,
-    const ShadowPassData* shadowPass
+    const ShadowPassData* shadowPass,
+    VulkanTrackMask* trackMask
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -333,6 +337,12 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         error = "vkBeginCommandBuffer failed (VkResult " +
                 std::to_string(static_cast<int>(beginRes)) + ").";
         return classifyErrorResult(beginRes);
+    }
+
+    if (trackMask != nullptr) {
+        if (!trackMask->recordUpdate(cmd, frameIndex, error)) {
+            return FrameStatus::Error;
+        }
     }
 
     if (shadowPass != nullptr) {

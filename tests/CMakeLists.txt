@@ -408,3 +408,53 @@ add_test(
     NAME "Renderer.VulkanShadow"
     COMMAND vulkan_shadow_tests
 )
+
+add_executable(physics_world_tests
+    physics_world_test.cpp
+)
+
+target_link_libraries(physics_world_tests
+    PRIVATE
+        project_offroad_physics
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Physics.World"
+    COMMAND physics_world_tests
+)
+
+add_executable(tire_track_system_tests
+    tire_track_system_test.cpp
+)
+
+target_link_libraries(tire_track_system_tests
+    PRIVATE
+        project_offroad_physics
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.TireTrackSystem"
+    COMMAND tire_track_system_tests
+)
+
+add_executable(vulkan_track_mask_tests
+    vulkan_track_mask_test.cpp
+)
+
+target_link_libraries(vulkan_track_mask_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_dependencies(vulkan_track_mask_tests project_offroad_shaders)
+
+add_test(
+    NAME "Renderer.VulkanTrackMask"
+    COMMAND vulkan_track_mask_tests "${CMAKE_BINARY_DIR}/shaders"
+)

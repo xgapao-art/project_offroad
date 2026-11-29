@@ -53,6 +53,30 @@ if(TARGET fastgltf)
     )
 endif()
 
+find_package(Jolt CONFIG QUIET)
+if(NOT Jolt_FOUND)
+    set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+    set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+    set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+    set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+    set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
+    set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
+    set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+    set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+    set(JPH_USE_VK OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        JoltPhysics
+        GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+        GIT_TAG        v5.7.0
+        GIT_SHALLOW    TRUE
+        SOURCE_SUBDIR  Build
+    )
+    FetchContent_MakeAvailable(JoltPhysics)
+endif()
+
 add_library(project_offroad_warnings INTERFACE)
 target_compile_options(project_offroad_warnings
     INTERFACE
@@ -110,6 +134,8 @@ add_library(project_offroad_world STATIC
     src/world/TerrainGenerator.hpp
     src/world/TerrainMeshBuilder.cpp
     src/world/TerrainMeshBuilder.hpp
+    src/world/TireTrackSystem.cpp
+    src/world/TireTrackSystem.hpp
 )
 
 target_include_directories(project_offroad_world
@@ -139,6 +165,24 @@ target_link_libraries(project_offroad_vehicle
         project_offroad_assets
         project_offroad_renderer
     PRIVATE
+        project_offroad_warnings
+)
+
+add_library(project_offroad_physics STATIC
+    src/physics/PhysicsWorld.cpp
+    src/physics/PhysicsWorld.hpp
+)
+
+target_include_directories(project_offroad_physics
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(project_offroad_physics
+    PUBLIC
+        project_offroad_world
+    PRIVATE
+        Jolt
         project_offroad_warnings
 )
 
@@ -203,6 +247,8 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanSwapchain.hpp
     src/renderer/VulkanSwapchainImageViews.cpp
     src/renderer/VulkanSwapchainImageViews.hpp
+    src/renderer/VulkanTrackMask.cpp
+    src/renderer/VulkanTrackMask.hpp
 )
 
 target_include_directories(project_offroad_renderer
@@ -213,6 +259,7 @@ target_include_directories(project_offroad_renderer
 target_link_libraries(project_offroad_renderer
     PUBLIC
         project_offroad_core
+        project_offroad_world
         Vulkan::Vulkan
     PRIVATE
         project_offroad_warnings
@@ -237,6 +284,7 @@ target_link_libraries(project_offroad
     PRIVATE
         project_offroad_assets
         project_offroad_core
+        project_offroad_physics
         project_offroad_platform
         project_offroad_renderer
         project_offroad_vehicle
@@ -251,6 +299,8 @@ set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadow_depth.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/overlay.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/overlay.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_mask.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_mask.frag"
 )
 set(PROJECT_OFFROAD_SHADER_OUTPUTS)
 foreach(SHADER_SRC IN LISTS PROJECT_OFFROAD_SHADER_SOURCES)

@@ -21,6 +21,7 @@ class VulkanDevice;
 class VulkanFrameSync;
 class VulkanSwapchain;
 class VulkanSwapchainImageViews;
+class VulkanTrackMask;
 
 struct StaticMeshDrawCommand {
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
@@ -240,7 +241,8 @@ public:
         const VkClearColorValue& clearColor,
         std::string& error,
         const OverlayDrawData* overlay = nullptr,
-        const ShadowPassData* shadowPass = nullptr
+        const ShadowPassData* shadowPass = nullptr,
+        VulkanTrackMask* trackMask = nullptr
     );
 
     [[nodiscard]]
@@ -270,7 +272,8 @@ public:
         const VkClearColorValue& clearColor,
         std::string& error,
         const OverlayDrawData* overlay = nullptr,
-        const ShadowPassData* shadowPass = nullptr
+        const ShadowPassData* shadowPass = nullptr,
+        VulkanTrackMask* trackMask = nullptr
     );
 
     [[nodiscard]]

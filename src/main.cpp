@@ -2,6 +2,7 @@
 #include "assets/GlbLoader.hpp"
 #include "core/CliOptions.hpp"
 #include "core/Config.hpp"
+#include "physics/PhysicsWorld.hpp"
 #include "platform/Window.hpp"
 #include "renderer/FpsCounter.hpp"
 #include "renderer/FreeFlyCamera.hpp"
@@ -24,14 +25,17 @@
 #include "renderer/VulkanSurface.hpp"
 #include "renderer/VulkanSwapchain.hpp"
 #include "renderer/VulkanSwapchainImageViews.hpp"
+#include "renderer/VulkanTrackMask.hpp"
 #include "vehicle/VehicleHierarchy.hpp"
 #include "world/TerrainData.hpp"
 #include "world/TerrainGenerator.hpp"
 #include "world/TerrainMeshBuilder.hpp"
+#include "world/TireTrackSystem.hpp"
 
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
@@ -81,9 +85,31 @@ struct UploadedPrimitive {
     std::array<float, 16> model_matrix{};
     std::optional<std::size_t> vehicle_node_index;
     bool double_sided = false;
+    bool host_visible_direct = false;
+    bool batched_device_local = false;
     std::uint64_t vertex_hash = 0;
     std::uint64_t index_hash = 0;
+    bool is_terrain = false;
 };
+
+std::string formatMemoryPropertyFlags(VkMemoryPropertyFlags flags) {
+    std::string out;
+    auto append = [&out](const char* name) {
+        if (!out.empty()) {
+            out += '|';
+        }
+        out += name;
+    };
+    if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) append("DEVICE_LOCAL");
+    if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) append("HOST_VISIBLE");
+    if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) append("HOST_COHERENT");
+    if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) append("HOST_CACHED");
+    if (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) append("LAZILY_ALLOCATED");
+    if (out.empty()) {
+        out = "NONE";
+    }
+    return out;
+}
 
 std::uint64_t fnv1a64(std::span<const std::byte> bytes) noexcept {
     std::uint64_t hash = 14695981039346656037ull;
@@ -110,22 +136,34 @@ bool uploadIndexedMeshToGpu(
     std::vector<UploadedPrimitive>& outPrimitives,
     std::string& error,
     std::optional<std::size_t> vehicleNodeIndex = std::nullopt,
-    bool doubleSided = false
+    bool doubleSided = false,
+    bool hostVisibleDirect = false,
+    bool allowReadback = false
 ) {
     if (vertices.empty() || indices.empty()) {
         return true;
     }
 
+    const VkBufferUsageFlags extraUsage = allowReadback
+        ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+        : 0u;
     const auto vertexBytes = std::as_bytes(vertices);
-    auto vertexUpload = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
-        device,
-        commandPool,
-        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
-            vertexBytes.size()
-        )
+    const auto vertexSpan = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
+        vertexBytes.size()
     );
+    auto vertexUpload = hostVisibleDirect
+        ? offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+              device,
+              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
+              vertexSpan
+          )
+        : offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+              device,
+              commandPool,
+              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
+              vertexSpan
+          );
     if (vertexUpload.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
         terminateFatalInFlight(vertexUpload.error);
     }
@@ -135,15 +173,22 @@ bool uploadIndexedMeshToGpu(
     }
 
     const auto indexBytes = std::as_bytes(indices);
-    auto indexUpload = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
-        device,
-        commandPool,
-        VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(indexBytes.data()),
-            indexBytes.size()
-        )
+    const auto indexSpan = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(indexBytes.data()),
+        indexBytes.size()
     );
+    auto indexUpload = hostVisibleDirect
+        ? offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+              device,
+              VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
+              indexSpan
+          )
+        : offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+              device,
+              commandPool,
+              VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
+              indexSpan
+          );
     if (indexUpload.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
         terminateFatalInFlight(indexUpload.error);
     }
@@ -160,6 +205,8 @@ bool uploadIndexedMeshToGpu(
         modelMatrix,
         vehicleNodeIndex,
         doubleSided,
+        hostVisibleDirect,
+        false,
         fnv1a64(vertexBytes),
         fnv1a64(indexBytes)
     });
@@ -174,7 +221,9 @@ bool uploadPrimitive(
     const std::array<float, 16>& modelMatrix,
     std::vector<UploadedPrimitive>& outPrimitives,
     std::string& error,
-    std::optional<std::size_t> vehicleNodeIndex = std::nullopt
+    std::optional<std::size_t> vehicleNodeIndex = std::nullopt,
+    bool hostVisibleDirect = false,
+    bool allowReadback = false
 ) {
     if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
         primitive.vertices.empty() || primitive.indices.empty()) {
@@ -199,21 +248,105 @@ bool uploadPrimitive(
         outPrimitives,
         error,
         vehicleNodeIndex,
-        doubleSided
+        doubleSided,
+        hostVisibleDirect,
+        allowReadback
     );
 }
 
-bool uploadNodeRecursive(
+struct PendingMeshUpload {
+    std::span<const offroad::assets::AssetVertex> vertices;
+    std::span<const std::uint32_t> indices;
+    std::array<float, 4> base_color{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 16> model_matrix{};
+    std::optional<std::size_t> vehicle_node_index;
+    bool double_sided = false;
+};
+
+bool uploadPendingMeshesBatched(
     offroad::renderer::VulkanDevice& device,
     offroad::renderer::VulkanCommandPool& commandPool,
+    std::span<const PendingMeshUpload> pending,
+    std::vector<UploadedPrimitive>& outPrimitives,
+    std::string& error,
+    bool allowReadback = false
+) {
+    if (pending.empty()) {
+        return true;
+    }
+
+    const VkBufferUsageFlags extraUsage = allowReadback
+        ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+        : 0u;
+    std::vector<offroad::renderer::BatchedBufferUploadRequest> requests;
+    requests.reserve(pending.size() * 2);
+    for (const auto& item : pending) {
+        if (item.vertices.empty() || item.indices.empty()) {
+            continue;
+        }
+        const auto vBytes = std::as_bytes(item.vertices);
+        const auto iBytes = std::as_bytes(item.indices);
+        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(vBytes.data()), vBytes.size())
+        });
+        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(iBytes.data()), iBytes.size())
+        });
+    }
+
+    if (requests.empty()) {
+        return true;
+    }
+
+    auto batchResult = offroad::renderer::VulkanBuffer::createBatchedDeviceLocalWithData(
+        device,
+        commandPool,
+        requests
+    );
+    if (batchResult.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
+        terminateFatalInFlight(batchResult.error);
+    }
+    if (batchResult.status != offroad::renderer::BufferUploadStatus::Succeeded ||
+        batchResult.buffers.size() != requests.size()) {
+        error = "Batched static mesh buffer upload failed: " + batchResult.error;
+        return false;
+    }
+
+    std::size_t bufPairIndex = 0;
+    for (const auto& item : pending) {
+        if (item.vertices.empty() || item.indices.empty()) {
+            continue;
+        }
+        const auto vBytes = std::as_bytes(item.vertices);
+        const auto iBytes = std::as_bytes(item.indices);
+        outPrimitives.push_back(UploadedPrimitive{
+            std::move(batchResult.buffers[bufPairIndex * 2]),
+            std::move(batchResult.buffers[bufPairIndex * 2 + 1]),
+            static_cast<std::uint32_t>(item.indices.size()),
+            item.base_color,
+            item.model_matrix,
+            item.vehicle_node_index,
+            item.double_sided,
+            false,
+            true,
+            fnv1a64(vBytes),
+            fnv1a64(iBytes)
+        });
+        ++bufPairIndex;
+    }
+    return true;
+}
+
+void collectAssetPrimitivesRecursive(
     const offroad::assets::Asset& asset,
     std::size_t nodeIndex,
     const std::array<float, 16>& parentModel,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::string& error
+    std::vector<PendingMeshUpload>& outPending
 ) {
     if (nodeIndex >= asset.nodes.size()) {
-        return true;
+        return;
     }
     const auto& node = asset.nodes[nodeIndex];
     const auto worldModel = offroad::renderer::mulMat4(
@@ -224,18 +357,26 @@ bool uploadNodeRecursive(
     if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
         const auto& mesh = asset.meshes[*node.mesh_index];
         for (const auto& primitive : mesh.primitives) {
-            if (!uploadPrimitive(device, commandPool, asset, primitive, worldModel, outPrimitives, error)) {
-                return false;
+            if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
+                primitive.vertices.empty() || primitive.indices.empty()) {
+                continue;
             }
+            PendingMeshUpload item;
+            item.vertices = primitive.vertices;
+            item.indices = primitive.indices;
+            item.model_matrix = worldModel;
+            if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
+                const auto& mat = asset.materials[*primitive.material_index];
+                std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
+                item.double_sided = mat.double_sided;
+            }
+            outPending.push_back(item);
         }
     }
 
     for (std::size_t childIdx : node.children) {
-        if (!uploadNodeRecursive(device, commandPool, asset, childIdx, worldModel, outPrimitives, error)) {
-            return false;
-        }
+        collectAssetPrimitivesRecursive(asset, childIdx, worldModel, outPending);
     }
-    return true;
 }
 
 bool uploadAssetToGpu(
@@ -243,7 +384,8 @@ bool uploadAssetToGpu(
     offroad::renderer::VulkanCommandPool& commandPool,
     const offroad::assets::Asset& asset,
     std::vector<UploadedPrimitive>& outPrimitives,
-    std::string& error
+    std::string& error,
+    bool allowReadback = false
 ) {
     const std::array<float, 16> identity{
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -252,31 +394,39 @@ bool uploadAssetToGpu(
         0.0f, 0.0f, 0.0f, 1.0f
     };
 
+    std::vector<PendingMeshUpload> pending;
     if (!asset.root_nodes.empty()) {
         for (std::size_t rootIdx : asset.root_nodes) {
-            if (!uploadNodeRecursive(device, commandPool, asset, rootIdx, identity, outPrimitives, error)) {
-                return false;
-            }
+            collectAssetPrimitivesRecursive(asset, rootIdx, identity, pending);
         }
     } else if (!asset.nodes.empty()) {
-        if (!uploadNodeRecursive(device, commandPool, asset, 0, identity, outPrimitives, error)) {
-            return false;
-        }
+        collectAssetPrimitivesRecursive(asset, 0, identity, pending);
     } else {
         for (const auto& mesh : asset.meshes) {
             for (const auto& primitive : mesh.primitives) {
-                if (!uploadPrimitive(device, commandPool, asset, primitive, identity, outPrimitives, error)) {
-                    return false;
+                if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
+                    primitive.vertices.empty() || primitive.indices.empty()) {
+                    continue;
                 }
+                PendingMeshUpload item;
+                item.vertices = primitive.vertices;
+                item.indices = primitive.indices;
+                item.model_matrix = identity;
+                if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
+                    const auto& mat = asset.materials[*primitive.material_index];
+                    std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
+                    item.double_sided = mat.double_sided;
+                }
+                pending.push_back(item);
             }
         }
     }
 
-    if (outPrimitives.empty()) {
+    if (pending.empty()) {
         error = "Asset contains no renderable triangle primitives.";
         return false;
     }
-    return true;
+    return uploadPendingMeshesBatched(device, commandPool, pending, outPrimitives, error, allowReadback);
 }
 
 bool uploadVehicleNodeRecursive(
@@ -286,7 +436,9 @@ bool uploadVehicleNodeRecursive(
     std::size_t nodeIndex,
     std::vector<UploadedPrimitive>& outPrimitives,
     std::size_t& outUploadedCount,
-    std::string& error
+    std::string& error,
+    bool hostVisibleDirect,
+    bool allowReadback
 ) {
     const auto& asset = vehicle.asset();
     if (nodeIndex >= asset.nodes.size()) {
@@ -305,17 +457,139 @@ bool uploadVehicleNodeRecursive(
                     vehicle.nodeWorldMatrix(nodeIndex),
                     outPrimitives,
                     error,
-                    nodeIndex)) {
+                    nodeIndex,
+                    hostVisibleDirect,
+                    allowReadback)) {
                 return false;
             }
             outUploadedCount += (outPrimitives.size() - beforeCount);
         }
     }
     for (std::size_t childIdx : node.children) {
-        if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, childIdx, outPrimitives, outUploadedCount, error)) {
+        if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, childIdx, outPrimitives, outUploadedCount, error, hostVisibleDirect, allowReadback)) {
             return false;
         }
     }
+    return true;
+}
+
+struct PendingVehiclePrimitive {
+    const offroad::assets::AssetPrimitive* primitive = nullptr;
+    std::array<float, 4> base_color{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 16> model_matrix{};
+    std::size_t node_index = 0;
+    bool double_sided = false;
+};
+
+void collectVehiclePrimitivesRecursive(
+    const offroad::vehicle::VehicleHierarchy& vehicle,
+    std::size_t nodeIndex,
+    std::vector<PendingVehiclePrimitive>& outPending
+) {
+    const auto& asset = vehicle.asset();
+    if (nodeIndex >= asset.nodes.size()) {
+        return;
+    }
+    const auto& node = asset.nodes[nodeIndex];
+    if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
+        const auto& mesh = asset.meshes[*node.mesh_index];
+        for (const auto& primitive : mesh.primitives) {
+            if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
+                primitive.vertices.empty() || primitive.indices.empty()) {
+                continue;
+            }
+            PendingVehiclePrimitive item;
+            item.primitive = &primitive;
+            item.model_matrix = vehicle.nodeWorldMatrix(nodeIndex);
+            item.node_index = nodeIndex;
+            if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
+                const auto& mat = asset.materials[*primitive.material_index];
+                std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
+                item.double_sided = mat.double_sided;
+            }
+            outPending.push_back(item);
+        }
+    }
+    for (std::size_t childIdx : node.children) {
+        collectVehiclePrimitivesRecursive(vehicle, childIdx, outPending);
+    }
+}
+
+bool uploadVehicleBatchedToGpu(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    const offroad::vehicle::VehicleHierarchy& vehicle,
+    std::vector<UploadedPrimitive>& outPrimitives,
+    std::size_t& outUploadedCount,
+    std::string& error,
+    bool allowReadback
+) {
+    outUploadedCount = 0;
+    std::vector<PendingVehiclePrimitive> pending;
+    const auto& asset = vehicle.asset();
+    if (!asset.root_nodes.empty()) {
+        for (std::size_t rootIdx : asset.root_nodes) {
+            collectVehiclePrimitivesRecursive(vehicle, rootIdx, pending);
+        }
+    } else if (!asset.nodes.empty()) {
+        collectVehiclePrimitivesRecursive(vehicle, 0, pending);
+    }
+    if (pending.empty()) {
+        error = "Vehicle asset contains no renderable triangle primitives.";
+        return false;
+    }
+
+    const VkBufferUsageFlags extraUsage = allowReadback
+        ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+        : 0u;
+    std::vector<offroad::renderer::BatchedBufferUploadRequest> requests;
+    requests.reserve(pending.size() * 2);
+    for (const auto& item : pending) {
+        const auto vBytes = std::as_bytes(std::span<const offroad::assets::AssetVertex>(item.primitive->vertices));
+        const auto iBytes = std::as_bytes(std::span<const std::uint32_t>(item.primitive->indices));
+        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(vBytes.data()), vBytes.size())
+        });
+        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(iBytes.data()), iBytes.size())
+        });
+    }
+
+    auto batchResult = offroad::renderer::VulkanBuffer::createBatchedDeviceLocalWithData(
+        device,
+        commandPool,
+        requests
+    );
+    if (batchResult.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
+        terminateFatalInFlight(batchResult.error);
+    }
+    if (batchResult.status != offroad::renderer::BufferUploadStatus::Succeeded ||
+        batchResult.buffers.size() != requests.size()) {
+        error = "Batched vehicle buffer upload failed: " + batchResult.error;
+        return false;
+    }
+
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        const auto& item = pending[i];
+        const auto vBytes = std::as_bytes(std::span<const offroad::assets::AssetVertex>(item.primitive->vertices));
+        const auto iBytes = std::as_bytes(std::span<const std::uint32_t>(item.primitive->indices));
+        outPrimitives.push_back(UploadedPrimitive{
+            std::move(batchResult.buffers[i * 2]),
+            std::move(batchResult.buffers[i * 2 + 1]),
+            static_cast<std::uint32_t>(item.primitive->indices.size()),
+            item.base_color,
+            item.model_matrix,
+            item.node_index,
+            item.double_sided,
+            false,
+            true,
+            fnv1a64(vBytes),
+            fnv1a64(iBytes)
+        });
+    }
+    outUploadedCount = pending.size();
     return true;
 }
 
@@ -325,18 +599,32 @@ bool uploadVehicleToGpu(
     const offroad::vehicle::VehicleHierarchy& vehicle,
     std::vector<UploadedPrimitive>& outPrimitives,
     std::size_t& outUploadedCount,
-    std::string& error
+    std::string& error,
+    bool hostVisibleDirect,
+    bool allowReadback
 ) {
+    if (!hostVisibleDirect) {
+        return uploadVehicleBatchedToGpu(
+            device,
+            commandPool,
+            vehicle,
+            outPrimitives,
+            outUploadedCount,
+            error,
+            allowReadback
+        );
+    }
+
     outUploadedCount = 0;
     const auto& asset = vehicle.asset();
     if (!asset.root_nodes.empty()) {
         for (std::size_t rootIdx : asset.root_nodes) {
-            if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, rootIdx, outPrimitives, outUploadedCount, error)) {
+            if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, rootIdx, outPrimitives, outUploadedCount, error, true, allowReadback)) {
                 return false;
             }
         }
     } else if (!asset.nodes.empty()) {
-        if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, 0, outPrimitives, outUploadedCount, error)) {
+        if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, 0, outPrimitives, outUploadedCount, error, true, allowReadback)) {
             return false;
         }
     }
@@ -344,6 +632,43 @@ bool uploadVehicleToGpu(
         error = "Vehicle asset contains no renderable triangle primitives.";
         return false;
     }
+    return true;
+}
+
+bool verifyBufferReadback(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    const char* label,
+    const offroad::renderer::VulkanBuffer& gpuBuffer,
+    std::span<const std::byte> expectedBytes
+) {
+    auto readback = offroad::renderer::VulkanBuffer::readbackBufferData(device, commandPool, gpuBuffer);
+    if (readback.status != offroad::renderer::BufferUploadStatus::Succeeded) {
+        std::cout << "  [READBACK ERROR] " << label << ": " << readback.error << '\n';
+        return false;
+    }
+    const std::uint64_t expectedHash = fnv1a64(expectedBytes);
+    const std::uint64_t actualHash = fnv1a64(std::as_bytes(std::span<const std::uint8_t>(readback.data)));
+    if (readback.data.size() != expectedBytes.size()) {
+        std::cout << "  [MISMATCH] " << label << " size expected=" << expectedBytes.size()
+                  << " actual=" << readback.data.size() << '\n';
+        return false;
+    }
+    for (std::size_t i = 0; i < expectedBytes.size(); ++i) {
+        const auto expByte = std::to_integer<std::uint8_t>(expectedBytes[i]);
+        if (readback.data[i] != expByte) {
+            std::cout << "  [MISMATCH] " << label << " bytes=" << expectedBytes.size()
+                      << " first_diff_offset=" << i
+                      << " expected=0x" << std::hex << static_cast<unsigned>(expByte)
+                      << " actual=0x" << static_cast<unsigned>(readback.data[i])
+                      << " expected_hash=0x" << expectedHash
+                      << " actual_hash=0x" << actualHash << std::dec << '\n';
+            return false;
+        }
+    }
+    std::cout << "  [MATCH] " << label << " bytes=" << expectedBytes.size()
+              << " hash=0x" << std::hex << actualHash << std::dec
+              << " mem=[" << formatMemoryPropertyFlags(gpuBuffer.memoryProperties()) << "]\n";
     return true;
 }
 
@@ -779,14 +1104,20 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanMeshPipeline> doubleSidedMeshPipeline;
     std::optional<offroad::renderer::VulkanOverlayPipeline> overlayPipeline;
     std::vector<offroad::renderer::VulkanBuffer> overlayVertexBuffers;
+    std::optional<offroad::renderer::VulkanTrackMask> trackMask;
+    offroad::world::TireTrackSystem tireTrackSystem;
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::optional<offroad::vehicle::VehicleHierarchy> vehicle;
+    std::optional<offroad::physics::PhysicsWorld> physicsWorld;
+    std::array<std::optional<std::size_t>, 4> vehicleWheelNodeIndices{};
     std::string selectedGpuName;
     const auto vertShaderPath = resolveShaderPath("static_mesh.vert.spv");
     const auto fragShaderPath = resolveShaderPath("static_mesh.frag.spv");
     const auto shadowVertShaderPath = resolveShaderPath("shadow_depth.vert.spv");
     const auto overlayVertShaderPath = resolveShaderPath("overlay.vert.spv");
     const auto overlayFragShaderPath = resolveShaderPath("overlay.frag.spv");
+    const auto trackMaskVertShaderPath = resolveShaderPath("track_mask.vert.spv");
+    const auto trackMaskFragShaderPath = resolveShaderPath("track_mask.frag.spv");
     std::size_t selectedDeviceIndex = 0;
     {
         std::vector<std::string> presentWarnings;
@@ -974,6 +1305,26 @@ int main(int argc, char** argv) {
                   << " linear_filter=" << (shadowMap->supportsLinearFiltering() ? "true" : "false")
                   << " mem=" << (shadowMap->memorySize() / 1024) << "KiB\n";
 
+        {
+            offroad::renderer::TrackMaskConfig trackMaskConfig;
+            trackMaskConfig.frames_in_flight = frameSync->framesInFlight();
+            std::string trackMaskError;
+            trackMask = offroad::renderer::VulkanTrackMask::createFromFiles(
+                *logicalDevice,
+                trackMaskVertShaderPath,
+                trackMaskFragShaderPath,
+                trackMaskConfig,
+                trackMaskError
+            );
+            if (!trackMask) {
+                std::cerr << "Error creating track mask: " << trackMaskError << '\n';
+                return 1;
+            }
+            std::cout << "Track Mask: " << trackMask->extent().width << "x"
+                      << trackMask->extent().height << " "
+                      << trackMask->capabilityReport() << '\n';
+        }
+
         offroad::renderer::ShadowPipelineConfig shadowConfig;
         shadowConfig.depth_format = shadowMap->format();
         shadowConfig.cull_mode = VK_CULL_MODE_BACK_BIT;
@@ -1001,7 +1352,7 @@ int main(int argc, char** argv) {
         }
 
         sceneDescriptors.device = logicalDevice->handle();
-        std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+        std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[0].descriptorCount = 1;
@@ -1011,6 +1362,11 @@ int main(int argc, char** argv) {
         bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         bindings[1].descriptorCount = 1;
         bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+
+        bindings[2].binding = 2;
+        bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[2].descriptorCount = 1;
+        bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
         VkDescriptorSetLayoutCreateInfo dslInfo{};
         dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -1023,7 +1379,7 @@ int main(int argc, char** argv) {
 
         const std::uint32_t framesInFlight = frameSync->framesInFlight();
         std::array<VkDescriptorPoolSize, 2> poolSizes{};
-        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight};
+        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight * 2};
         poolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight};
 
         VkDescriptorPoolCreateInfo poolInfo{};
@@ -1069,12 +1425,17 @@ int main(int argc, char** argv) {
             shadowImgInfo.imageView = shadowMap->imageView();
             shadowImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+            VkDescriptorImageInfo trackMaskImgInfo{};
+            trackMaskImgInfo.sampler = trackMask->sampler();
+            trackMaskImgInfo.imageView = trackMask->imageView();
+            trackMaskImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
             VkDescriptorBufferInfo uboInfo{};
             uboInfo.buffer = sceneUniformBuffers.back().handle();
             uboInfo.offset = 0;
             uboInfo.range = sizeof(offroad::renderer::SceneUniforms);
 
-            std::array<VkWriteDescriptorSet, 2> writes{};
+            std::array<VkWriteDescriptorSet, 3> writes{};
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = sceneDescriptorSets[i];
             writes[0].dstBinding = 0;
@@ -1088,6 +1449,13 @@ int main(int argc, char** argv) {
             writes[1].descriptorCount = 1;
             writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             writes[1].pBufferInfo = &uboInfo;
+
+            writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[2].dstSet = sceneDescriptorSets[i];
+            writes[2].dstBinding = 2;
+            writes[2].descriptorCount = 1;
+            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[2].pImageInfo = &trackMaskImgInfo;
 
             vkUpdateDescriptorSets(
                 logicalDevice->handle(),
@@ -1145,7 +1513,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        constexpr std::size_t kMaxOverlayVertices = 16384;
+        constexpr std::size_t kMaxOverlayVertices = 65536;
         const VkDeviceSize overlayBufferBytes =
             static_cast<VkDeviceSize>(kMaxOverlayVertices * sizeof(offroad::renderer::OverlayVertex));
         overlayVertexBuffers.reserve(frameSync->framesInFlight());
@@ -1183,7 +1551,8 @@ int main(int argc, char** argv) {
                 *commandPool,
                 *loadedAsset,
                 uploadedPrimitives,
-                uploadError)) {
+                uploadError,
+                cli.verify_buffer_readback)) {
             std::cerr << "Error uploading asset '" << assetPath << "': " << uploadError << '\n';
             return 1;
         }
@@ -1213,6 +1582,7 @@ int main(int argc, char** argv) {
         };
         const std::array<float, 4> terrainBaseColor{0.21f, 0.25f, 0.13f, 1.0f};
         std::string terrainUploadError;
+        const std::size_t terrainPrimIdx = uploadedPrimitives.size();
         if (!uploadIndexedMeshToGpu(
                 *logicalDevice,
                 *commandPool,
@@ -1221,10 +1591,15 @@ int main(int argc, char** argv) {
                 terrainBaseColor,
                 terrainIdentity,
                 uploadedPrimitives,
-                terrainUploadError)) {
+                terrainUploadError,
+                std::nullopt,
+                false,
+                false,
+                cli.verify_buffer_readback)) {
             std::cerr << "Error uploading procedural terrain: " << terrainUploadError << '\n';
             return 1;
         }
+        uploadedPrimitives[terrainPrimIdx].is_terrain = true;
         std::cout << "Uploaded procedural terrain ("
                   << terrainMesh->vertices.size() << " vertices, "
                   << terrainMesh->indices.size() << " indices) as 1 mesh.\n";
@@ -1249,29 +1624,86 @@ int main(int argc, char** argv) {
 
         constexpr float kVehicleStartX = 6.0f;
         constexpr float kVehicleStartZ = 4.0f;
+        constexpr float kInitialDropHeight = 1.5f;
         const float terrainHeightAtVehicle = terrainData->sampleHeight(kVehicleStartX, kVehicleStartZ);
         const float wheelMinLocalY = vehicle->computeMainWheelsMinY().value_or(0.0f);
         const std::array<float, 3> vehicleRootPos{
             kVehicleStartX,
-            terrainHeightAtVehicle - wheelMinLocalY,
+            terrainHeightAtVehicle - wheelMinLocalY + kInitialDropHeight,
             kVehicleStartZ
         };
         vehicle->setRootPosition(vehicleRootPos);
         vehicle->updateWorldTransforms();
 
+        std::string physicsError;
+        offroad::physics::PhysicsConfig physicsConfig{};
+        physicsWorld = offroad::physics::PhysicsWorld::create(physicsConfig, physicsError);
+        if (!physicsWorld) {
+            std::cerr << "Error initializing physics world: " << physicsError << '\n';
+            return 1;
+        }
+        if (!physicsWorld->createTerrainCollider(*terrainData, physicsError)) {
+            std::cerr << "Error creating physics terrain collider: " << physicsError << '\n';
+            return 1;
+        }
+        offroad::physics::VehicleSuspensionConfig vehiclePhysConfig{};
+        vehiclePhysConfig.chassis.initial_position = vehicleRootPos;
+
+        vehicleWheelNodeIndices = {
+            vehicle->findNodeIndex("Wheel_FL"),
+            vehicle->findNodeIndex("Wheel_FR"),
+            vehicle->findNodeIndex("Wheel_RL"),
+            vehicle->findNodeIndex("Wheel_RR")
+        };
+        for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
+            if (vehicleWheelNodeIndices[w].has_value()) {
+                const auto& node = vehicle->asset().nodes[*vehicleWheelNodeIndices[w]];
+                const auto localMat = offroad::assets::toLocalMatrix(node.transform);
+                // Attach suspension 0.29 m above the GLB wheel hub so equilibrium sag aligns with GLB ride height.
+                vehiclePhysConfig.wheels[w].attachment_position = {
+                    localMat[12],
+                    localMat[13] + 0.29f,
+                    localMat[14]
+                };
+            }
+        }
+
+        if (!physicsWorld->createSuspendedVehicle(vehiclePhysConfig, physicsError)) {
+            std::cerr << "Error creating physics suspended vehicle: " << physicsError << '\n';
+            return 1;
+        }
+        vehicle->setRootMatrix(physicsWorld->chassisWorldMatrix());
+        for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
+            if (vehicleWheelNodeIndices[w].has_value()) {
+                vehicle->setNodeWorldMatrixOverride(
+                    *vehicleWheelNodeIndices[w],
+                    physicsWorld->wheelWorldMatrix(w)
+                );
+            }
+        }
+        vehicle->updateWorldTransforms();
+        physicsWorld->setTireTrackSystem(&tireTrackSystem);
+
         std::size_t vehiclePrimitiveCount = 0;
         std::string vehicleUploadError;
+        const std::size_t vehicleFirstPrimIdx = uploadedPrimitives.size();
         if (!uploadVehicleToGpu(
                 *logicalDevice,
                 *commandPool,
                 *vehicle,
                 uploadedPrimitives,
                 vehiclePrimitiveCount,
-                vehicleUploadError)) {
+                vehicleUploadError,
+                cli.vehicle_host_visible,
+                cli.verify_buffer_readback)) {
             std::cerr << "Error uploading vehicle asset '" << vehicleAssetPath << "': "
                       << vehicleUploadError << '\n';
             return 1;
         }
+
+        const char* uploadModeLabel = cli.vehicle_host_visible
+            ? "host_visible_direct (--vehicle-host-visible)"
+            : "device_local_batched (default)";
 
         std::cout << "Vehicle Diagnostics:\n"
                   << "  asset_path:     " << vehicleAssetPath << '\n'
@@ -1279,9 +1711,22 @@ int main(int argc, char** argv) {
                   << "  meshes:         " << vehicleMeshCount << '\n'
                   << "  materials:      " << vehicleMaterialCount << '\n'
                   << "  primitives:     " << vehiclePrimitiveCount << '\n'
+                  << "  upload_mode:    " << uploadModeLabel << '\n'
                   << "  world_position: [" << vehicleRootPos[0] << ", "
                   << vehicleRootPos[1] << ", " << vehicleRootPos[2] << "]\n"
                   << "  forward:        [0, 0, -1] (engine -Z)\n"
+                  << "Physics Diagnostics:\n"
+                  << "  fixed_dt:       " << physicsConfig.fixed_timestep_seconds << " s\n"
+                  << "  max_substeps:   " << physicsConfig.max_substeps_per_frame << '\n'
+                  << "  chassis_mass:   " << vehiclePhysConfig.chassis.mass_kg << " kg\n"
+                  << "  chassis_box:    [" << (vehiclePhysConfig.chassis.half_extents[0] * 2.0f) << ", "
+                  << (vehiclePhysConfig.chassis.half_extents[1] * 2.0f) << ", "
+                  << (vehiclePhysConfig.chassis.half_extents[2] * 2.0f) << "] m\n"
+                  << "  wheels:         " << physicsWorld->wheelCount()
+                  << " (r=" << vehiclePhysConfig.wheels[0].radius
+                  << " m, w=" << vehiclePhysConfig.wheels[0].width
+                  << " m, travel=[" << vehiclePhysConfig.wheels[0].suspension_min_length
+                  << ", " << vehiclePhysConfig.wheels[0].suspension_max_length << "] m)\n"
                   << "Render State Diagnostics:\n"
                   << "  depth_format:   " << offroad::renderer::formatVkFormat(depthImage->format()) << '\n'
                   << "  depth_extent:   " << offroad::renderer::formatExtent2D(depthImage->extent()) << '\n'
@@ -1289,6 +1734,87 @@ int main(int argc, char** argv) {
                   << "  color_format:   " << offroad::renderer::formatVkFormat(swapchain->imageFormat()) << '\n'
                   << "  cull_mode:      VK_CULL_MODE_BACK_BIT\n"
                   << "  front_face:     VK_FRONT_FACE_COUNTER_CLOCKWISE\n";
+
+        if (cli.verify_buffer_readback) {
+            std::cout << "Buffer Readback Verification:\n";
+            bool allMatched = true;
+            allMatched &= verifyBufferReadback(
+                *logicalDevice,
+                *commandPool,
+                "Terrain.VB",
+                uploadedPrimitives[terrainPrimIdx].vertex_buffer,
+                std::as_bytes(std::span<const offroad::assets::AssetVertex>(terrainMesh->vertices))
+            );
+            allMatched &= verifyBufferReadback(
+                *logicalDevice,
+                *commandPool,
+                "Terrain.IB",
+                uploadedPrimitives[terrainPrimIdx].index_buffer,
+                std::as_bytes(std::span<const std::uint32_t>(terrainMesh->indices))
+            );
+
+            std::vector<PendingVehiclePrimitive> expectedVehiclePrims;
+            if (!vehicle->asset().root_nodes.empty()) {
+                for (std::size_t rootIdx : vehicle->asset().root_nodes) {
+                    collectVehiclePrimitivesRecursive(*vehicle, rootIdx, expectedVehiclePrims);
+                }
+            } else if (!vehicle->asset().nodes.empty()) {
+                collectVehiclePrimitivesRecursive(*vehicle, 0, expectedVehiclePrims);
+            }
+
+            std::size_t smallIdx = 0;
+            std::size_t largeIdx = 0;
+            std::optional<std::size_t> wheelFlIdx;
+            for (std::size_t i = 0; i < expectedVehiclePrims.size(); ++i) {
+                const auto vSize = expectedVehiclePrims[i].primitive->vertices.size();
+                if (vSize < expectedVehiclePrims[smallIdx].primitive->vertices.size()) {
+                    smallIdx = i;
+                }
+                if (vSize > expectedVehiclePrims[largeIdx].primitive->vertices.size()) {
+                    largeIdx = i;
+                }
+                const auto ni = expectedVehiclePrims[i].node_index;
+                if (!wheelFlIdx.has_value() && ni < vehicle->asset().nodes.size() &&
+                    vehicle->asset().nodes[ni].name == "Wheel_FL") {
+                    wheelFlIdx = i;
+                }
+            }
+
+            auto checkVehiclePrim = [&](const char* tag, std::size_t idx) {
+                if (idx >= expectedVehiclePrims.size() ||
+                    vehicleFirstPrimIdx + idx >= uploadedPrimitives.size()) {
+                    return;
+                }
+                const auto& exp = expectedVehiclePrims[idx];
+                const auto& gpu = uploadedPrimitives[vehicleFirstPrimIdx + idx];
+                const std::string nodeName = (exp.node_index < vehicle->asset().nodes.size())
+                    ? vehicle->asset().nodes[exp.node_index].name
+                    : std::string("<unknown>");
+                const std::string vbLabel = std::string(tag) + "(" + nodeName + ").VB";
+                const std::string ibLabel = std::string(tag) + "(" + nodeName + ").IB";
+                allMatched &= verifyBufferReadback(
+                    *logicalDevice,
+                    *commandPool,
+                    vbLabel.c_str(),
+                    gpu.vertex_buffer,
+                    std::as_bytes(std::span<const offroad::assets::AssetVertex>(exp.primitive->vertices))
+                );
+                allMatched &= verifyBufferReadback(
+                    *logicalDevice,
+                    *commandPool,
+                    ibLabel.c_str(),
+                    gpu.index_buffer,
+                    std::as_bytes(std::span<const std::uint32_t>(exp.primitive->indices))
+                );
+            };
+
+            checkVehiclePrim("DefenderSmall", smallIdx);
+            checkVehiclePrim("DefenderLarge", largeIdx);
+            if (wheelFlIdx.has_value()) {
+                checkVehiclePrim("DefenderWheel", *wheelFlIdx);
+            }
+            std::cout << "  readback_summary: " << (allMatched ? "ALL_MATCH" : "MISMATCH_DETECTED") << '\n';
+        }
     }
 
     auto recreateSwapchain = [&]() -> bool {
@@ -1470,38 +1996,144 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto camera = offroad::renderer::FreeFlyCamera::fromLookAt(
-        {-18.0f, 38.0f, 95.0f},
-        {12.0f, 1.5f, 0.0f},
+    const auto initialFreeFlyCamera = offroad::renderer::FreeFlyCamera::fromLookAt(
+        {4.44f, 2.898f, 8.94f},
+        {6.0f, 1.0f, 4.0f},
         {0.0f, 1.0f, 0.0f}
     );
+    offroad::renderer::SceneCameraController camera(initialFreeFlyCamera);
     auto lastFrameTime = std::chrono::steady_clock::now();
     offroad::renderer::FpsCounter fpsCounter;
-    constexpr std::size_t kMaxOverlayVertices = 16384;
+    constexpr std::size_t kMaxOverlayVertices = 65536;
     std::array<offroad::renderer::OverlayVertex, kMaxOverlayVertices> overlayVertices{};
-    std::array<char, 256> overlayTextBuf{};
+    std::array<char, 1024> overlayTextBuf{};
     std::size_t overlayVertexCount = 0;
     std::uint32_t lastOverlayFps = std::numeric_limits<std::uint32_t>::max();
     bool lastOverlayHasSample = false;
+    bool lastOverlayPaused = true;
+    constexpr bool kDefaultShowSuspensionDiagnostics = true;
+    bool showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
+    bool lastOverlayDiag = showSuspensionDiagnostics;
+    bool lastOverlayPlacement = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
+    auto lastOverlayCamMode = camera.mode();
+    auto lastDiagRefreshTime = std::chrono::steady_clock::now();
+    constexpr auto kDiagRefreshInterval = std::chrono::milliseconds(125);
 
-    auto rebuildOverlayVertices = [&](bool hasSample, std::uint32_t fpsValue) {
-        const int written = hasSample
+    auto rebuildOverlayVertices = [&](bool hasSample, std::uint32_t fpsValue, bool isPaused, bool showDiag, bool showPlacement) {
+        const char* simStatus = isPaused ? "SIMULATION PAUSED" : "SIMULATION RUNNING";
+        int written = hasSample
             ? std::snprintf(
                 overlayTextBuf.data(),
                 overlayTextBuf.size(),
-                "GPU: %s\nFPS: %u",
+                "GPU: %s\nFPS: %u\n%s | CAM: %s (C)",
                 selectedGpuName.c_str(),
-                fpsValue
+                fpsValue,
+                simStatus,
+                camera.modeLabel()
             )
             : std::snprintf(
                 overlayTextBuf.data(),
                 overlayTextBuf.size(),
-                "GPU: %s\nFPS: --",
-                selectedGpuName.c_str()
+                "GPU: %s\nFPS: --\n%s | CAM: %s (C)",
+                selectedGpuName.c_str(),
+                simStatus,
+                camera.modeLabel()
             );
-        const std::size_t textLen = (written > 0)
+        std::size_t textLen = (written > 0)
             ? std::min(static_cast<std::size_t>(written), overlayTextBuf.size() - 1)
             : 0;
+
+        if (showPlacement && physicsWorld && textLen + 1 < overlayTextBuf.size()) {
+            const auto pos = physicsWorld->chassisPosition();
+            const int placeWritten = std::snprintf(
+                overlayTextBuf.data() + textLen,
+                overlayTextBuf.size() - textLen,
+                "\n\nVEHICLE PLACEMENT MODE (F4)\n"
+                "KP4/KP6: X | KP8/KP2: Z | KP7/KP9: Y | KP1/KP3: Yaw\n"
+                "POS X=%.2fm Y=%.2fm Z=%.2fm",
+                pos[0], pos[1], pos[2]
+            );
+            if (placeWritten > 0) {
+                textLen = std::min(
+                    textLen + static_cast<std::size_t>(placeWritten),
+                    overlayTextBuf.size() - 1
+                );
+            }
+        }
+
+        if (showDiag && physicsWorld) {
+            const auto t = physicsWorld->vehicleTelemetry();
+            if (t.valid && textLen + 1 < overlayTextBuf.size()) {
+                std::array<char, 24> longSlopeBuf{};
+                std::array<char, 24> latSlopeBuf{};
+                if (t.terrain_slope.longitudinal_valid) {
+                    std::snprintf(longSlopeBuf.data(), longSlopeBuf.size(), "%+.1fdeg", t.terrain_slope.longitudinal_deg);
+                } else {
+                    std::snprintf(longSlopeBuf.data(), longSlopeBuf.size(), "N/A");
+                }
+                if (t.terrain_slope.lateral_valid) {
+                    std::snprintf(latSlopeBuf.data(), latSlopeBuf.size(), "%+.1fdeg", t.terrain_slope.lateral_deg);
+                } else {
+                    std::snprintf(latSlopeBuf.data(), latSlopeBuf.size(), "N/A");
+                }
+                std::array<char, 8> gearBuf{};
+                if (t.current_gear < 0) {
+                    std::snprintf(gearBuf.data(), gearBuf.size(), "R");
+                } else if (t.current_gear == 0) {
+                    std::snprintf(gearBuf.data(), gearBuf.size(), "N");
+                } else {
+                    std::snprintf(gearBuf.data(), gearBuf.size(), "D%d", t.current_gear);
+                }
+                std::array<char, 16> comHeightBuf{};
+                if (t.com_height_valid) {
+                    std::snprintf(comHeightBuf.data(), comHeightBuf.size(), "%.2fm", t.com_height_above_ground_m);
+                } else {
+                    std::snprintf(comHeightBuf.data(), comHeightBuf.size(), "N/A");
+                }
+
+                const int diagWritten = std::snprintf(
+                    overlayTextBuf.data() + textLen,
+                    overlayTextBuf.size() - textLen,
+                    "\n\nSUSPENSION DIAGNOSTICS (F3)\n"
+                    "%s len=%.3fm comp=%.0f%% vel=%+.2fm/s F=%6.0fN w=%+5.1fr/s %s\n"
+                    "%s len=%.3fm comp=%.0f%% vel=%+.2fm/s F=%6.0fN w=%+5.1fr/s %s\n"
+                    "%s len=%.3fm comp=%.0f%% vel=%+.2fm/s F=%6.0fN w=%+5.1fr/s %s\n"
+                    "%s len=%.3fm comp=%.0f%% vel=%+.2fm/s F=%6.0fN w=%+5.1fr/s %s\n"
+                    "SLIP FL(%.2f,%.1fd) FR(%.2f,%.1fd) RL(%.2f,%.1fd) RR(%.2f,%.1fd)\n"
+                    "CHASSIS v=%.2fm/s vy=%+.2fm/s\n"
+                    "ATTITUDE: pitch=%+.1fdeg roll=%+.1fdeg rollRate=%+.1fdeg/s\n"
+                    "DYN: comH=%s latA=%+.2fm/s2 (%+.2fg)\n"
+                    "TERRAIN: longitudinal=%s lateral=%s\n"
+                    "DRIVE thr=%.2f brk=%.2f hb=%.0f gear=%s rpm=%.0f\n"
+                    "STEER in=%+.2f FL=%+.1fdeg FR=%+.1fdeg",
+                    t.wheels[0].label, t.wheels[0].suspension_length_m, t.wheels[0].compression_norm * 100.0f,
+                    t.wheels[0].suspension_velocity_mps, t.wheels[0].spring_force_n, t.wheels[0].angular_velocity_rad_s, t.wheels[0].has_contact ? "HIT" : "AIR",
+                    t.wheels[1].label, t.wheels[1].suspension_length_m, t.wheels[1].compression_norm * 100.0f,
+                    t.wheels[1].suspension_velocity_mps, t.wheels[1].spring_force_n, t.wheels[1].angular_velocity_rad_s, t.wheels[1].has_contact ? "HIT" : "AIR",
+                    t.wheels[2].label, t.wheels[2].suspension_length_m, t.wheels[2].compression_norm * 100.0f,
+                    t.wheels[2].suspension_velocity_mps, t.wheels[2].spring_force_n, t.wheels[2].angular_velocity_rad_s, t.wheels[2].has_contact ? "HIT" : "AIR",
+                    t.wheels[3].label, t.wheels[3].suspension_length_m, t.wheels[3].compression_norm * 100.0f,
+                    t.wheels[3].suspension_velocity_mps, t.wheels[3].spring_force_n, t.wheels[3].angular_velocity_rad_s, t.wheels[3].has_contact ? "HIT" : "AIR",
+                    t.wheels[0].longitudinal_slip, t.wheels[0].lateral_slip_deg,
+                    t.wheels[1].longitudinal_slip, t.wheels[1].lateral_slip_deg,
+                    t.wheels[2].longitudinal_slip, t.wheels[2].lateral_slip_deg,
+                    t.wheels[3].longitudinal_slip, t.wheels[3].lateral_slip_deg,
+                    t.chassis_speed_mps, t.chassis_vertical_velocity_mps,
+                    t.chassis_pitch_deg, t.chassis_roll_deg, t.roll_angular_velocity_deg_s,
+                    comHeightBuf.data(), t.lateral_acceleration_mps2, t.lateral_acceleration_g,
+                    longSlopeBuf.data(), latSlopeBuf.data(),
+                    t.throttle_input, t.brake_input, t.hand_brake_input, gearBuf.data(), t.engine_rpm,
+                    t.steering_input, t.wheels[0].steer_angle_deg, t.wheels[1].steer_angle_deg
+                );
+                if (diagWritten > 0) {
+                    textLen = std::min(
+                        textLen + static_cast<std::size_t>(diagWritten),
+                        overlayTextBuf.size() - 1
+                    );
+                }
+            }
+        }
+
         const offroad::renderer::OverlayTextStyle overlayStyle{};
         overlayVertexCount = offroad::renderer::buildOverlayTextVertices(
             std::string_view(overlayTextBuf.data(), textLen),
@@ -1510,8 +2142,18 @@ int main(int argc, char** argv) {
         );
         lastOverlayHasSample = hasSample;
         lastOverlayFps = fpsValue;
+        lastOverlayPaused = isPaused;
+        lastOverlayDiag = showDiag;
+        lastOverlayPlacement = showPlacement;
+        lastOverlayCamMode = camera.mode();
     };
-    rebuildOverlayVertices(false, 0);
+    rebuildOverlayVertices(
+        false,
+        0,
+        physicsWorld ? physicsWorld->isPaused() : true,
+        showSuspensionDiagnostics,
+        lastOverlayPlacement
+    );
     bool loggedInitialVehicleDraws = false;
     std::uint32_t tracedFrames = 0;
 
@@ -1529,6 +2171,56 @@ int main(int argc, char** argv) {
         }
         if (window->shouldClose()) {
             break;
+        }
+
+        if (window->consumePauseToggleRequested() && physicsWorld) {
+            physicsWorld->togglePaused();
+        }
+        if (window->consumeDiagnosticOverlayToggleRequested()) {
+            showSuspensionDiagnostics = !showSuspensionDiagnostics;
+        }
+        if (window->consumePlacementModeToggleRequested() && physicsWorld) {
+            physicsWorld->togglePlacementMode();
+        }
+        if (window->consumeCameraModeToggleRequested()) {
+            camera.toggleMode();
+        }
+        if (window->consumeHandbrakeToggleRequested() && physicsWorld) {
+            if (!physicsWorld->hasStartedSimulation()) {
+                physicsWorld->setPaused(false);
+            } else if (!physicsWorld->isPaused()) {
+                physicsWorld->toggleHandBrake();
+            }
+        }
+        bool sceneReset = false;
+        if (window->consumeSceneResetRequested() && physicsWorld) {
+            std::string resetError;
+            if (!physicsWorld->resetScene(resetError)) {
+                std::cerr << "Scene reset failed: " << resetError << '\n';
+                return 1;
+            }
+            if (trackMask) {
+                trackMask->requestClear();
+            }
+            camera.reset();
+            showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
+            if (vehicle && physicsWorld->hasChassisBody()) {
+                vehicle->clearNodeWorldMatrixOverrides();
+                vehicle->setRootMatrix(physicsWorld->chassisWorldMatrix());
+                if (physicsWorld->hasVehicleConstraint()) {
+                    for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
+                        if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
+                            vehicle->setNodeWorldMatrixOverride(
+                                *vehicleWheelNodeIndices[w],
+                                physicsWorld->wheelWorldMatrix(w)
+                            );
+                        }
+                    }
+                }
+                vehicle->updateWorldTransforms();
+        physicsWorld->setTireTrackSystem(&tireTrackSystem);
+            }
+            sceneReset = true;
         }
 
         const bool resizeEvent = window->consumeFramebufferResized();
@@ -1566,22 +2258,104 @@ int main(int argc, char** argv) {
         lastFrameTime = frameNow;
 
         offroad::renderer::FreeFlyCameraInput cameraInput;
+        float steeringTarget = 0.0f;
+        float driveTarget = 0.0f;
+        bool placementMoved = false;
         const auto [mouseDeltaX, mouseDeltaY] = window->consumeMouseDelta();
         if (window->isFocused()) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             if (keys) {
-                cameraInput.move_forward = keys[SDL_SCANCODE_UP];
-                cameraInput.move_backward = keys[SDL_SCANCODE_DOWN];
-                cameraInput.strafe_left = keys[SDL_SCANCODE_LEFT];
-                cameraInput.strafe_right = keys[SDL_SCANCODE_RIGHT];
-                cameraInput.speed_boost = keys[SDL_SCANCODE_LSHIFT];
+                if (camera.mode() == offroad::renderer::CameraMode::FreeFly) {
+                    cameraInput.move_forward = keys[SDL_SCANCODE_UP];
+                    cameraInput.move_backward = keys[SDL_SCANCODE_DOWN];
+                    cameraInput.strafe_left = keys[SDL_SCANCODE_LEFT];
+                    cameraInput.strafe_right = keys[SDL_SCANCODE_RIGHT];
+                    cameraInput.speed_boost = keys[SDL_SCANCODE_LSHIFT];
+                }
+
+                const bool steerLeft = keys[SDL_SCANCODE_A];
+                const bool steerRight = keys[SDL_SCANCODE_D];
+                steeringTarget = (steerRight ? 1.0f : 0.0f) - (steerLeft ? 1.0f : 0.0f);
+
+                const bool driveForward = keys[SDL_SCANCODE_W];
+                const bool driveReverseOrBrake = keys[SDL_SCANCODE_S];
+                driveTarget = (driveForward ? 1.0f : 0.0f) - (driveReverseOrBrake ? 1.0f : 0.0f);
+
+                if (physicsWorld && physicsWorld->isPlacementModeActive() && deltaSeconds > 0.0f) {
+                    const float moveX =
+                        (keys[SDL_SCANCODE_KP_6] ? 1.0f : 0.0f) -
+                        (keys[SDL_SCANCODE_KP_4] ? 1.0f : 0.0f);
+                    const float moveY =
+                        (keys[SDL_SCANCODE_KP_7] ? 1.0f : 0.0f) -
+                        (keys[SDL_SCANCODE_KP_9] ? 1.0f : 0.0f);
+                    const float moveZ =
+                        (keys[SDL_SCANCODE_KP_2] ? 1.0f : 0.0f) -
+                        (keys[SDL_SCANCODE_KP_8] ? 1.0f : 0.0f);
+                    const float lenSq = moveX * moveX + moveY * moveY + moveZ * moveZ;
+                    if (lenSq > 0.0f) {
+                        const float scale =
+                            (physicsWorld->preSimulationMoveSpeedMps() * deltaSeconds) /
+                            std::sqrt(lenSq);
+                        placementMoved = physicsWorld->translateVehiclePreSimulation({
+                            moveX * scale,
+                            moveY * scale,
+                            moveZ * scale
+                        });
+                    }
+                    const float yawDir =
+                        (keys[SDL_SCANCODE_KP_1] ? 1.0f : 0.0f) -
+                        (keys[SDL_SCANCODE_KP_3] ? 1.0f : 0.0f);
+                    if (yawDir != 0.0f) {
+                        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+                        const float deltaYawRad =
+                            yawDir * physicsWorld->preSimulationYawSpeedDegPerSec() * kDegToRad * deltaSeconds;
+                        placementMoved = physicsWorld->rotateVehicleYawPreSimulation(deltaYawRad) || placementMoved;
+                    }
+                }
             }
-            if (window->isMouseLookActive()) {
+            if (camera.mode() == offroad::renderer::CameraMode::FreeFly &&
+                window->isMouseLookActive()) {
                 cameraInput.look_delta_x = mouseDeltaX;
                 cameraInput.look_delta_y = mouseDeltaY;
             }
         }
-        camera.update(cameraInput, deltaSeconds);
+
+        if (physicsWorld && !physicsWorld->isPaused()) {
+            physicsWorld->setSteeringTarget(steeringTarget);
+            physicsWorld->setDriveTarget(driveTarget);
+            const auto stepRes = physicsWorld->stepFrame(deltaSeconds);
+            if (!stepRes.step_succeeded) {
+                std::cerr << "Physics simulation step failed.\n";
+                return 1;
+            }
+        }
+
+        if ((placementMoved || (physicsWorld && !physicsWorld->isPaused())) &&
+            vehicle && physicsWorld && physicsWorld->hasChassisBody()) {
+            vehicle->setRootMatrix(physicsWorld->interpolatedChassisWorldMatrix());
+            if (physicsWorld->hasVehicleConstraint()) {
+                for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
+                    if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
+                        vehicle->setNodeWorldMatrixOverride(
+                            *vehicleWheelNodeIndices[w],
+                            physicsWorld->interpolatedWheelWorldMatrix(w)
+                        );
+                    }
+                }
+            }
+            vehicle->updateWorldTransforms();
+        physicsWorld->setTireTrackSystem(&tireTrackSystem);
+        }
+
+        {
+            std::array<float, 3> vehPos{6.0f, 1.0f, 4.0f};
+            std::array<float, 3> vehFwd{0.0f, 0.0f, -1.0f};
+            if (physicsWorld && physicsWorld->hasChassisBody()) {
+                vehPos = physicsWorld->interpolatedChassisPosition();
+                vehFwd = physicsWorld->interpolatedChassisForward();
+            }
+            camera.update(cameraInput, vehPos, vehFwd, deltaSeconds);
+        }
 
         const auto extent = swapchain->extent();
         const float aspect = (extent.height > 0)
@@ -1592,27 +2366,21 @@ int main(int argc, char** argv) {
         const auto proj = offroad::renderer::perspectiveVulkan(kFov45Radians, aspect, 0.5f, 400.0f);
         const auto viewProj = offroad::renderer::mulMat4(proj, view);
 
-        // Directional sun shadow frustum centered around Defender 90 + nearby trees/terrain.
+        // Directional sun shadow frustum follows the Defender 90 so both the vehicle and its
+        // cast shadow stay within the 2048x2048 shadow map across placement and driving.
         constexpr float kLightDirLen = 0.99644368f; // length of (-0.75, 0.40, 0.52)
         const std::array<float, 3> sunDir{
             -0.75f / kLightDirLen,
             0.40f / kLightDirLen,
             0.52f / kLightDirLen
         };
-        const std::array<float, 3> shadowTarget{3.0f, 0.0f, 2.0f};
-        constexpr float kSunDistance = 80.0f;
-        const std::array<float, 3> shadowEye{
-            shadowTarget[0] + sunDir[0] * kSunDistance,
-            shadowTarget[1] + sunDir[1] * kSunDistance,
-            shadowTarget[2] + sunDir[2] * kSunDistance
-        };
-        const auto lightView = offroad::renderer::lookAt(shadowEye, shadowTarget, {0.0f, 1.0f, 0.0f});
-        const auto lightProj = offroad::renderer::orthographicVulkan(-36.0f, 36.0f, -36.0f, 36.0f, 1.0f, 180.0f);
-        const auto lightViewProj = offroad::renderer::mulMat4(lightProj, lightView);
-
-        if (vehicle) {
-            vehicle->updateWorldTransforms();
-        }
+        const std::array<float, 3> shadowTarget = (physicsWorld && physicsWorld->hasChassisBody())
+            ? physicsWorld->interpolatedChassisPosition()
+            : std::array<float, 3>{3.0f, 0.0f, 2.0f};
+        const auto lightViewProj = offroad::renderer::computeDirectionalShadowViewProj(
+            shadowTarget,
+            sunDir
+        );
 
         const std::uint32_t frameIdx = frameSync->currentFrameIndex();
         {
@@ -1651,6 +2419,7 @@ int main(int argc, char** argv) {
             std::memcpy(cmd.push_constants.model, modelMatrix.data(), sizeof(cmd.push_constants.model));
             std::memcpy(cmd.push_constants.base_color, prim.base_color.data(), sizeof(cmd.push_constants.base_color));
             cmd.push_constants.flags[0] = prim.double_sided ? 1u : 0u;
+            cmd.push_constants.flags[1] = prim.is_terrain ? 1u : 0u;
             std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
             cmd.shadow_pipeline = prim.double_sided
                 ? doubleSidedShadowPipeline->handle()
@@ -1702,11 +2471,18 @@ int main(int argc, char** argv) {
                           << " pi=" << primInNode
                           << " vb=0x" << std::hex << reinterpret_cast<std::uintptr_t>(cmd.vertex_buffer)
                           << " (" << std::dec << prim.vertex_buffer.size() << "B, h=0x"
-                          << std::hex << prim.vertex_hash << ")"
+                          << std::hex << prim.vertex_hash << ", mem=["
+                          << formatMemoryPropertyFlags(prim.vertex_buffer.memoryProperties()) << "])"
                           << " ib=0x" << reinterpret_cast<std::uintptr_t>(cmd.index_buffer)
                           << " (" << std::dec << prim.index_buffer.size() << "B, h=0x"
-                          << std::hex << prim.index_hash << ")"
+                          << std::hex << prim.index_hash << ", mem=["
+                          << formatMemoryPropertyFlags(prim.index_buffer.memoryProperties()) << "])"
                           << std::dec
+                          << " mode=" << (prim.host_visible_direct
+                                            ? "host_visible_direct"
+                                            : (prim.batched_device_local
+                                                   ? "device_local_batched"
+                                                   : "device_local_staging"))
                           << " idx=" << cmd.index_count
                           << " color=[" << cmd.push_constants.base_color[0] << ","
                           << cmd.push_constants.base_color[1] << ","
@@ -1716,9 +2492,27 @@ int main(int argc, char** argv) {
             }
         }
 
+        const bool physicsPaused = physicsWorld ? physicsWorld->isPaused() : true;
+        const bool placementModeActive = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
+        const bool diagIntervalElapsed = showSuspensionDiagnostics &&
+            ((now - lastDiagRefreshTime) >= kDiagRefreshInterval);
         if (fpsCounter.hasSample() != lastOverlayHasSample ||
-            (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps)) {
-            rebuildOverlayVertices(fpsCounter.hasSample(), fpsCounter.fps());
+            (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps) ||
+            physicsPaused != lastOverlayPaused ||
+            showSuspensionDiagnostics != lastOverlayDiag ||
+            placementModeActive != lastOverlayPlacement ||
+            camera.mode() != lastOverlayCamMode ||
+            placementMoved ||
+            sceneReset ||
+            diagIntervalElapsed) {
+            rebuildOverlayVertices(
+                fpsCounter.hasSample(),
+                fpsCounter.fps(),
+                physicsPaused,
+                showSuspensionDiagnostics,
+                placementModeActive
+            );
+            lastDiagRefreshTime = now;
         }
 
         const offroad::renderer::OverlayDrawData overlayDrawData{
@@ -1730,6 +2524,13 @@ int main(int argc, char** argv) {
                 overlayVertexCount
             )
         };
+
+        if (trackMask) {
+            const auto newTrackSegments = tireTrackSystem.consumePendingSegments();
+            if (!newTrackSegments.empty()) {
+                trackMask->enqueueSegments(newTrackSegments);
+            }
+        }
 
         std::string frameError;
         const std::uint32_t frameIdxBefore = frameSync->currentFrameIndex();
@@ -1743,7 +2544,8 @@ int main(int argc, char** argv) {
             clearColor,
             frameError,
             &overlayDrawData,
-            &shadowPassData
+            &shadowPassData,
+            trackMask ? &*trackMask : nullptr
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore
