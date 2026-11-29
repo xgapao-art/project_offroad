@@ -77,6 +77,21 @@ if(NOT Jolt_FOUND)
     FetchContent_MakeAvailable(JoltPhysics)
 endif()
 
+FetchContent_Declare(
+    miniaudio
+    GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+    GIT_TAG        0.11.22
+    GIT_SHALLOW    TRUE
+    SOURCE_SUBDIR  non_existent_subdir
+)
+FetchContent_MakeAvailable(miniaudio)
+
+add_library(miniaudio_headers INTERFACE)
+target_include_directories(miniaudio_headers
+    SYSTEM INTERFACE
+        "${miniaudio_SOURCE_DIR}"
+)
+
 add_library(project_offroad_warnings INTERFACE)
 target_compile_options(project_offroad_warnings
     INTERFACE
@@ -105,6 +120,45 @@ target_link_libraries(project_offroad_core
     PRIVATE
         nlohmann_json::nlohmann_json
         project_offroad_warnings
+)
+
+add_library(project_offroad_miniaudio STATIC
+    src/audio/MiniaudioImpl.cpp
+)
+
+target_link_libraries(project_offroad_miniaudio
+    PUBLIC
+        miniaudio_headers
+)
+
+target_compile_options(project_offroad_miniaudio
+    PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-w>
+)
+
+add_library(project_offroad_audio STATIC
+    src/audio/AudioClipLoader.cpp
+    src/audio/AudioClipLoader.hpp
+    src/audio/AudioSystem.cpp
+    src/audio/AudioSystem.hpp
+    src/audio/AudioTelemetry.hpp
+    src/audio/DieselEngineSynth.cpp
+    src/audio/DieselEngineSynth.hpp
+    src/audio/SampledDieselEngine.cpp
+    src/audio/SampledDieselEngine.hpp
+    src/audio/SpscRingBuffer.hpp
+)
+
+target_include_directories(project_offroad_audio
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(project_offroad_audio
+    PRIVATE
+        project_offroad_miniaudio
+        project_offroad_warnings
+        $<$<PLATFORM_ID:Linux>:pthread dl m>
 )
 
 add_library(project_offroad_assets STATIC
@@ -283,6 +337,7 @@ target_link_libraries(offroad_asset_inspect
 target_link_libraries(project_offroad
     PRIVATE
         project_offroad_assets
+        project_offroad_audio
         project_offroad_core
         project_offroad_physics
         project_offroad_platform
@@ -345,6 +400,20 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/defender90_prototype01.glb"
         "$<TARGET_FILE_DIR:project_offroad>/assets/vehicles/defender90_prototype01.glb"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:project_offroad>/assets/audio"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/diesel_candidate03_loop_81p5-87s.wav"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/audio/diesel_candidate03_loop_81p5-87s.wav"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_01_idle_0-6s.wav"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/audio/drive2_01_idle_0-6s.wav"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_acceleration_candidate_09-16s.wav"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/audio/drive2_acceleration_candidate_09-16s.wav"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/diesel_sustained_load_loop.wav"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/audio/diesel_sustained_load_loop.wav"
     COMMENT "Staging default configuration, shaders, and assets alongside executable"
 )
 

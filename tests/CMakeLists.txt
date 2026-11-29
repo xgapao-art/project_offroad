@@ -458,3 +458,48 @@ add_test(
     NAME "Renderer.VulkanTrackMask"
     COMMAND vulkan_track_mask_tests "${CMAKE_BINARY_DIR}/shaders"
 )
+
+add_executable(diesel_engine_synth_tests
+    diesel_engine_synth_test.cpp
+)
+
+target_link_libraries(diesel_engine_synth_tests
+    PRIVATE
+        project_offroad_audio
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Audio.DieselEngineSynth"
+    COMMAND diesel_engine_synth_tests
+)
+
+add_executable(audio_system_tests
+    audio_system_test.cpp
+)
+
+target_link_libraries(audio_system_tests
+    PRIVATE
+        project_offroad_audio
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Audio.AudioSystem"
+    COMMAND audio_system_tests "${CMAKE_SOURCE_DIR}/assets/audio"
+)
+
+add_executable(sampled_diesel_engine_tests
+    sampled_diesel_engine_test.cpp
+)
+
+target_link_libraries(sampled_diesel_engine_tests
+    PRIVATE
+        project_offroad_audio
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Audio.SampledDieselEngine"
+    COMMAND sampled_diesel_engine_tests "${CMAKE_SOURCE_DIR}/assets/audio"
+)

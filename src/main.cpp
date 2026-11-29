@@ -1,5 +1,6 @@
 #include "assets/AssetModel.hpp"
 #include "assets/GlbLoader.hpp"
+#include "audio/AudioSystem.hpp"
 #include "core/CliOptions.hpp"
 #include "core/Config.hpp"
 #include "physics/PhysicsWorld.hpp"
@@ -1109,6 +1110,7 @@ int main(int argc, char** argv) {
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::optional<offroad::vehicle::VehicleHierarchy> vehicle;
     std::optional<offroad::physics::PhysicsWorld> physicsWorld;
+    std::optional<offroad::audio::AudioSystem> audioSystem;
     std::array<std::optional<std::size_t>, 4> vehicleWheelNodeIndices{};
     std::string selectedGpuName;
     const auto vertShaderPath = resolveShaderPath("static_mesh.vert.spv");
@@ -1683,6 +1685,37 @@ int main(int argc, char** argv) {
         }
         vehicle->updateWorldTransforms();
         physicsWorld->setTireTrackSystem(&tireTrackSystem);
+
+        {
+            offroad::audio::AudioSystemConfig audioConfig{};
+            audioConfig.mode = offroad::audio::EngineAudioMode::SampledWithSynthFallback;
+            audioConfig.clip_paths.idle_main_wav = resolveBaseRelativePath(
+                std::filesystem::path("assets") / "audio" / "diesel_candidate03_loop_81p5-87s.wav"
+            );
+            audioConfig.clip_paths.idle_alt_wav = resolveBaseRelativePath(
+                std::filesystem::path("assets") / "audio" / "drive2_01_idle_0-6s.wav"
+            );
+            audioConfig.clip_paths.accel_wav = resolveBaseRelativePath(
+                std::filesystem::path("assets") / "audio" / "drive2_acceleration_candidate_09-16s.wav"
+            );
+            audioConfig.clip_paths.sustained_load_wav = resolveBaseRelativePath(
+                std::filesystem::path("assets") / "audio" / "diesel_sustained_load_loop.wav"
+            );
+
+            std::string audioError;
+            audioSystem = offroad::audio::AudioSystem::create(audioConfig, audioError);
+            if (!audioSystem) {
+                std::cerr << "Warning: audio initialization failed (" << audioError
+                          << "); continuing without audio.\n";
+            } else {
+                std::cout << "Audio: source="
+                          << (audioSystem->isUsingSampledEngine() ? "Sampled" : "SynthFallback")
+                          << " backend=" << audioSystem->backendName()
+                          << " rate=" << audioSystem->sampleRate() << " Hz"
+                          << " channels=" << audioSystem->channels()
+                          << " detail=[" << audioSystem->audioSourceSummary() << "]\n";
+            }
+        }
 
         std::size_t vehiclePrimitiveCount = 0;
         std::string vehicleUploadError;
@@ -2330,6 +2363,28 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (audioSystem && physicsWorld) {
+            const auto vt = physicsWorld->vehicleTelemetry();
+            offroad::audio::AudioTelemetry at{};
+            at.valid = vt.valid;
+            at.paused = physicsWorld->isPaused();
+            at.engine_running = vt.valid;
+            at.engine_rpm = vt.engine_rpm;
+            at.throttle = vt.throttle_input;
+            at.gear = vt.current_gear;
+            // Initial acoustic-load approximation from throttle, gear engagement,
+            // and normalized RPM (not actual Jolt engine torque).
+            const float rpmNorm = std::clamp((vt.engine_rpm - 900.0f) / (4500.0f - 900.0f), 0.0f, 1.0f);
+            const float inGearFactor = (vt.current_gear != 0) ? 1.0f : 0.35f;
+            at.acoustic_load = std::clamp(
+                vt.throttle_input * (0.65f + 0.35f * inGearFactor) + rpmNorm * 0.20f,
+                0.0f,
+                1.0f
+            );
+            at.master_gain = 1.0f;
+            (void)audioSystem->publishTelemetry(at);
+        }
+
         if ((placementMoved || (physicsWorld && !physicsWorld->isPaused())) &&
             vehicle && physicsWorld && physicsWorld->hasChassisBody()) {
             vehicle->setRootMatrix(physicsWorld->interpolatedChassisWorldMatrix());
@@ -2582,6 +2637,14 @@ int main(int argc, char** argv) {
     if (shutdownIdleRes != VK_SUCCESS) {
         std::cerr << "Warning: vkDeviceWaitIdle on shutdown failed (VkResult "
                   << static_cast<int>(shutdownIdleRes) << ").\n";
+    }
+
+    if (audioSystem) {
+        const std::size_t droppedAudio = audioSystem->droppedTelemetryCount();
+        if (droppedAudio > 0) {
+            std::cout << "Audio: dropped_telemetry_snapshots=" << droppedAudio << '\n';
+        }
+        audioSystem.reset();
     }
 
     if (!window->lastError().empty()) {
