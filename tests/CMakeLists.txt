@@ -301,3 +301,65 @@ add_test(
     NAME "Renderer.StaticMeshMath"
     COMMAND static_mesh_math_tests
 )
+
+add_executable(terrain_generator_tests
+    terrain_generator_test.cpp
+)
+
+target_link_libraries(terrain_generator_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.TerrainGenerator"
+    COMMAND terrain_generator_tests
+)
+
+add_executable(terrain_mesh_builder_tests
+    terrain_mesh_builder_test.cpp
+)
+
+target_link_libraries(terrain_mesh_builder_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_assets
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.TerrainMeshBuilder"
+    COMMAND terrain_mesh_builder_tests
+)
+
+add_executable(free_fly_camera_tests
+    free_fly_camera_test.cpp
+)
+
+target_link_libraries(free_fly_camera_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.FreeFlyCamera"
+    COMMAND free_fly_camera_tests
+)
+
+add_executable(vehicle_hierarchy_tests
+    vehicle_hierarchy_test.cpp
+)
+
+target_link_libraries(vehicle_hierarchy_tests
+    PRIVATE
+        project_offroad_vehicle
+        project_offroad_assets
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Vehicle.Hierarchy"
+    COMMAND vehicle_hierarchy_tests
+)

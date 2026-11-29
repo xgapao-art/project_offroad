@@ -103,6 +103,45 @@ target_link_libraries(project_offroad_assets
         project_offroad_warnings
 )
 
+add_library(project_offroad_world STATIC
+    src/world/TerrainData.cpp
+    src/world/TerrainData.hpp
+    src/world/TerrainGenerator.cpp
+    src/world/TerrainGenerator.hpp
+    src/world/TerrainMeshBuilder.cpp
+    src/world/TerrainMeshBuilder.hpp
+)
+
+target_include_directories(project_offroad_world
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(project_offroad_world
+    PUBLIC
+        project_offroad_assets
+    PRIVATE
+        project_offroad_warnings
+)
+
+add_library(project_offroad_vehicle STATIC
+    src/vehicle/VehicleHierarchy.cpp
+    src/vehicle/VehicleHierarchy.hpp
+)
+
+target_include_directories(project_offroad_vehicle
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(project_offroad_vehicle
+    PUBLIC
+        project_offroad_assets
+        project_offroad_renderer
+    PRIVATE
+        project_offroad_warnings
+)
+
 add_library(project_offroad_platform STATIC
     src/platform/Window.cpp
     src/platform/Window.hpp
@@ -122,6 +161,8 @@ target_link_libraries(project_offroad_platform
 )
 
 add_library(project_offroad_renderer STATIC
+    src/renderer/FreeFlyCamera.cpp
+    src/renderer/FreeFlyCamera.hpp
     src/renderer/StaticMeshMath.cpp
     src/renderer/StaticMeshMath.hpp
     src/renderer/VulkanBuffer.cpp
@@ -190,6 +231,8 @@ target_link_libraries(project_offroad
         project_offroad_core
         project_offroad_platform
         project_offroad_renderer
+        project_offroad_vehicle
+        project_offroad_world
         project_offroad_warnings
         SDL3::SDL3
 )
@@ -236,6 +279,11 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/tree_conifer_lowpoly.glb"
         "$<TARGET_FILE_DIR:project_offroad>/assets/vegetation/tree_conifer_lowpoly.glb"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:project_offroad>/assets/vehicles"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/defender90_prototype01.glb"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/vehicles/defender90_prototype01.glb"
     COMMENT "Staging default configuration, shaders, and assets alongside executable"
 )
 

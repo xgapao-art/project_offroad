@@ -3,6 +3,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -16,12 +17,13 @@ constexpr const char* kValidationLayerName = "VK_LAYER_KHRONOS_validation";
 constexpr int kMaxEnumerationAttempts = 8;
 
 bool enumerateInstanceExtensions(
+    const char* layerName,
     std::vector<VkExtensionProperties>& outExtensions,
     std::string& error
 ) {
     for (int attempt = 0; attempt < kMaxEnumerationAttempts; ++attempt) {
         std::uint32_t count = 0;
-        VkResult res = vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        VkResult res = vkEnumerateInstanceExtensionProperties(layerName, &count, nullptr);
         if (res != VK_SUCCESS) {
             error = "vkEnumerateInstanceExtensionProperties(count) failed (VkResult " +
                     std::to_string(static_cast<int>(res)) + ").";
@@ -33,7 +35,7 @@ bool enumerateInstanceExtensions(
             return true;
         }
 
-        res = vkEnumerateInstanceExtensionProperties(nullptr, &count, outExtensions.data());
+        res = vkEnumerateInstanceExtensionProperties(layerName, &count, outExtensions.data());
         if (res == VK_SUCCESS) {
             outExtensions.resize(count);
             return true;
@@ -234,12 +236,12 @@ std::optional<VulkanInstance> VulkanInstance::create(
     }
 
     std::vector<VkExtensionProperties> availableExtensions;
-    if (!enumerateInstanceExtensions(availableExtensions, error)) {
+    if (!enumerateInstanceExtensions(nullptr, availableExtensions, error)) {
         return std::nullopt;
     }
 
     std::vector<const char*> enabledExtensions;
-    enabledExtensions.reserve(sdlExtCount + 1);
+    enabledExtensions.reserve(sdlExtCount + 2);
     for (Uint32 i = 0; i < sdlExtCount; ++i) {
         const char* ext = sdlExtensions[i];
         if (!hasExtension(availableExtensions, ext)) {
@@ -251,6 +253,7 @@ std::optional<VulkanInstance> VulkanInstance::create(
 
     std::vector<const char*> enabledLayers;
     bool enableDebugUtils = false;
+    bool enableSyncValidation = false;
 
     if (config.validation_layers) {
         std::vector<VkLayerProperties> availableLayers;
@@ -280,6 +283,33 @@ std::optional<VulkanInstance> VulkanInstance::create(
                     " is unavailable; continuing without Vulkan debug messenger."
                 );
             }
+
+            bool hasValidationFeatures =
+                hasExtension(availableExtensions, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+            if (!hasValidationFeatures) {
+                std::vector<VkExtensionProperties> layerExtensions;
+                std::string layerExtError;
+                if (enumerateInstanceExtensions(kValidationLayerName, layerExtensions, layerExtError)) {
+                    hasValidationFeatures =
+                        hasExtension(layerExtensions, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+                } else {
+                    warnings.emplace_back(
+                        std::string("Failed to enumerate extensions for '") + kValidationLayerName +
+                        "' (" + layerExtError + ")."
+                    );
+                }
+            }
+
+            if (hasValidationFeatures) {
+                addUniqueExtension(enabledExtensions, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+                enableSyncValidation = true;
+                diag.sync_validation_enabled = true;
+            } else {
+                warnings.emplace_back(
+                    std::string(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME) +
+                    " is unavailable; continuing without Vulkan synchronization validation."
+                );
+            }
         }
     }
 
@@ -300,6 +330,15 @@ std::optional<VulkanInstance> VulkanInstance::create(
 
     VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo = makeDebugMessengerCreateInfo();
 
+    static constexpr std::array<VkValidationFeatureEnableEXT, 1> kEnabledValidationFeatures = {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+    };
+    VkValidationFeaturesEXT validationFeatures{};
+    validationFeatures.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+    validationFeatures.enabledValidationFeatureCount =
+        static_cast<std::uint32_t>(kEnabledValidationFeatures.size());
+    validationFeatures.pEnabledValidationFeatures = kEnabledValidationFeatures.data();
+
     VkInstanceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pApplicationInfo = &appInfo;
@@ -307,7 +346,10 @@ std::optional<VulkanInstance> VulkanInstance::create(
     createInfo.ppEnabledLayerNames = enabledLayers.empty() ? nullptr : enabledLayers.data();
     createInfo.enabledExtensionCount = static_cast<std::uint32_t>(enabledExtensions.size());
     createInfo.ppEnabledExtensionNames = enabledExtensions.empty() ? nullptr : enabledExtensions.data();
-    if (enableDebugUtils) {
+    if (enableSyncValidation) {
+        validationFeatures.pNext = enableDebugUtils ? static_cast<const void*>(&debugCreateInfo) : nullptr;
+        createInfo.pNext = &validationFeatures;
+    } else if (enableDebugUtils) {
         createInfo.pNext = &debugCreateInfo;
     }
 

@@ -67,6 +67,15 @@ public:
     bool consumeFramebufferResized() noexcept;
 
     [[nodiscard]]
+    bool isFocused() const noexcept;
+
+    [[nodiscard]]
+    bool isMouseLookActive() const noexcept;
+
+    [[nodiscard]]
+    std::pair<float, float> consumeMouseDelta() noexcept;
+
+    [[nodiscard]]
     std::pair<int, int> drawableSize() const noexcept;
 
     [[nodiscard]]
@@ -90,6 +99,7 @@ private:
     ) noexcept;
 
     void release() noexcept;
+    void setMouseLookActive(bool active) noexcept;
     void processEvent(const SDL_Event& event);
 
     SDL_Window* window_ = nullptr;
@@ -97,6 +107,10 @@ private:
     bool should_close_ = false;
     bool minimized_ = false;
     bool framebuffer_resized_ = false;
+    bool focused_ = true;
+    bool mouse_look_active_ = false;
+    float mouse_delta_x_ = 0.0f;
+    float mouse_delta_y_ = 0.0f;
     std::string last_error_;
     std::string video_driver_;
     WindowMode mode_ = WindowMode::Windowed;

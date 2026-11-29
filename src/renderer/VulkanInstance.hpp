@@ -19,6 +19,7 @@ struct VulkanInstanceDiagnostics {
     std::uint32_t selected_api_version = 0;
     bool validation_requested = false;
     bool validation_enabled = false;
+    bool sync_validation_enabled = false;
     bool debug_messenger_created = false;
     std::vector<std::string> enabled_extensions;
     std::vector<std::string> enabled_layers;

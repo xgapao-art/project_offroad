@@ -201,7 +201,11 @@ Window::Window(
     , mode_(mode)
     , requested_width_(requested_width)
     , requested_height_(requested_height)
-    , requested_monitor_(requested_monitor) {}
+    , requested_monitor_(requested_monitor) {
+    if (window_) {
+        focused_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    }
+}
 
 Window::~Window() {
     release();
@@ -213,6 +217,10 @@ Window::Window(Window&& other) noexcept
     , should_close_(std::exchange(other.should_close_, false))
     , minimized_(std::exchange(other.minimized_, false))
     , framebuffer_resized_(std::exchange(other.framebuffer_resized_, false))
+    , focused_(std::exchange(other.focused_, false))
+    , mouse_look_active_(std::exchange(other.mouse_look_active_, false))
+    , mouse_delta_x_(std::exchange(other.mouse_delta_x_, 0.0f))
+    , mouse_delta_y_(std::exchange(other.mouse_delta_y_, 0.0f))
     , last_error_(std::move(other.last_error_))
     , video_driver_(std::move(other.video_driver_))
     , mode_(other.mode_)
@@ -228,6 +236,10 @@ Window& Window::operator=(Window&& other) noexcept {
         should_close_ = std::exchange(other.should_close_, false);
         minimized_ = std::exchange(other.minimized_, false);
         framebuffer_resized_ = std::exchange(other.framebuffer_resized_, false);
+        focused_ = std::exchange(other.focused_, false);
+        mouse_look_active_ = std::exchange(other.mouse_look_active_, false);
+        mouse_delta_x_ = std::exchange(other.mouse_delta_x_, 0.0f);
+        mouse_delta_y_ = std::exchange(other.mouse_delta_y_, 0.0f);
         last_error_ = std::move(other.last_error_);
         video_driver_ = std::move(other.video_driver_);
         mode_ = other.mode_;
@@ -239,6 +251,7 @@ Window& Window::operator=(Window&& other) noexcept {
 }
 
 void Window::release() noexcept {
+    setMouseLookActive(false);
     if (window_) {
         SDL_DestroyWindow(window_);
         window_ = nullptr;
@@ -246,6 +259,18 @@ void Window::release() noexcept {
     if (owns_video_subsystem_) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         owns_video_subsystem_ = false;
+    }
+}
+
+void Window::setMouseLookActive(bool active) noexcept {
+    if (mouse_look_active_ == active) {
+        return;
+    }
+    mouse_look_active_ = active;
+    mouse_delta_x_ = 0.0f;
+    mouse_delta_y_ = 0.0f;
+    if (window_) {
+        SDL_SetWindowRelativeMouseMode(window_, active);
     }
 }
 
@@ -263,6 +288,39 @@ void Window::processEvent(const SDL_Event& event) {
         case SDL_EVENT_WINDOW_MINIMIZED:
             if (event.window.windowID == windowId) {
                 minimized_ = true;
+                setMouseLookActive(false);
+            }
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            if (event.window.windowID == windowId) {
+                focused_ = true;
+            }
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            if (event.window.windowID == windowId) {
+                focused_ = false;
+                setMouseLookActive(false);
+            }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (event.button.windowID == windowId &&
+                event.button.button == SDL_BUTTON_LEFT &&
+                focused_) {
+                setMouseLookActive(true);
+            }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (event.button.windowID == windowId &&
+                event.button.button == SDL_BUTTON_LEFT) {
+                setMouseLookActive(false);
+            }
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (event.motion.windowID == windowId &&
+                mouse_look_active_ &&
+                focused_) {
+                mouse_delta_x_ += event.motion.xrel;
+                mouse_delta_y_ += event.motion.yrel;
             }
             break;
         case SDL_EVENT_WINDOW_RESTORED:
@@ -350,6 +408,21 @@ bool Window::isMinimized() const noexcept {
 
 bool Window::consumeFramebufferResized() noexcept {
     return std::exchange(framebuffer_resized_, false);
+}
+
+bool Window::isFocused() const noexcept {
+    return focused_;
+}
+
+bool Window::isMouseLookActive() const noexcept {
+    return mouse_look_active_;
+}
+
+std::pair<float, float> Window::consumeMouseDelta() noexcept {
+    return {
+        std::exchange(mouse_delta_x_, 0.0f),
+        std::exchange(mouse_delta_y_, 0.0f)
+    };
 }
 
 std::pair<int, int> Window::drawableSize() const noexcept {
