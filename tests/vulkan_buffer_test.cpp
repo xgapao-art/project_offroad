@@ -51,6 +51,7 @@ struct BufferMockTracker {
     int alloc_cmd_calls = 0;
     int free_cmd_calls = 0;
     int copy_calls = 0;
+    int barrier_calls = 0;
     int create_fence_calls = 0;
     int destroy_fence_calls = 0;
     int submit_calls = 0;
@@ -63,6 +64,9 @@ struct BufferMockTracker {
     std::vector<VkMemoryPropertyFlags> allocated_mem_props;
     std::vector<std::uint8_t> mapped_storage;
     VkBufferCopy last_copy_region{};
+    VkPipelineStageFlags last_barrier_src_stage = 0;
+    VkPipelineStageFlags last_barrier_dst_stage = 0;
+    VkBufferMemoryBarrier last_buffer_barrier{};
 
     VkPhysicalDeviceMemoryProperties mem_props{};
     VkResult next_create_buffer_result = VK_SUCCESS;
@@ -234,6 +238,27 @@ VkResult mockDeviceWaitIdle(VkDevice) {
     return t->next_device_wait_idle_result;
 }
 
+void mockCmdPipelineBarrier(
+    VkCommandBuffer,
+    VkPipelineStageFlags srcStageMask,
+    VkPipelineStageFlags dstStageMask,
+    VkDependencyFlags,
+    std::uint32_t,
+    const VkMemoryBarrier*,
+    std::uint32_t bufferMemoryBarrierCount,
+    const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    std::uint32_t,
+    const VkImageMemoryBarrier*
+) {
+    auto* t = BufferMockTracker::active();
+    ++t->barrier_calls;
+    t->last_barrier_src_stage = srcStageMask;
+    t->last_barrier_dst_stage = dstStageMask;
+    if (bufferMemoryBarrierCount > 0 && pBufferMemoryBarriers) {
+        t->last_buffer_barrier = pBufferMemoryBarriers[0];
+    }
+}
+
 BufferOps makeBufferOps() {
     BufferOps ops{};
     ops.get_physical_device_memory_properties = mockGetPhysMemProps;
@@ -255,6 +280,7 @@ BufferUploadOps makeUploadOps() {
     ops.begin_command_buffer = mockBeginCmd;
     ops.end_command_buffer = mockEndCmd;
     ops.cmd_copy_buffer = mockCmdCopyBuffer;
+    ops.cmd_pipeline_barrier = mockCmdPipelineBarrier;
     ops.create_fence = mockCreateFence;
     ops.destroy_fence = mockDestroyFence;
     ops.wait_for_fences = mockWaitFences;
@@ -478,6 +504,16 @@ void testStagingUploadAndFailures() {
               (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT));
         CHECK(tracker.copy_calls == 1);
         CHECK(tracker.last_copy_region.size == 6);
+        CHECK(tracker.barrier_calls == 1);
+        CHECK(tracker.last_barrier_src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        CHECK(tracker.last_barrier_dst_stage == VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+        CHECK(tracker.last_buffer_barrier.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+        CHECK(tracker.last_buffer_barrier.dstAccessMask == VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+        CHECK(tracker.last_buffer_barrier.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED);
+        CHECK(tracker.last_buffer_barrier.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED);
+        CHECK(tracker.last_buffer_barrier.buffer == res.buffer->handle());
+        CHECK(tracker.last_buffer_barrier.offset == 0);
+        CHECK(tracker.last_buffer_barrier.size == 6);
         CHECK(tracker.submit_calls == 1);
         CHECK(tracker.wait_fence_calls == 1);
         CHECK(tracker.destroy_fence_calls == 1);
@@ -485,6 +521,35 @@ void testStagingUploadAndFailures() {
         // Staging buffer already destroyed; destination still alive
         CHECK(tracker.destroy_buffer_calls == 1);
         CHECK(tracker.free_memory_calls == 1);
+    }
+
+    // 1b. Successful device-local staging upload for index buffer verifies INDEX_READ barrier
+    {
+        BufferMockTracker tracker{};
+        initDefaultMemProps(tracker);
+        BufferMockTracker::active() = &tracker;
+        const std::vector<std::uint8_t> data = {1, 2, 3, 4, 5, 6, 7, 8};
+
+        auto res = VulkanBuffer::createDeviceLocalWithData(
+            fakePhysicalDevice(1),
+            fakeDevice(2),
+            fakeQueue(3),
+            fakeCommandPool(4),
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+            data,
+            makeBufferOps(),
+            makeUploadOps()
+        );
+        CHECK(res.status == BufferUploadStatus::Succeeded);
+        CHECK(res.buffer.has_value());
+        CHECK(tracker.barrier_calls == 1);
+        CHECK(tracker.last_barrier_src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        CHECK(tracker.last_barrier_dst_stage == VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+        CHECK(tracker.last_buffer_barrier.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+        CHECK(tracker.last_buffer_barrier.dstAccessMask == VK_ACCESS_INDEX_READ_BIT);
+        CHECK(tracker.last_buffer_barrier.buffer == res.buffer->handle());
+        CHECK(tracker.last_buffer_barrier.offset == 0);
+        CHECK(tracker.last_buffer_barrier.size == 8);
     }
 
     // 2. Submit failure cleans up staging, destination, fence, and command buffer
@@ -674,6 +739,187 @@ void testStagingUploadAndFailures() {
     }
 }
 
+void testHostVisibleDirectUploadAndFailure() {
+    // 1. Direct HOST_VISIBLE | HOST_COHERENT upload without staging or queue copy
+    {
+        BufferMockTracker tracker{};
+        initDefaultMemProps(tracker);
+        BufferMockTracker::active() = &tracker;
+        const std::vector<std::uint8_t> data = {10, 20, 30, 40};
+
+        auto res = VulkanBuffer::createHostVisibleWithData(
+            fakePhysicalDevice(1),
+            fakeDevice(2),
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            data,
+            makeBufferOps()
+        );
+        CHECK(res.status == BufferUploadStatus::Succeeded);
+        CHECK(res.buffer.has_value());
+        CHECK(res.error.empty());
+        CHECK(tracker.create_buffer_calls == 1);
+        CHECK(tracker.created_usages[0] == VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        CHECK(tracker.copy_calls == 0);
+        CHECK(tracker.submit_calls == 0);
+        CHECK((res.buffer->memoryProperties() &
+               (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+              (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    }
+
+    // 2. Explicit failure when HOST_VISIBLE | HOST_COHERENT memory is unavailable (no fallback)
+    {
+        BufferMockTracker tracker{};
+        tracker.mem_props.memoryTypeCount = 1;
+        tracker.mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        BufferMockTracker::active() = &tracker;
+        const std::vector<std::uint8_t> data = {10, 20, 30, 40};
+
+        auto res = VulkanBuffer::createHostVisibleWithData(
+            fakePhysicalDevice(1),
+            fakeDevice(2),
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+            data,
+            makeBufferOps()
+        );
+        CHECK(res.status == BufferUploadStatus::Error);
+        CHECK(!res.buffer.has_value());
+        CHECK(!res.error.empty());
+        CHECK(tracker.destroy_buffer_calls == 1);
+    }
+}
+
+void testBatchedDeviceLocalUpload() {
+    // 1. Multiple buffers of varying sizes (small, medium, large) in 1 batch
+    {
+        BufferMockTracker tracker{};
+        initDefaultMemProps(tracker);
+        BufferMockTracker::active() = &tracker;
+
+        const std::vector<std::uint8_t> smallIb = {1, 2, 3, 4};
+        const std::vector<std::uint8_t> medVb(64, 0xAB);
+        const std::vector<std::uint8_t> largeVb(256, 0xCD);
+        const std::vector<std::uint8_t> largeIb(128, 0xEF);
+        const std::vector<BatchedBufferUploadRequest> requests = {
+            {VK_BUFFER_USAGE_INDEX_BUFFER_BIT, smallIb},
+            {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, medVb},
+            {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, largeVb},
+            {VK_BUFFER_USAGE_INDEX_BUFFER_BIT, largeIb}
+        };
+
+        auto res = VulkanBuffer::createBatchedDeviceLocalWithData(
+            fakePhysicalDevice(1),
+            fakeDevice(2),
+            fakeQueue(3),
+            fakeCommandPool(4),
+            requests,
+            makeBufferOps(),
+            makeUploadOps()
+        );
+        CHECK(res.status == BufferUploadStatus::Succeeded);
+        CHECK(res.buffers.size() == 4);
+        CHECK(tracker.create_buffer_calls == 8);
+        CHECK(tracker.copy_calls == 4);
+        CHECK(tracker.barrier_calls == 1);
+        CHECK(tracker.last_barrier_src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        CHECK(tracker.last_barrier_dst_stage == VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+        CHECK(tracker.submit_calls == 1);
+        CHECK(tracker.wait_fence_calls == 1);
+        CHECK(tracker.destroy_fence_calls == 1);
+        CHECK(tracker.free_cmd_calls == 1);
+        CHECK(tracker.destroy_buffer_calls == 4);
+    }
+
+    // 2. Empty or invalid requests fail without GPU submission
+    {
+        BufferMockTracker tracker{};
+        initDefaultMemProps(tracker);
+        BufferMockTracker::active() = &tracker;
+
+        const auto emptyBatch = VulkanBuffer::createBatchedDeviceLocalWithData(
+            fakePhysicalDevice(1), fakeDevice(2), fakeQueue(3), fakeCommandPool(4),
+            {}, makeBufferOps(), makeUploadOps()
+        );
+        CHECK(emptyBatch.status == BufferUploadStatus::Error);
+        CHECK(tracker.submit_calls == 0);
+
+        const std::vector<std::uint8_t> validData = {1, 2, 3, 4};
+        const std::vector<BatchedBufferUploadRequest> invalidItem = {
+            {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, validData},
+            {VK_BUFFER_USAGE_INDEX_BUFFER_BIT, {}}
+        };
+        const auto badItemRes = VulkanBuffer::createBatchedDeviceLocalWithData(
+            fakePhysicalDevice(1), fakeDevice(2), fakeQueue(3), fakeCommandPool(4),
+            invalidItem, makeBufferOps(), makeUploadOps()
+        );
+        CHECK(badItemRes.status == BufferUploadStatus::Error);
+        CHECK(tracker.submit_calls == 0);
+        // First item's staging + dst buffers were cleanly destroyed on failure.
+        CHECK(tracker.destroy_buffer_calls == 2);
+        CHECK(tracker.free_memory_calls == 2);
+    }
+
+    // 3. Partial allocation failure mid-batch cleans up all prior buffers/memory
+    {
+        static int allocCountdown = 0;
+        allocCountdown = 3; // Succeeds for item 0 staging+dst (2), fails on item 1 staging (3rd)
+        BufferMockTracker tracker{};
+        initDefaultMemProps(tracker);
+        BufferMockTracker::active() = &tracker;
+
+        auto ops = makeBufferOps();
+        ops.allocate_memory = [](VkDevice dev, const VkMemoryAllocateInfo* info,
+                                 const VkAllocationCallbacks* cb, VkDeviceMemory* out) -> VkResult {
+            --allocCountdown;
+            if (allocCountdown == 0) {
+                *out = VK_NULL_HANDLE;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            return mockAllocateMemory(dev, info, cb, out);
+        };
+
+        const std::vector<std::uint8_t> data = {1, 2, 3, 4};
+        const std::vector<BatchedBufferUploadRequest> requests = {
+            {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, data},
+            {VK_BUFFER_USAGE_INDEX_BUFFER_BIT, data}
+        };
+        const auto res = VulkanBuffer::createBatchedDeviceLocalWithData(
+            fakePhysicalDevice(1), fakeDevice(2), fakeQueue(3), fakeCommandPool(4),
+            requests, ops, makeUploadOps()
+        );
+        CHECK(res.status == BufferUploadStatus::Error);
+        CHECK(res.buffers.empty());
+        CHECK(tracker.submit_calls == 0);
+        CHECK(tracker.destroy_buffer_calls == 3);
+        CHECK(tracker.free_memory_calls == 2);
+    }
+
+    // 4. Fatal-in-flight wait failure retains all batch handles without destroying them
+    {
+        BufferMockTracker tracker{};
+        initDefaultMemProps(tracker);
+        tracker.next_wait_result = VK_TIMEOUT;
+        tracker.next_queue_wait_idle_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        tracker.next_device_wait_idle_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        BufferMockTracker::active() = &tracker;
+
+        const std::vector<std::uint8_t> data = {1, 2, 3, 4};
+        const std::vector<BatchedBufferUploadRequest> requests = {
+            {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, data},
+            {VK_BUFFER_USAGE_INDEX_BUFFER_BIT, data}
+        };
+        const auto res = VulkanBuffer::createBatchedDeviceLocalWithData(
+            fakePhysicalDevice(1), fakeDevice(2), fakeQueue(3), fakeCommandPool(4),
+            requests, makeBufferOps(), makeUploadOps()
+        );
+        CHECK(res.status == BufferUploadStatus::SessionFatalInFlight);
+        CHECK(res.retained_in_flight.size() == 2);
+        CHECK(tracker.destroy_fence_calls == 0);
+        CHECK(tracker.free_cmd_calls == 0);
+        CHECK(tracker.destroy_buffer_calls == 0);
+        CHECK(tracker.free_memory_calls == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -681,6 +927,8 @@ int main() {
     testNonCoherentMemoryAndValidation();
     testPartialCreationFailureCleanup();
     testStagingUploadAndFailures();
+    testHostVisibleDirectUploadAndFailure();
+    testBatchedDeviceLocalUpload();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

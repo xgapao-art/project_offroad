@@ -65,6 +65,16 @@ CliParseResult parseCliOptions(int argc, char const* const* argv) {
             continue;
         }
 
+        if (arg == "--vehicle-host-visible") {
+            result.vehicle_host_visible = true;
+            continue;
+        }
+
+        if (arg == "--verify-buffer-readback") {
+            result.verify_buffer_readback = true;
+            continue;
+        }
+
         if (arg == "--gpu") {
             if (result.gpu_override.specified) {
                 result.error_message = "Duplicate --gpu option.";
@@ -136,8 +146,10 @@ std::string formatCliUsage(const char* programName) {
            "  --gpu auto      Force automatic GPU selection for this run\n"
            "  --gpu <UUID>    Explicitly select the GPU matching <UUID> for this run\n"
            "  --asset <path>  Load a specific GLB asset file instead of the default\n"
-           "  --config-only   Load configuration and exit without creating a window\n"
-           "  --help, -h      Display this help message and exit\n";
+           "  --config-only           Load configuration and exit without creating a window\n"
+           "  --vehicle-host-visible    Diagnostic: allocate Defender 90 buffers as HOST_VISIBLE | HOST_COHERENT\n"
+           "  --verify-buffer-readback  Diagnostic: read back GPU buffers and compare byte-for-byte\n"
+           "  --help, -h                Display this help message and exit\n";
 }
 
 } // namespace offroad::core

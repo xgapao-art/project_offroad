@@ -104,7 +104,19 @@ void testCliParsing() {
         const auto res = parseCliOptions(1, argv);
         CHECK(res.succeeded);
         CHECK(!res.help_requested);
+        CHECK(!res.vehicle_host_visible);
         CHECK(!res.gpu_override.specified);
+    }
+
+    // --vehicle-host-visible + --verify-buffer-readback
+    {
+        const char* argv[] = {"project_offroad", "--vehicle-host-visible", "--verify-buffer-readback", "--gpu", "auto"};
+        const auto res = parseCliOptions(5, argv);
+        CHECK(res.succeeded);
+        CHECK(res.vehicle_host_visible);
+        CHECK(res.verify_buffer_readback);
+        CHECK(res.gpu_override.specified);
+        CHECK(res.gpu_override.mode == GpuSelection::Automatic);
     }
 
     // --help

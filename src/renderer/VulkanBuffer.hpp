@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace offroad::renderer {
 
@@ -102,6 +103,18 @@ struct BufferUploadOps {
         std::uint32_t,
         const VkBufferCopy*
     );
+    using CmdPipelineBarrierFn = void (*)(
+        VkCommandBuffer,
+        VkPipelineStageFlags,
+        VkPipelineStageFlags,
+        VkDependencyFlags,
+        std::uint32_t,
+        const VkMemoryBarrier*,
+        std::uint32_t,
+        const VkBufferMemoryBarrier*,
+        std::uint32_t,
+        const VkImageMemoryBarrier*
+    );
     using CreateFenceFn = VkResult (*)(
         VkDevice,
         const VkFenceCreateInfo*,
@@ -138,6 +151,7 @@ struct BufferUploadOps {
     BeginCommandBufferFn begin_command_buffer = vkBeginCommandBuffer;
     EndCommandBufferFn end_command_buffer = vkEndCommandBuffer;
     CmdCopyBufferFn cmd_copy_buffer = vkCmdCopyBuffer;
+    CmdPipelineBarrierFn cmd_pipeline_barrier = vkCmdPipelineBarrier;
     CreateFenceFn create_fence = vkCreateFence;
     DestroyFenceFn destroy_fence = vkDestroyFence;
     WaitForFencesFn wait_for_fences = vkWaitForFences;
@@ -165,6 +179,9 @@ struct RetainedInFlightUpload {
 class VulkanBuffer;
 
 struct BufferUploadResult;
+struct BatchedBufferUploadRequest;
+struct BatchedBufferUploadResult;
+struct BufferReadbackResult;
 
 class VulkanBuffer {
 public:
@@ -225,6 +242,61 @@ public:
         std::span<const std::uint8_t> data
     );
 
+    // Diagnostic-only upload helper: allocates a buffer directly in
+    // HOST_VISIBLE | HOST_COHERENT memory and copies `data` without staging.
+    // Fails explicitly if HOST_VISIBLE | HOST_COHERENT memory is unavailable.
+    [[nodiscard]]
+    static BufferUploadResult createHostVisibleWithData(
+        VkPhysicalDevice physicalDevice,
+        VkDevice device,
+        VkBufferUsageFlags usage,
+        std::span<const std::uint8_t> data,
+        BufferOps bufferOps = {}
+    );
+
+    [[nodiscard]]
+    static BufferUploadResult createHostVisibleWithData(
+        const VulkanDevice& device,
+        VkBufferUsageFlags usage,
+        std::span<const std::uint8_t> data
+    );
+
+    [[nodiscard]]
+    static BatchedBufferUploadResult createBatchedDeviceLocalWithData(
+        VkPhysicalDevice physicalDevice,
+        VkDevice device,
+        VkQueue queue,
+        VkCommandPool commandPool,
+        std::span<const BatchedBufferUploadRequest> requests,
+        BufferOps bufferOps = {},
+        BufferUploadOps uploadOps = {}
+    );
+
+    [[nodiscard]]
+    static BatchedBufferUploadResult createBatchedDeviceLocalWithData(
+        VulkanDevice& device,
+        VulkanCommandPool& commandPool,
+        std::span<const BatchedBufferUploadRequest> requests
+    );
+
+    [[nodiscard]]
+    static BufferReadbackResult readbackBufferData(
+        VkPhysicalDevice physicalDevice,
+        VkDevice device,
+        VkQueue queue,
+        VkCommandPool commandPool,
+        const VulkanBuffer& sourceBuffer,
+        BufferOps bufferOps = {},
+        BufferUploadOps uploadOps = {}
+    );
+
+    [[nodiscard]]
+    static BufferReadbackResult readbackBufferData(
+        VulkanDevice& device,
+        VulkanCommandPool& commandPool,
+        const VulkanBuffer& sourceBuffer
+    );
+
     ~VulkanBuffer();
 
     VulkanBuffer(const VulkanBuffer&) = delete;
@@ -280,6 +352,24 @@ struct BufferUploadResult {
     BufferUploadStatus status = BufferUploadStatus::Error;
     std::optional<VulkanBuffer> buffer;
     std::optional<RetainedInFlightUpload> retained_in_flight;
+    std::string error;
+};
+
+struct BatchedBufferUploadRequest {
+    VkBufferUsageFlags usage = 0;
+    std::span<const std::uint8_t> data;
+};
+
+struct BatchedBufferUploadResult {
+    BufferUploadStatus status = BufferUploadStatus::Error;
+    std::vector<VulkanBuffer> buffers;
+    std::vector<RetainedInFlightUpload> retained_in_flight;
+    std::string error;
+};
+
+struct BufferReadbackResult {
+    BufferUploadStatus status = BufferUploadStatus::Error;
+    std::vector<std::uint8_t> data;
     std::string error;
 };
 
