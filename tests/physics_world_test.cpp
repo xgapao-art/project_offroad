@@ -1,0 +1,1345 @@
+#include "physics/PhysicsWorld.hpp"
+#include "world/TerrainGenerator.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <string>
+
+using namespace offroad::physics;
+using namespace offroad::world;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const char* expr, const char* file, int line) {
+    if (!condition) {
+        std::cerr << file << ":" << line << ": Check failed: " << expr << '\n';
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+void testLifecycleAndValidation() {
+    std::string error;
+
+    // Invalid config rejected
+    {
+        PhysicsConfig bad{};
+        bad.fixed_timestep_seconds = 0.0f;
+        CHECK(!PhysicsWorld::create(bad, error).has_value());
+        CHECK(!error.empty());
+    }
+
+    // Sequential create/destroy verifies Jolt runtime refcounting
+    for (int i = 0; i < 2; ++i) {
+        auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+        CHECK(world.has_value());
+        CHECK(error.empty());
+        CHECK(!world->hasTerrainCollider());
+        CHECK(!world->hasChassisBody());
+
+        TerrainData invalidTerrain{};
+        CHECK(!world->createTerrainCollider(invalidTerrain, error));
+
+        ChassisBodyConfig badChassis{};
+        badChassis.mass_kg = -10.0f;
+        CHECK(!world->createChassisBody(badChassis, error));
+    }
+}
+
+void testChassisFallsAndRestsOnTerrain() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    CHECK(world->isPaused());
+    world->setPaused(false);
+
+    TerrainConfig terrainCfg{};
+    terrainCfg.seed = 1337;
+    auto terrain = generateTestTerrain(terrainCfg, error);
+    CHECK(terrain.has_value());
+    CHECK(world->createTerrainCollider(*terrain, error));
+    CHECK(world->hasTerrainCollider());
+
+    constexpr float kX = 6.0f;
+    constexpr float kZ = 4.0f;
+    const float terrainY = terrain->sampleHeight(kX, kZ);
+
+    ChassisBodyConfig chassis{};
+    chassis.center_offset_y = chassis.half_extents[1];
+    chassis.initial_position = {kX, terrainY + 2.0f, kZ};
+    CHECK(world->createChassisBody(chassis, error));
+    CHECK(world->hasChassisBody());
+
+    const float startY = world->chassisPosition()[1];
+    CHECK(std::abs(startY - (terrainY + 2.0f)) < 1e-3f);
+
+    // Step 2.5 seconds at 60 Hz; chassis must fall and come to rest on terrain without tunnelling.
+    for (int step = 0; step < 150; ++step) {
+        const auto res = world->stepFrame(1.0f / 60.0f);
+        CHECK(res.step_succeeded);
+        CHECK(res.substeps_executed == 1);
+    }
+
+    const auto pos = world->chassisPosition();
+    const auto mat = world->chassisWorldMatrix();
+    const float expectedRestY = terrain->sampleHeight(pos[0], pos[2]);
+
+    // Check no tunnelling and close contact with terrain surface
+    CHECK(pos[1] >= expectedRestY - 0.15f);
+    CHECK(pos[1] < startY - 1.0f);
+    CHECK(std::abs(mat[12] - pos[0]) < 1e-4f);
+    CHECK(std::abs(mat[13] - pos[1]) < 1e-4f);
+    CHECK(std::abs(mat[14] - pos[2]) < 1e-4f);
+}
+
+void testFixedTimestepAccumulatorAndSpikeClamping() {
+    std::string error;
+    PhysicsConfig cfg{};
+    cfg.fixed_timestep_seconds = 1.0f / 60.0f;
+    cfg.max_frame_delta_seconds = 0.25f;
+    cfg.max_substeps_per_frame = 8;
+
+    auto world = PhysicsWorld::create(cfg, error);
+    CHECK(world.has_value());
+    world->setPaused(false);
+
+    // Small delta < fixedDt accumulates without stepping
+    const auto smallRes = world->stepFrame(0.005f);
+    CHECK(smallRes.step_succeeded);
+    CHECK(smallRes.substeps_executed == 0);
+    CHECK(std::abs(world->accumulatorSeconds() - 0.005f) < 1e-5f);
+
+    // Huge frame spike is clamped and capped at max_substeps_per_frame
+    const auto spikeRes = world->stepFrame(10.0f);
+    CHECK(spikeRes.step_succeeded);
+    CHECK(spikeRes.clamped_delta_seconds == cfg.max_frame_delta_seconds);
+    CHECK(spikeRes.substeps_executed <= cfg.max_substeps_per_frame);
+}
+
+void testVehicleConstraintSuspensionAndSettling() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    CHECK(world->isPaused());
+    world->setPaused(false);
+
+    // Flat terrain at Y = 0
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 33;
+    flatCfg.sample_count_z = 33;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -16.0f;
+    flatCfg.origin_z = -16.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(33u * 33u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 1.5f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+    CHECK(world->hasVehicleConstraint());
+    CHECK(world->wheelCount() == 4);
+
+    // Step 3.0 seconds at 60 Hz: vehicle falls, suspension compresses, and chassis settles stably
+    for (int step = 0; step < 180; ++step) {
+        const auto res = world->stepFrame(1.0f / 60.0f);
+        CHECK(res.step_succeeded);
+    }
+
+    const auto chassisPos = world->chassisPosition();
+    const auto chassisVel = world->chassisLinearVelocity();
+    const auto chassisMat = world->chassisWorldMatrix();
+
+    // Settled near neutral ride height (Y ~ 0.0 m) without tunnelling or bouncing
+    CHECK(chassisPos[1] > -0.25f && chassisPos[1] < 0.25f);
+    CHECK(std::abs(chassisVel[1]) < 0.05f);
+    for (float v : chassisMat) {
+        CHECK(std::isfinite(v));
+    }
+
+    for (std::size_t w = 0; w < 4; ++w) {
+        CHECK(world->wheelHasContact(w));
+        const float suspLen = world->wheelSuspensionLength(w);
+        CHECK(suspLen >= vehCfg.wheels[w].suspension_min_length);
+        CHECK(suspLen < vehCfg.wheels[w].suspension_max_length);
+
+        const auto wMat = world->wheelWorldMatrix(w);
+        for (float v : wMat) {
+            CHECK(std::isfinite(v));
+        }
+        // Wheel center Y should rest near wheel radius (0.389 m) above flat Y=0 terrain
+        CHECK(wMat[13] > 0.25f && wMat[13] < 0.55f);
+    }
+}
+
+void testPauseAndResumeBehavior() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    // Must start PAUSED by default
+    CHECK(world->isPaused());
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 33;
+    flatCfg.sample_count_z = 33;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -16.0f;
+    flatCfg.origin_z = -16.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(33u * 33u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 1.5f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    const auto spawnPos = world->chassisPosition();
+    const auto spawnWheelMat = world->wheelWorldMatrix(0);
+
+    // Stepping while paused must not advance simulation or accumulate delta time
+    for (int i = 0; i < 60; ++i) {
+        const auto res = world->stepFrame(1.0f / 60.0f);
+        CHECK(res.step_succeeded);
+        CHECK(res.substeps_executed == 0);
+        CHECK(res.clamped_delta_seconds == 0.0f);
+    }
+    CHECK(world->accumulatorSeconds() == 0.0f);
+    CHECK(std::abs(world->chassisPosition()[1] - spawnPos[1]) < 1e-6f);
+    CHECK(std::abs(world->chassisLinearVelocity()[1]) < 1e-6f);
+    CHECK(std::abs(world->wheelWorldMatrix(0)[13] - spawnWheelMat[13]) < 1e-6f);
+
+    // Toggle to RUNNING: accumulator starts clean (no catch-up) and gravity acts
+    world->togglePaused();
+    CHECK(!world->isPaused());
+    CHECK(world->accumulatorSeconds() == 0.0f);
+
+    const auto smallRes = world->stepFrame(0.005f);
+    CHECK(smallRes.step_succeeded);
+    CHECK(smallRes.substeps_executed == 0);
+    CHECK(std::abs(world->accumulatorSeconds() - 0.005f) < 1e-5f);
+
+    for (int i = 0; i < 15; ++i) {
+        const auto res = world->stepFrame(1.0f / 60.0f);
+        CHECK(res.step_succeeded);
+    }
+    const auto midFallPos = world->chassisPosition();
+    const auto midFallVel = world->chassisLinearVelocity();
+    CHECK(midFallPos[1] < spawnPos[1] - 0.05f);
+    CHECK(midFallVel[1] < -0.5f);
+
+    // Pause mid-fall: exact state is preserved across further elapsed wall-clock frames
+    world->togglePaused();
+    CHECK(world->isPaused());
+    for (int i = 0; i < 30; ++i) {
+        const auto res = world->stepFrame(0.1f);
+        CHECK(res.step_succeeded);
+        CHECK(res.substeps_executed == 0);
+    }
+    CHECK(world->accumulatorSeconds() == 0.0f);
+    CHECK(std::abs(world->chassisPosition()[1] - midFallPos[1]) < 1e-6f);
+    CHECK(std::abs(world->chassisLinearVelocity()[1] - midFallVel[1]) < 1e-6f);
+
+    // Resume again: accumulator starts at 0.0f cleanly
+    world->setPaused(false);
+    CHECK(!world->isPaused());
+    CHECK(world->accumulatorSeconds() == 0.0f);
+}
+
+void testVehicleTelemetryReadOnlyAndPauseFreeze() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 33;
+    flatCfg.sample_count_z = 33;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -16.0f;
+    flatCfg.origin_z = -16.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(33u * 33u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 1.5f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    const auto initialTel = world->vehicleTelemetry();
+    CHECK(initialTel.valid);
+    CHECK(std::string_view(initialTel.wheels[0].label) == "FL");
+    CHECK(std::string_view(initialTel.wheels[1].label) == "FR");
+    CHECK(std::string_view(initialTel.wheels[2].label) == "RL");
+    CHECK(std::string_view(initialTel.wheels[3].label) == "RR");
+    for (const auto& w : initialTel.wheels) {
+        CHECK(std::isfinite(w.suspension_length_m));
+        CHECK(std::isfinite(w.compression_norm));
+        CHECK(w.compression_norm >= 0.0f && w.compression_norm <= 1.0f);
+        CHECK(std::isfinite(w.suspension_velocity_mps));
+        CHECK(std::isfinite(w.spring_force_n));
+        CHECK(!w.has_contact);
+    }
+
+    // Unpause and settle onto flat terrain at y = 0.0
+    world->setPaused(false);
+    for (int i = 0; i < 90; ++i) {
+        const auto res = world->stepFrame(1.0f / 60.0f);
+        CHECK(res.step_succeeded);
+    }
+
+    const auto settledTel = world->vehicleTelemetry();
+    CHECK(settledTel.valid);
+    CHECK(std::isfinite(settledTel.chassis_vertical_velocity_mps));
+    CHECK(std::isfinite(settledTel.chassis_pitch_deg));
+    CHECK(std::isfinite(settledTel.chassis_roll_deg));
+    CHECK(std::abs(settledTel.chassis_pitch_deg) < 5.0f);
+    CHECK(std::abs(settledTel.chassis_roll_deg) < 5.0f);
+
+    for (const auto& w : settledTel.wheels) {
+        CHECK(w.has_contact);
+        CHECK(std::isfinite(w.suspension_length_m));
+        CHECK(w.compression_norm > 0.0f && w.compression_norm <= 1.0f);
+        CHECK(std::isfinite(w.suspension_velocity_mps));
+        CHECK(std::isfinite(w.spring_force_n));
+        CHECK(w.spring_force_n > 0.0f);
+        CHECK(std::abs(w.contact_point_world[1]) < 0.05f);
+        CHECK(w.contact_normal_world[1] > 0.99f);
+    }
+
+    // Pause and verify telemetry values freeze and read-only calls do not mutate state
+    world->setPaused(true);
+    const auto frozenBefore = world->vehicleTelemetry();
+    const auto posBefore = world->chassisPosition();
+
+    for (int i = 0; i < 20; ++i) {
+        const auto res = world->stepFrame(1.0f / 60.0f);
+        CHECK(res.step_succeeded);
+        CHECK(res.substeps_executed == 0);
+    }
+
+    const auto frozenAfter = world->vehicleTelemetry();
+    const auto posAfter = world->chassisPosition();
+    CHECK(std::abs(posAfter[1] - posBefore[1]) < 1e-6f);
+    CHECK(std::abs(frozenAfter.chassis_vertical_velocity_mps - frozenBefore.chassis_vertical_velocity_mps) < 1e-6f);
+    CHECK(std::abs(frozenAfter.chassis_pitch_deg - frozenBefore.chassis_pitch_deg) < 1e-6f);
+    CHECK(std::abs(frozenAfter.chassis_roll_deg - frozenBefore.chassis_roll_deg) < 1e-6f);
+    for (std::size_t i = 0; i < 4; ++i) {
+        CHECK(frozenAfter.wheels[i].has_contact == frozenBefore.wheels[i].has_contact);
+        CHECK(std::abs(frozenAfter.wheels[i].suspension_length_m - frozenBefore.wheels[i].suspension_length_m) < 1e-6f);
+        CHECK(std::abs(frozenAfter.wheels[i].compression_norm - frozenBefore.wheels[i].compression_norm) < 1e-6f);
+        CHECK(std::abs(frozenAfter.wheels[i].suspension_velocity_mps - frozenBefore.wheels[i].suspension_velocity_mps) < 1e-6f);
+        CHECK(std::abs(frozenAfter.wheels[i].spring_force_n - frozenBefore.wheels[i].spring_force_n) < 1e-6f);
+    }
+}
+
+void testFrontWheelSteering() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 33;
+    flatCfg.sample_count_z = 33;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -16.0f;
+    flatCfg.origin_z = -16.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(33u * 33u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 0.2f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+    world->setPaused(false);
+
+    // 1. Neutral input leaves front wheels straight
+    for (int i = 0; i < 30; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto neutralTel = world->vehicleTelemetry();
+    CHECK(std::abs(neutralTel.steering_input) < 1e-5f);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(std::abs(neutralTel.wheels[static_cast<std::size_t>(i)].steer_angle_deg) < 1e-4f);
+    }
+
+    // 2. Left input (-1) ramps smoothly at 1.5/s and turns both front wheels left (+steer_angle_deg, wheel -Z forward world X < 0)
+    world->setSteeringTarget(-1.0f);
+    for (int i = 0; i < 12; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto midLeftTel = world->vehicleTelemetry();
+    CHECK(std::abs(midLeftTel.steering_input - (-0.30f)) < 1e-3f);
+
+    for (int i = 0; i < 33; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto leftTel = world->vehicleTelemetry();
+    CHECK(std::abs(leftTel.steering_input - (-1.0f)) < 1e-4f);
+    CHECK(leftTel.wheels[0].steer_angle_deg > 29.0f && leftTel.wheels[0].steer_angle_deg <= 30.01f);
+    CHECK(leftTel.wheels[1].steer_angle_deg > 29.0f && leftTel.wheels[1].steer_angle_deg <= 30.01f);
+    CHECK(-world->wheelWorldMatrix(0)[8] < -0.45f);
+    CHECK(-world->wheelWorldMatrix(1)[8] < -0.45f);
+    // 4. Rear wheels stay unsteered
+    CHECK(std::abs(leftTel.wheels[2].steer_angle_deg) < 1e-4f);
+    CHECK(std::abs(leftTel.wheels[3].steer_angle_deg) < 1e-4f);
+
+    // 3. Right input (+1) returns toward 0 at 2.0/s then rises to +1 at 1.5/s (total ~1.167s -> 75 steps)
+    world->setSteeringTarget(1.0f);
+    for (int i = 0; i < 75; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto rightTel = world->vehicleTelemetry();
+    CHECK(std::abs(rightTel.steering_input - 1.0f) < 1e-4f);
+    CHECK(rightTel.wheels[0].steer_angle_deg < -29.0f && rightTel.wheels[0].steer_angle_deg >= -30.01f);
+    CHECK(rightTel.wheels[1].steer_angle_deg < -29.0f && rightTel.wheels[1].steer_angle_deg >= -30.01f);
+    CHECK(-world->wheelWorldMatrix(0)[8] > 0.45f);
+    CHECK(-world->wheelWorldMatrix(1)[8] > 0.45f);
+    CHECK(std::abs(rightTel.wheels[2].steer_angle_deg) < 1e-4f);
+    CHECK(std::abs(rightTel.wheels[3].steer_angle_deg) < 1e-4f);
+
+    // 6. Out-of-range steering input is clamped and angle never exceeds configured limit
+    world->setSteeringTarget(5.0f);
+    for (int i = 0; i < 15; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto clampedTel = world->vehicleTelemetry();
+    CHECK(std::abs(clampedTel.steering_input - 1.0f) < 1e-4f);
+    CHECK(std::abs(clampedTel.wheels[0].steer_angle_deg) <= 30.01f);
+    CHECK(std::abs(clampedTel.wheels[1].steer_angle_deg) <= 30.01f);
+
+    // 5. Releasing input returns steering smoothly at 2.0/s to neutral
+    world->setSteeringTarget(0.0f);
+    for (int i = 0; i < 15; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto midReturnTel = world->vehicleTelemetry();
+    CHECK(std::abs(midReturnTel.steering_input - 0.50f) < 1e-3f);
+    for (int i = 0; i < 20; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto returnedTel = world->vehicleTelemetry();
+    CHECK(std::abs(returnedTel.steering_input) < 1e-4f);
+    CHECK(std::abs(returnedTel.wheels[0].steer_angle_deg) < 1e-3f);
+    CHECK(std::abs(returnedTel.wheels[1].steer_angle_deg) < 1e-3f);
+
+    // 7. While paused, physical steering angle does not change
+    world->setPaused(true);
+    const auto pausedBefore = world->vehicleTelemetry();
+    world->setSteeringTarget(-1.0f);
+    for (int i = 0; i < 20; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto pausedAfter = world->vehicleTelemetry();
+    CHECK(std::abs(pausedAfter.steering_input - pausedBefore.steering_input) < 1e-6f);
+    CHECK(std::abs(pausedAfter.wheels[0].steer_angle_deg - pausedBefore.wheels[0].steer_angle_deg) < 1e-6f);
+
+    // 8. Time-independence of smooth steering ramp across different step sizes
+    auto worldA = PhysicsWorld::create(PhysicsConfig{}, error);
+    auto worldB = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(worldA.has_value() && worldB.has_value());
+    CHECK(worldA->createTerrainCollider(flatTerrain, error));
+    CHECK(worldB->createTerrainCollider(flatTerrain, error));
+    CHECK(worldA->createSuspendedVehicle(vehCfg, error));
+    CHECK(worldB->createSuspendedVehicle(vehCfg, error));
+    worldA->setPaused(false);
+    worldB->setPaused(false);
+    worldA->setSteeringTarget(1.0f);
+    worldB->setSteeringTarget(1.0f);
+
+    for (int i = 0; i < 6; ++i) {
+        CHECK(worldA->stepFixed(1.0f / 60.0f));
+    }
+    for (int i = 0; i < 12; ++i) {
+        CHECK(worldB->stepFixed(1.0f / 120.0f));
+    }
+    const auto telA = worldA->vehicleTelemetry();
+    const auto telB = worldB->vehicleTelemetry();
+    CHECK(std::abs(telA.steering_input - telB.steering_input) < 1e-4f);
+    CHECK(std::abs(telA.wheels[0].steer_angle_deg - telB.wheels[0].steer_angle_deg) < 1e-2f);
+}
+
+void testPreSimulationVehiclePlacement() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 33;
+    flatCfg.sample_count_z = 33;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -16.0f;
+    flatCfg.origin_z = -16.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(33u * 33u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 1.0f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+    CHECK(world->isPaused());
+    CHECK(!world->hasStartedSimulation());
+    CHECK(world->isPlacementModeActive());
+    CHECK(std::abs(world->preSimulationMoveSpeedMps() - 6.0f) < 1e-6f);
+
+    const auto startPos = world->chassisPosition();
+    std::array<std::array<float, 16>, 4> startWheels{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        startWheels[i] = world->wheelWorldMatrix(i);
+    }
+
+    // 2, 3, 4. Translate along X, Y, Z
+    CHECK(world->translateVehiclePreSimulation({1.5f, 0.0f, 0.0f}));
+    CHECK(world->translateVehiclePreSimulation({0.0f, 0.75f, 0.0f}));
+    CHECK(world->translateVehiclePreSimulation({0.0f, 0.0f, -2.25f}));
+
+    const auto movedPos = world->chassisPosition();
+    CHECK(std::abs(movedPos[0] - (startPos[0] + 1.5f)) < 1e-5f);
+    CHECK(std::abs(movedPos[1] - (startPos[1] + 0.75f)) < 1e-5f);
+    CHECK(std::abs(movedPos[2] - (startPos[2] - 2.25f)) < 1e-5f);
+
+    // 5. Orientation preserved (identity rotation basis)
+    const auto movedChassisMat = world->chassisWorldMatrix();
+    CHECK(std::abs(movedChassisMat[0] - 1.0f) < 1e-5f);
+    CHECK(std::abs(movedChassisMat[5] - 1.0f) < 1e-5f);
+    CHECK(std::abs(movedChassisMat[10] - 1.0f) < 1e-5f);
+    CHECK(std::abs(movedChassisMat[1]) < 1e-5f && std::abs(movedChassisMat[2]) < 1e-5f);
+
+    // 6. Velocities zeroed
+    const auto vel = world->chassisLinearVelocity();
+    CHECK(std::abs(vel[0]) < 1e-6f && std::abs(vel[1]) < 1e-6f && std::abs(vel[2]) < 1e-6f);
+
+    // 7. Chassis and all 4 wheels synchronized
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto wMat = world->wheelWorldMatrix(i);
+        CHECK(std::abs(wMat[12] - (startWheels[i][12] + 1.5f)) < 1e-5f);
+        CHECK(std::abs(wMat[13] - (startWheels[i][13] + 0.75f)) < 1e-5f);
+        CHECK(std::abs(wMat[14] - (startWheels[i][14] - 2.25f)) < 1e-5f);
+    }
+
+    // 8. Cannot move after first simulation start, even if paused again
+    world->setPaused(false);
+    CHECK(world->hasStartedSimulation());
+    CHECK(!world->isPlacementModeActive());
+    CHECK(!world->translateVehiclePreSimulation({1.0f, 0.0f, 0.0f}));
+
+    CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    world->setPaused(true);
+    CHECK(!world->isPlacementModeActive());
+    world->setPlacementModeActive(true);
+    CHECK(!world->isPlacementModeActive());
+    CHECK(!world->translateVehiclePreSimulation({1.0f, 0.0f, 0.0f}));
+
+    // 9. Time-independence of placement speed across different frame delta times
+    auto worldA = PhysicsWorld::create(PhysicsConfig{}, error);
+    auto worldB = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(worldA.has_value() && worldB.has_value());
+    CHECK(worldA->createTerrainCollider(flatTerrain, error));
+    CHECK(worldB->createTerrainCollider(flatTerrain, error));
+    CHECK(worldA->createSuspendedVehicle(vehCfg, error));
+    CHECK(worldB->createSuspendedVehicle(vehCfg, error));
+
+    const float speedA = worldA->preSimulationMoveSpeedMps();
+    const float speedB = worldB->preSimulationMoveSpeedMps();
+    for (int i = 0; i < 10; ++i) {
+        CHECK(worldA->translateVehiclePreSimulation({speedA * (1.0f / 60.0f), 0.0f, 0.0f}));
+    }
+    for (int i = 0; i < 20; ++i) {
+        CHECK(worldB->translateVehiclePreSimulation({speedB * (1.0f / 120.0f), 0.0f, 0.0f}));
+    }
+    CHECK(std::abs(worldA->chassisPosition()[0] - worldB->chassisPosition()[0]) < 1e-5f);
+}
+
+void testRollingResistanceAndSlopeBehavior() {
+    std::string error;
+
+    // Build a 65x65 terrain with a 10-degree ramp for z > -2 m leading onto flat ground (y = 0 for z <= -2 m)
+    auto makeRampToFlatTerrain = []() {
+        TerrainConfig cfg{};
+        cfg.sample_count_x = 65;
+        cfg.sample_count_z = 65;
+        cfg.cell_size = 1.0f;
+        cfg.origin_x = -32.0f;
+        cfg.origin_z = -48.0f;
+        TerrainData td{};
+        td.config = cfg;
+        td.heights.resize(static_cast<std::size_t>(cfg.sample_count_x) * cfg.sample_count_z, 0.0f);
+        const float slope = std::tan(10.0f * (3.14159265358979323846f / 180.0f));
+        for (std::uint32_t iz = 0; iz < cfg.sample_count_z; ++iz) {
+            const float z = cfg.origin_z + static_cast<float>(iz) * cfg.cell_size;
+            const float h = (z > -2.0f) ? (z + 2.0f) * slope : 0.0f;
+            for (std::uint32_t ix = 0; ix < cfg.sample_count_x; ++ix) {
+                td.heights[static_cast<std::size_t>(iz) * cfg.sample_count_x + ix] = h;
+            }
+        }
+        return td;
+    };
+
+    const auto rampTerrain = makeRampToFlatTerrain();
+    auto worldRR = PhysicsWorld::create(PhysicsConfig{}, error);
+    auto worldNoRR = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(worldRR.has_value() && worldNoRR.has_value());
+    CHECK(worldRR->createTerrainCollider(rampTerrain, error));
+    CHECK(worldNoRR->createTerrainCollider(rampTerrain, error));
+
+    VehicleSuspensionConfig cfgRR{};
+    cfgRR.chassis.initial_position = {0.0f, 1.5f, 4.0f};
+    VehicleSuspensionConfig cfgNoRR = cfgRR;
+    cfgNoRR.rolling_resistance_coeff = 0.0f;
+
+    CHECK(worldRR->createSuspendedVehicle(cfgRR, error));
+    CHECK(worldNoRR->createSuspendedVehicle(cfgNoRR, error));
+    worldRR->setPaused(false);
+    worldNoRR->setPaused(false);
+
+    // 1 & 2. Roll down ramp onto flat ground, then coast for 3.0s
+    for (int i = 0; i < 150; ++i) {
+        CHECK(worldRR->stepFrame(1.0f / 60.0f).step_succeeded);
+        CHECK(worldNoRR->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const float speedAfterRampRR = worldRR->vehicleTelemetry().chassis_speed_mps;
+    CHECK(speedAfterRampRR > 0.5f);
+
+    for (int i = 0; i < 180; ++i) {
+        CHECK(worldRR->stepFrame(1.0f / 60.0f).step_succeeded);
+        CHECK(worldNoRR->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto telEndRR = worldRR->vehicleTelemetry();
+    const auto telEndNoRR = worldNoRR->vehicleTelemetry();
+    // Rolling resistance dissipates significantly more energy than zero-C_rr baseline
+    CHECK(telEndRR.chassis_speed_mps < speedAfterRampRR - 0.5f);
+    CHECK(telEndRR.chassis_speed_mps < telEndNoRR.chassis_speed_mps - 0.5f);
+    for (const auto& w : telEndRR.wheels) {
+        CHECK(w.has_contact);
+        CHECK(std::isfinite(w.angular_velocity_rad_s));
+    }
+
+    // 3. Gentle 6-degree slope: still rolls downhill, but slower than without rolling resistance
+    TerrainConfig slopeCfg{};
+    slopeCfg.sample_count_x = 65;
+    slopeCfg.sample_count_z = 65;
+    slopeCfg.cell_size = 1.0f;
+    slopeCfg.origin_x = -32.0f;
+    slopeCfg.origin_z = -32.0f;
+    TerrainData slopeTerrain{};
+    slopeTerrain.config = slopeCfg;
+    slopeTerrain.heights.resize(static_cast<std::size_t>(slopeCfg.sample_count_x) * slopeCfg.sample_count_z, 0.0f);
+    const float slope6 = std::tan(6.0f * (3.14159265358979323846f / 180.0f));
+    for (std::uint32_t iz = 0; iz < slopeCfg.sample_count_z; ++iz) {
+        const float z = slopeCfg.origin_z + static_cast<float>(iz) * slopeCfg.cell_size;
+        const float h = z * slope6;
+        for (std::uint32_t ix = 0; ix < slopeCfg.sample_count_x; ++ix) {
+            slopeTerrain.heights[static_cast<std::size_t>(iz) * slopeCfg.sample_count_x + ix] = h;
+        }
+    }
+
+    auto slopeWorldRR = PhysicsWorld::create(PhysicsConfig{}, error);
+    auto slopeWorldNoRR = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(slopeWorldRR->createTerrainCollider(slopeTerrain, error));
+    CHECK(slopeWorldNoRR->createTerrainCollider(slopeTerrain, error));
+    VehicleSuspensionConfig slopeVehRR{};
+    slopeVehRR.chassis.initial_position = {0.0f, 0.5f, 0.0f};
+    VehicleSuspensionConfig slopeVehNoRR = slopeVehRR;
+    slopeVehNoRR.rolling_resistance_coeff = 0.0f;
+    CHECK(slopeWorldRR->createSuspendedVehicle(slopeVehRR, error));
+    CHECK(slopeWorldNoRR->createSuspendedVehicle(slopeVehNoRR, error));
+    slopeWorldRR->setPaused(false);
+    slopeWorldNoRR->setPaused(false);
+
+    for (int i = 0; i < 120; ++i) {
+        CHECK(slopeWorldRR->stepFrame(1.0f / 60.0f).step_succeeded);
+        CHECK(slopeWorldNoRR->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const float slopeSpeedRR = slopeWorldRR->vehicleTelemetry().chassis_speed_mps;
+    const float slopeSpeedNoRR = slopeWorldNoRR->vehicleTelemetry().chassis_speed_mps;
+    CHECK(slopeSpeedRR > 0.2f);
+    CHECK(slopeSpeedRR < slopeSpeedNoRR);
+
+    // 4 & 5. Stationary stability at zero speed on flat terrain (no unwanted movement/jitter)
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 33;
+    flatCfg.sample_count_z = 33;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -16.0f;
+    flatCfg.origin_z = -16.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(33u * 33u, 0.0f);
+
+    auto flatWorld = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(flatWorld->createTerrainCollider(flatTerrain, error));
+    VehicleSuspensionConfig flatVeh{};
+    flatVeh.chassis.initial_position = {0.0f, 0.2f, 0.0f};
+    CHECK(flatWorld->createSuspendedVehicle(flatVeh, error));
+    flatWorld->setPaused(false);
+    for (int i = 0; i < 180; ++i) {
+        CHECK(flatWorld->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto restPos = flatWorld->chassisPosition();
+    const auto restTel = flatWorld->vehicleTelemetry();
+    CHECK(restTel.chassis_speed_mps < 0.02f);
+    CHECK(std::abs(restPos[0]) < 0.02f && std::abs(restPos[2]) < 0.02f);
+
+    // 6. Stability across different frame rates (60 Hz vs 120 Hz)
+    auto world60 = PhysicsWorld::create(PhysicsConfig{}, error);
+    auto world120 = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world60->createTerrainCollider(rampTerrain, error));
+    CHECK(world120->createTerrainCollider(rampTerrain, error));
+    CHECK(world60->createSuspendedVehicle(cfgRR, error));
+    CHECK(world120->createSuspendedVehicle(cfgRR, error));
+    world60->setPaused(false);
+    world120->setPaused(false);
+    for (int i = 0; i < 60; ++i) {
+        CHECK(world60->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    for (int i = 0; i < 120; ++i) {
+        CHECK(world120->stepFrame(1.0f / 120.0f).step_succeeded);
+    }
+    CHECK(std::abs(world60->vehicleTelemetry().chassis_speed_mps -
+                   world120->vehicleTelemetry().chassis_speed_mps) < 0.05f);
+}
+
+void testAttitudeAndTerrainSlopeTelemetry() {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const std::array<float, 3> fwdMinusZ{0.0f, 0.0f, -1.0f};
+
+    auto makeAllContact = [](const std::array<float, 3>& normal) {
+        std::array<WheelTelemetry, 4> wheels{};
+        for (auto& w : wheels) {
+            w.has_contact = true;
+            w.contact_normal_world = normal;
+        }
+        return wheels;
+    };
+
+    // 1. Uphill ahead (-Z rising 10 deg => normal tilted toward +Z) -> longitudinal = +10 deg
+    {
+        const float r = 10.0f * kDegToRad;
+        const auto wheels = makeAllContact({0.0f, std::cos(r), std::sin(r)});
+        const auto s = computeTerrainSlopeFromContacts(wheels, fwdMinusZ);
+        CHECK(s.longitudinal_valid && s.lateral_valid);
+        CHECK(std::abs(s.longitudinal_deg - 10.0f) < 1e-3f);
+        CHECK(std::abs(s.lateral_deg) < 1e-3f);
+    }
+
+    // 2. Downhill ahead (-Z dropping 10 deg => normal tilted toward -Z) -> longitudinal = -10 deg
+    {
+        const float r = 10.0f * kDegToRad;
+        const auto wheels = makeAllContact({0.0f, std::cos(r), -std::sin(r)});
+        const auto s = computeTerrainSlopeFromContacts(wheels, fwdMinusZ);
+        CHECK(s.longitudinal_valid && s.lateral_valid);
+        CHECK(std::abs(s.longitudinal_deg - (-10.0f)) < 1e-3f);
+    }
+
+    // 3. Right-side-down (+X dropping 8 deg => normal tilted toward +X) -> lateral = +8 deg
+    {
+        const float r = 8.0f * kDegToRad;
+        const auto wheels = makeAllContact({std::sin(r), std::cos(r), 0.0f});
+        const auto s = computeTerrainSlopeFromContacts(wheels, fwdMinusZ);
+        CHECK(s.longitudinal_valid && s.lateral_valid);
+        CHECK(std::abs(s.lateral_deg - 8.0f) < 1e-3f);
+        CHECK(std::abs(s.longitudinal_deg) < 1e-3f);
+    }
+
+    // 4. Left-side-down (+X rising 8 deg => normal tilted toward -X) -> lateral = -8 deg
+    {
+        const float r = 8.0f * kDegToRad;
+        const auto wheels = makeAllContact({-std::sin(r), std::cos(r), 0.0f});
+        const auto s = computeTerrainSlopeFromContacts(wheels, fwdMinusZ);
+        CHECK(s.longitudinal_valid && s.lateral_valid);
+        CHECK(std::abs(s.lateral_deg - (-8.0f)) < 1e-3f);
+    }
+
+    // 5. Heading rotation: facing +X on a slope dropping toward +X -> longitudinal = -8 deg
+    {
+        const float r = 8.0f * kDegToRad;
+        const auto wheels = makeAllContact({std::sin(r), std::cos(r), 0.0f});
+        const auto s = computeTerrainSlopeFromContacts(wheels, {1.0f, 0.0f, 0.0f});
+        CHECK(s.longitudinal_valid && s.lateral_valid);
+        CHECK(std::abs(s.longitudinal_deg - (-8.0f)) < 1e-3f);
+        CHECK(std::abs(s.lateral_deg) < 1e-3f);
+    }
+
+    // 6. Contact-count handling
+    {
+        std::array<WheelTelemetry, 4> noContacts{};
+        const auto s0 = computeTerrainSlopeFromContacts(noContacts, fwdMinusZ);
+        CHECK(!s0.longitudinal_valid && !s0.lateral_valid);
+
+        std::array<WheelTelemetry, 4> frontOnly{};
+        frontOnly[0].has_contact = true;
+        frontOnly[1].has_contact = true;
+        const auto sFront = computeTerrainSlopeFromContacts(frontOnly, fwdMinusZ);
+        CHECK(!sFront.longitudinal_valid && sFront.lateral_valid);
+
+        std::array<WheelTelemetry, 4> leftOnly{};
+        leftOnly[0].has_contact = true;
+        leftOnly[2].has_contact = true;
+        const auto sLeft = computeTerrainSlopeFromContacts(leftOnly, fwdMinusZ);
+        CHECK(sLeft.longitudinal_valid && !sLeft.lateral_valid);
+
+        std::array<WheelTelemetry, 4> threeWheels{};
+        threeWheels[0].has_contact = true;
+        threeWheels[1].has_contact = true;
+        threeWheels[2].has_contact = true;
+        const auto s3 = computeTerrainSlopeFromContacts(threeWheels, fwdMinusZ);
+        CHECK(s3.longitudinal_valid && s3.lateral_valid);
+    }
+
+    // 7. End-to-end PhysicsWorld check: airborne -> N/A, settled on 6-deg downhill -> ~ -6 deg
+    std::string error;
+    TerrainConfig slopeCfg{};
+    slopeCfg.sample_count_x = 65;
+    slopeCfg.sample_count_z = 65;
+    slopeCfg.cell_size = 1.0f;
+    slopeCfg.origin_x = -32.0f;
+    slopeCfg.origin_z = -32.0f;
+    TerrainData slopeTerrain{};
+    slopeTerrain.config = slopeCfg;
+    slopeTerrain.heights.resize(static_cast<std::size_t>(slopeCfg.sample_count_x) * slopeCfg.sample_count_z, 0.0f);
+    const float slope6 = std::tan(6.0f * kDegToRad);
+    for (std::uint32_t iz = 0; iz < slopeCfg.sample_count_z; ++iz) {
+        const float z = slopeCfg.origin_z + static_cast<float>(iz) * slopeCfg.cell_size;
+        const float h = z * slope6;
+        for (std::uint32_t ix = 0; ix < slopeCfg.sample_count_x; ++ix) {
+            slopeTerrain.heights[static_cast<std::size_t>(iz) * slopeCfg.sample_count_x + ix] = h;
+        }
+    }
+
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    CHECK(world->createTerrainCollider(slopeTerrain, error));
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 1.5f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    const auto airTel = world->vehicleTelemetry();
+    CHECK(!airTel.terrain_slope.longitudinal_valid);
+    CHECK(!airTel.terrain_slope.lateral_valid);
+
+    world->setPaused(false);
+    for (int i = 0; i < 90; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto slopeTel = world->vehicleTelemetry();
+    CHECK(slopeTel.terrain_slope.longitudinal_valid);
+    CHECK(slopeTel.terrain_slope.lateral_valid);
+    CHECK(std::abs(slopeTel.terrain_slope.longitudinal_deg - (-6.0f)) < 1.0f);
+    CHECK(std::abs(slopeTel.terrain_slope.lateral_deg) < 1.0f);
+    CHECK(slopeTel.chassis_pitch_deg < -4.0f);
+}
+
+void testYawRotationAndFullSceneReset() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 33;
+    flatCfg.sample_count_z = 33;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -16.0f;
+    flatCfg.origin_z = -16.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(33u * 33u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {2.0f, 1.5f, -3.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+    CHECK(std::abs(world->preSimulationYawSpeedDegPerSec() - 90.0f) < 1e-6f);
+
+    const auto spawnPos = world->chassisPosition();
+    const auto spawnMat = world->chassisWorldMatrix();
+    std::array<std::array<float, 16>, 4> spawnWheels{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        spawnWheels[i] = world->wheelWorldMatrix(i);
+    }
+
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    // 1. NUM1 (+yaw) rotates left around +Y: chassis -Z forward (-col2) turns toward -X
+    CHECK(world->rotateVehicleYawPreSimulation(90.0f * kDegToRad));
+    const auto leftPos = world->chassisPosition();
+    CHECK(std::abs(leftPos[0] - spawnPos[0]) < 1e-5f);
+    CHECK(std::abs(leftPos[1] - spawnPos[1]) < 1e-5f);
+    CHECK(std::abs(leftPos[2] - spawnPos[2]) < 1e-5f);
+    const auto leftMat = world->chassisWorldMatrix();
+    CHECK(-leftMat[8] < -0.99f);
+    CHECK(std::abs(-leftMat[10]) < 1e-4f);
+
+    // Wheel world matrices must follow chassis yaw rotation
+    const auto flLeftMat = world->wheelWorldMatrix(0);
+    CHECK(flLeftMat[12] < spawnPos[0] - 1.0f);
+
+    // NUM3 (-yaw) rotates right around +Y by 180 deg -> faces +X
+    CHECK(world->rotateVehicleYawPreSimulation(-180.0f * kDegToRad));
+    const auto rightMat = world->chassisWorldMatrix();
+    CHECK(-rightMat[8] > 0.99f);
+
+    // 2. Start simulation: rotation is locked, steering + falling mutates state
+    world->setPaused(false);
+    CHECK(!world->rotateVehicleYawPreSimulation(45.0f * kDegToRad));
+    world->setSteeringTarget(-1.0f);
+    for (int i = 0; i < 45; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    CHECK(std::abs(world->steeringInput()) > 0.5f);
+    CHECK(world->chassisPosition()[1] < spawnPos[1] - 0.1f);
+
+    // 3. Full scene reset while RUNNING restores exact startup state
+    CHECK(world->resetScene(error));
+    CHECK(world->isPaused());
+    CHECK(!world->hasStartedSimulation());
+    CHECK(world->isPlacementModeActive());
+    CHECK(std::abs(world->steeringInput()) < 1e-6f);
+    CHECK(std::abs(world->accumulatorSeconds()) < 1e-6f);
+
+    const auto resetPos = world->chassisPosition();
+    const auto resetVel = world->chassisLinearVelocity();
+    const auto resetMat = world->chassisWorldMatrix();
+    CHECK(std::abs(resetPos[0] - spawnPos[0]) < 1e-5f);
+    CHECK(std::abs(resetPos[1] - spawnPos[1]) < 1e-5f);
+    CHECK(std::abs(resetPos[2] - spawnPos[2]) < 1e-5f);
+    CHECK(std::abs(resetVel[0]) < 1e-6f && std::abs(resetVel[1]) < 1e-6f && std::abs(resetVel[2]) < 1e-6f);
+    for (std::size_t k = 0; k < 16; ++k) {
+        CHECK(std::abs(resetMat[k] - spawnMat[k]) < 1e-5f);
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto wMat = world->wheelWorldMatrix(i);
+        for (std::size_t k = 0; k < 16; ++k) {
+            CHECK(std::abs(wMat[k] - spawnWheels[i][k]) < 1e-4f);
+        }
+    }
+    const auto resetTel = world->vehicleTelemetry();
+    CHECK(resetTel.valid);
+    for (const auto& w : resetTel.wheels) {
+        CHECK(std::abs(w.steer_angle_deg) < 1e-4f);
+        CHECK(std::abs(w.angular_velocity_rad_s) < 1e-5f);
+    }
+
+    // 4. Placement & yaw work again after reset, and reset also works while PAUSED and repeated
+    CHECK(world->translateVehiclePreSimulation({1.0f, 0.5f, 1.0f}));
+    CHECK(world->rotateVehicleYawPreSimulation(30.0f * kDegToRad));
+    CHECK(world->resetScene(error)); // reset from paused
+    world->setPaused(false);
+    CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    for (int rep = 0; rep < 4; ++rep) {
+        CHECK(world->resetScene(error));
+        CHECK(world->isPaused());
+        CHECK(world->isPlacementModeActive());
+        CHECK(world->wheelCount() == 4);
+    }
+    CHECK(std::abs(world->chassisPosition()[0] - spawnPos[0]) < 1e-5f);
+    CHECK(std::abs(world->chassisPosition()[1] - spawnPos[1]) < 1e-5f);
+    CHECK(std::abs(world->chassisPosition()[2] - spawnPos[2]) < 1e-5f);
+}
+
+void testDrivingControlsAndTransmission() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 129;
+    flatCfg.sample_count_z = 129;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -64.0f;
+    flatCfg.origin_z = -64.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(129u * 129u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 0.4f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    // 8. No vehicle movement while paused even with drive input
+    world->setDriveTarget(1.0f);
+    for (int i = 0; i < 30; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    CHECK(std::abs(world->chassisPosition()[2]) < 1e-5f);
+    CHECK(std::abs(world->throttleInput()) < 1e-6f);
+
+    // 1. Forward acceleration on W (+1)
+    world->setPaused(false);
+    for (int i = 0; i < 120; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto fwdTel = world->vehicleTelemetry();
+    const auto fwdPos = world->chassisPosition();
+    CHECK(fwdTel.throttle_input > 0.9f);
+    CHECK(fwdTel.brake_input < 1e-4f);
+    CHECK(fwdTel.current_gear >= 1);
+    CHECK(fwdTel.engine_rpm > 900.0f);
+    CHECK(fwdTel.chassis_speed_mps > 2.0f);
+    CHECK(fwdPos[2] < -1.0f); // moved forward (-Z)
+
+    // 6. Speed-sensitive steering reduces max angle at higher speed
+    world->setSteeringTarget(-0.6f);
+    for (int i = 0; i < 45; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto fastSteerTel = world->vehicleTelemetry();
+    CHECK(fastSteerTel.chassis_speed_mps > 3.5f);
+    CHECK(fastSteerTel.wheels[0].steer_angle_deg > 3.0f);
+    CHECK(fastSteerTel.wheels[0].steer_angle_deg < 17.5f);
+    // 7. Simultaneous throttle + steering curves the vehicle (-X)
+    CHECK(world->chassisPosition()[0] < -0.2f);
+    world->setSteeringTarget(0.0f);
+
+    // 2. Throttle release -> natural deceleration
+    world->setDriveTarget(0.0f);
+    for (int i = 0; i < 90; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto coastTel = world->vehicleTelemetry();
+    CHECK(coastTel.throttle_input < 1e-3f);
+    CHECK(coastTel.chassis_speed_mps < fastSteerTel.chassis_speed_mps);
+    CHECK(coastTel.chassis_speed_mps > 1.5f);
+
+    // 3. Pressing S while moving forward brakes first instead of abruptly engaging reverse
+    world->setDriveTarget(-1.0f);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto brakeTel = world->vehicleTelemetry();
+    CHECK(brakeTel.brake_input > 0.3f);
+    CHECK(brakeTel.throttle_input < 0.05f);
+    CHECK(brakeTel.current_gear >= 0);
+
+    // 4. Holding S after slowing down engages reverse (-1) and moves backward
+    for (int i = 0; i < 180; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto revTel = world->vehicleTelemetry();
+    CHECK(revTel.current_gear == -1);
+    CHECK(revTel.throttle_input > 0.4f);
+    CHECK(revTel.chassis_speed_mps > 0.5f);
+    const auto revVel = world->chassisLinearVelocity();
+    CHECK(revVel[2] > 0.3f || revVel[0] > 0.3f); // moving backward relative to vehicle
+
+    // 5. Pressing W while moving backward brakes first before engaging forward gear
+    world->setDriveTarget(1.0f);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto revBrakeTel = world->vehicleTelemetry();
+    CHECK(revBrakeTel.brake_input > 0.3f);
+
+    // 9. Reset restores throttle, brake, steering, and transmission gear to neutral
+    CHECK(world->resetScene(error));
+    const auto resetTel = world->vehicleTelemetry();
+    CHECK(world->isPaused());
+    CHECK(std::abs(resetTel.throttle_input) < 1e-6f);
+    CHECK(std::abs(resetTel.brake_input) < 1e-6f);
+    CHECK(std::abs(resetTel.steering_input) < 1e-6f);
+    CHECK(resetTel.current_gear == 0);
+    CHECK(resetTel.chassis_speed_mps < 1e-5f);
+
+    // Repeated pause/resume and reset cycles remain stable
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        world->setPaused(false);
+        world->setDriveTarget(1.0f);
+        for (int i = 0; i < 15; ++i) {
+            CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+        }
+        world->setPaused(true);
+        CHECK(world->resetScene(error));
+        CHECK(world->vehicleTelemetry().current_gear == 0);
+    }
+}
+
+void testCenterOfMassAndRolloverTelemetry() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 65;
+    flatCfg.sample_count_z = 65;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -32.0f;
+    flatCfg.origin_z = -32.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(65u * 65u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {1.0f, 0.5f, -2.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    // 1. Collision geometry bounds unchanged in world space despite lowered COM
+    const auto bounds = world->chassisWorldBoundsMinMax();
+    CHECK(std::abs(bounds[0] - (1.0f - 0.935f)) < 1e-4f);
+    CHECK(std::abs(bounds[1] - (0.5f + 0.300f)) < 1e-4f);
+    CHECK(std::abs(bounds[2] - (-2.0f - 2.020f)) < 1e-4f);
+    CHECK(std::abs(bounds[3] - (1.0f + 0.935f)) < 1e-4f);
+    CHECK(std::abs(bounds[4] - (0.5f + 2.000f)) < 1e-4f);
+    CHECK(std::abs(bounds[5] - (-2.0f + 2.020f)) < 1e-4f);
+
+    // 2 & 3. COM at intended local offset +0.750 m, total mass 1900 kg, parallel-axis inertia
+    const auto localCom = world->chassisCenterOfMassLocal();
+    const auto worldCom = world->chassisCenterOfMassWorld();
+    CHECK(std::abs(localCom[0]) < 1e-5f);
+    CHECK(std::abs(localCom[1] - 0.750f) < 1e-5f);
+    CHECK(std::abs(localCom[2]) < 1e-5f);
+    CHECK(std::abs(worldCom[0] - 1.0f) < 1e-5f);
+    CHECK(std::abs(worldCom[1] - (0.5f + 0.750f)) < 1e-5f);
+    CHECK(std::abs(worldCom[2] - (-2.0f)) < 1e-5f);
+    CHECK(std::abs(world->chassisMassKg() - 1900.0f) < 1e-3f);
+
+    const auto inertia = world->chassisPrincipalInertia();
+    CHECK(std::abs(inertia[0] - 3345.84f) < 1.0f);
+    CHECK(std::abs(inertia[1] - 3137.93f) < 1.0f);
+    CHECK(std::abs(inertia[2] - 1315.32f) < 1.0f);
+
+    // 7. Initial telemetry finite and zeroed (no spike)
+    const auto initTel = world->vehicleTelemetry();
+    CHECK(std::isfinite(initTel.roll_angular_velocity_deg_s));
+    CHECK(std::isfinite(initTel.lateral_acceleration_mps2));
+    CHECK(std::isfinite(initTel.lateral_acceleration_g));
+    CHECK(std::abs(initTel.roll_angular_velocity_deg_s) < 1e-5f);
+    CHECK(std::abs(initTel.lateral_acceleration_mps2) < 1e-5f);
+    CHECK(!initTel.com_height_valid);
+
+    // 4 & 5. Settle on flat ground: stable at rest, COM height ~0.75 m, suspension & wheels valid
+    world->setPaused(false);
+    for (int i = 0; i < 120; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto restTel = world->vehicleTelemetry();
+    CHECK(restTel.com_height_valid);
+    CHECK(restTel.com_height_above_ground_m > 0.65f && restTel.com_height_above_ground_m < 0.85f);
+    CHECK(restTel.chassis_speed_mps < 0.05f);
+    CHECK(std::abs(restTel.roll_angular_velocity_deg_s) < 1.0f);
+    CHECK(std::abs(restTel.lateral_acceleration_mps2) < 0.1f);
+    for (std::size_t i = 0; i < 4; ++i) {
+        CHECK(restTel.wheels[i].has_contact);
+        CHECK(std::isfinite(world->wheelWorldMatrix(i)[13]));
+    }
+
+    // Drive forward + steer to verify finite lateral accel & roll rate without spike
+    world->setDriveTarget(1.0f);
+    world->setSteeringTarget(-0.8f);
+    for (int i = 0; i < 60; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto turnTel = world->vehicleTelemetry();
+    CHECK(std::isfinite(turnTel.lateral_acceleration_mps2));
+    CHECK(std::isfinite(turnTel.lateral_acceleration_g));
+    CHECK(std::isfinite(turnTel.roll_angular_velocity_deg_s));
+    CHECK(std::abs(turnTel.lateral_acceleration_mps2) > 0.2f);
+
+    // 6. Reset restores COM and zeroed acceleration/angular-velocity telemetry without spikes
+    CHECK(world->resetScene(error));
+    const auto resetTel = world->vehicleTelemetry();
+    const auto resetWorldCom = world->chassisCenterOfMassWorld();
+    CHECK(std::abs(resetWorldCom[1] - (0.5f + 0.750f)) < 1e-5f);
+    CHECK(std::abs(resetTel.lateral_acceleration_mps2) < 1e-5f);
+    CHECK(std::abs(resetTel.roll_angular_velocity_deg_s) < 1e-5f);
+    CHECK(!resetTel.com_height_valid);
+
+    world->setPaused(false);
+    CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    const auto firstStepTel = world->vehicleTelemetry();
+    CHECK(std::abs(firstStepTel.lateral_acceleration_mps2) < 0.5f);
+}
+
+void testHandbrakeBehavior() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 129;
+    flatCfg.sample_count_z = 129;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -64.0f;
+    flatCfg.origin_z = -64.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(129u * 129u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    CHECK(vehCfg.wheels[0].max_hand_brake_torque_nm == 0.0f);
+    CHECK(vehCfg.wheels[1].max_hand_brake_torque_nm == 0.0f);
+    CHECK(vehCfg.wheels[2].max_hand_brake_torque_nm > 0.0f);
+    CHECK(vehCfg.wheels[3].max_hand_brake_torque_nm > 0.0f);
+    vehCfg.chassis.initial_position = {0.0f, 0.4f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    // Handbrake toggle does not activate while paused
+    world->toggleHandBrake();
+    for (int i = 0; i < 15; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    CHECK(std::abs(world->handBrakeInput()) < 1e-6f);
+
+    // Accelerate forward, then release throttle and toggle handbrake ON
+    world->setPaused(false);
+    world->setDriveTarget(1.0f);
+    for (int i = 0; i < 90; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const float speedBeforeHB = world->vehicleTelemetry().chassis_speed_mps;
+    CHECK(speedBeforeHB > 1.5f);
+
+    world->setDriveTarget(0.0f);
+    world->toggleHandBrake();
+    CHECK(std::abs(world->handBrakeInput() - 1.0f) < 1e-6f);
+    for (int i = 0; i < 30; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto hbTel = world->vehicleTelemetry();
+    CHECK(std::abs(hbTel.hand_brake_input - 1.0f) < 1e-5f);
+    CHECK(hbTel.chassis_speed_mps < speedBeforeHB - 0.5f);
+    // Rear wheels are slowed/locked by handbrake while front wheels stay free of handbrake torque
+    CHECK(std::abs(hbTel.wheels[2].angular_velocity_rad_s) <
+          std::abs(hbTel.wheels[0].angular_velocity_rad_s));
+    CHECK(std::abs(hbTel.wheels[3].angular_velocity_rad_s) <
+          std::abs(hbTel.wheels[1].angular_velocity_rad_s));
+
+    // Second toggle releases handbrake
+    world->toggleHandBrake();
+    CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    CHECK(std::abs(world->handBrakeInput()) < 1e-5f);
+
+    world->setDriveTarget(1.0f);
+    world->setSteeringTarget(-0.6f);
+    world->toggleHandBrake();
+    for (int i = 0; i < 30; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto comboTel = world->vehicleTelemetry();
+    CHECK(std::isfinite(comboTel.chassis_speed_mps));
+    CHECK(std::isfinite(comboTel.wheels[0].steer_angle_deg));
+
+    // Reset clears handbrake state
+    CHECK(world->resetScene(error));
+    CHECK(std::abs(world->handBrakeInput()) < 1e-6f);
+    CHECK(std::abs(world->vehicleTelemetry().hand_brake_input) < 1e-6f);
+}
+
+void testFixedStepRenderInterpolation() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 129;
+    flatCfg.sample_count_z = 129;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -64.0f;
+    flatCfg.origin_z = -64.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(129u * 129u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 0.4f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    // Placement syncs prev & curr render poses (no stale streak)
+    CHECK(world->translateVehiclePreSimulation({2.0f, 0.0f, -1.0f}));
+    CHECK(std::abs(world->interpolatedChassisPosition()[0] - 2.0f) < 1e-5f);
+    CHECK(std::abs(world->interpolatedChassisPosition()[2] - (-1.0f)) < 1e-5f);
+
+    // Start simulation and build forward speed
+    world->setPaused(false);
+    world->setDriveTarget(1.0f);
+    const float fixedDt = world->config().fixed_timestep_seconds;
+    for (int i = 0; i < 60; ++i) {
+        CHECK(world->stepFrame(fixedDt).step_succeeded);
+    }
+
+    // Half-step accumulator produces alpha ~ 0.5 and interpolated pose between prev and curr
+    const auto posBeforeHalf = world->chassisPosition();
+    const auto wheelBeforeHalf = world->wheelWorldMatrix(0);
+    const auto halfRes = world->stepFrame(2.5f * fixedDt);
+    CHECK(halfRes.step_succeeded);
+    CHECK(halfRes.substeps_executed == 2);
+    CHECK(std::abs(world->interpolationAlpha() - 0.5f) < 1e-3f);
+
+    const auto posAfterTwo = world->chassisPosition();
+    const auto interpPos = world->interpolatedChassisPosition();
+    const auto interpMat = world->interpolatedChassisWorldMatrix();
+    const auto interpWheel = world->interpolatedWheelWorldMatrix(0);
+    const auto wheelAfterTwo = world->wheelWorldMatrix(0);
+
+    CHECK(interpPos[2] < posBeforeHalf[2] && interpPos[2] > posAfterTwo[2]);
+    CHECK(std::abs(interpMat[14] - interpPos[2]) < 1e-5f);
+    CHECK(interpWheel[14] < wheelBeforeHalf[14] && interpWheel[14] > wheelAfterTwo[14]);
+
+    // Pause and reset synchronize render poses with zero jump
+    world->setPaused(true);
+    CHECK(std::abs(world->interpolationAlpha() - 1.0f) < 1e-6f);
+    CHECK(std::abs(world->interpolatedChassisPosition()[2] - posAfterTwo[2]) < 1e-5f);
+
+    CHECK(world->resetScene(error));
+    CHECK(std::abs(world->interpolatedChassisPosition()[0] - 0.0f) < 1e-5f);
+    CHECK(std::abs(world->interpolatedChassisPosition()[2] - 0.0f) < 1e-5f);
+}
+
+} // namespace
+
+int main() {
+    testLifecycleAndValidation();
+    testChassisFallsAndRestsOnTerrain();
+    testFixedTimestepAccumulatorAndSpikeClamping();
+    testVehicleConstraintSuspensionAndSettling();
+    testPauseAndResumeBehavior();
+    testVehicleTelemetryReadOnlyAndPauseFreeze();
+    testFrontWheelSteering();
+    testPreSimulationVehiclePlacement();
+    testRollingResistanceAndSlopeBehavior();
+    testAttitudeAndTerrainSlopeTelemetry();
+    testYawRotationAndFullSceneReset();
+    testDrivingControlsAndTransmission();
+    testCenterOfMassAndRolloverTelemetry();
+    testHandbrakeBehavior();
+    testFixedStepRenderInterpolation();
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " check(s) failed.\n";
+        return 1;
+    }
+
+    std::cout << "All PhysicsWorld tests passed.\n";
+    return 0;
+}

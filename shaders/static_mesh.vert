@@ -17,6 +17,7 @@ layout(push_constant) uniform PushConstants {
 layout(location = 0) out vec3 outNormal;
 layout(location = 1) out vec4 outBaseColor;
 layout(location = 2) out vec4 outShadowCoord;
+layout(location = 3) out vec3 outWorldPos;
 
 void main() {
     vec4 worldPos = pc.model * vec4(inPosition, 1.0);
@@ -24,4 +25,5 @@ void main() {
     outNormal = mat3(pc.model) * inNormal;
     outBaseColor = pc.baseColor;
     outShadowCoord = scene.lightViewProj * worldPos;
+    outWorldPos = worldPos.xyz;
 }
