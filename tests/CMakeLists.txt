@@ -503,3 +503,80 @@ add_test(
     NAME "Audio.SampledDieselEngine"
     COMMAND sampled_diesel_engine_tests "${CMAKE_SOURCE_DIR}/assets/audio"
 )
+
+add_executable(exhaust_smoke_tests
+    exhaust_smoke_test.cpp
+)
+
+target_link_libraries(exhaust_smoke_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.ExhaustSmoke"
+    COMMAND exhaust_smoke_tests
+)
+
+add_executable(vulkan_smoke_tests
+    vulkan_smoke_test.cpp
+)
+
+target_link_libraries(vulkan_smoke_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanSmoke"
+    COMMAND vulkan_smoke_tests
+)
+
+add_executable(grass_system_tests
+    grass_system_test.cpp
+)
+
+target_link_libraries(grass_system_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.GrassSystem"
+    COMMAND grass_system_tests
+)
+
+add_executable(vulkan_grass_tests
+    vulkan_grass_test.cpp
+)
+
+target_link_libraries(vulkan_grass_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanGrass"
+    COMMAND vulkan_grass_tests
+)
+
+add_executable(wind_system_tests
+    wind_system_test.cpp
+)
+
+target_link_libraries(wind_system_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.WindSystem"
+    COMMAND wind_system_tests
+)

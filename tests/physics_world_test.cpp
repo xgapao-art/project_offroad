@@ -1316,6 +1316,177 @@ void testFixedStepRenderInterpolation() {
     CHECK(std::abs(world->interpolatedChassisPosition()[2] - 0.0f) < 1e-5f);
 }
 
+void testHighSpeedStepSteeringAndRolloverResistance() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 257;
+    flatCfg.sample_count_z = 257;
+    flatCfg.cell_size = 2.0f;
+    flatCfg.origin_x = -256.0f;
+    flatCfg.origin_z = -256.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(257u * 257u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 0.2f, 180.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+    world->setPaused(false);
+
+    // 1. Verify full low-speed steering authority is preserved at rest / <= 2 m/s
+    world->setSteeringTarget(-1.0f);
+    for (int i = 0; i < 60; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto lowSpeedTel = world->vehicleTelemetry();
+    CHECK(lowSpeedTel.wheels[0].steer_angle_deg > 28.5f);
+    CHECK(lowSpeedTel.wheels[1].steer_angle_deg > 28.5f);
+
+    // Return steering to neutral and accelerate straight to >= 12 m/s
+    world->setSteeringTarget(0.0f);
+    for (int i = 0; i < 60; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    world->setDriveTarget(1.0f);
+    bool reachedHighSpeed = false;
+    for (int i = 0; i < 600; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+        if (world->vehicleTelemetry().chassis_speed_mps >= 12.5f) {
+            reachedHighSpeed = true;
+            break;
+        }
+    }
+    CHECK(reachedHighSpeed);
+
+    const auto velBefore = world->chassisLinearVelocity();
+    const float speedBefore = std::sqrt(
+        velBefore[0] * velBefore[0] + velBefore[1] * velBefore[1] + velBefore[2] * velBefore[2]);
+    CHECK(speedBefore >= 12.0f);
+    const std::array<float, 3> dirBefore{
+        velBefore[0] / speedBefore, velBefore[1] / speedBefore, velBefore[2] / speedBefore
+    };
+
+    // 2. Apply abrupt full steering while maintaining throttle
+    world->setSteeringTarget(1.0f);
+
+    // Initially (~0.33 s), translational velocity retains its original direction
+    for (int i = 0; i < 20; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto velEarly = world->chassisLinearVelocity();
+    const float speedEarly = std::sqrt(
+        velEarly[0] * velEarly[0] + velEarly[1] * velEarly[1] + velEarly[2] * velEarly[2]);
+    CHECK(speedEarly > 10.0f);
+    const float earlyAlign =
+        (velEarly[0] * dirBefore[0] + velEarly[1] * dirBefore[1] + velEarly[2] * dirBefore[2]) /
+        speedEarly;
+    CHECK(earlyAlign > 0.85f);
+
+    // Continue cornering for 2.0 s and monitor slip, roll, lateral G, and upright stability
+    float maxLateralSlipDeg = 0.0f;
+    float maxAbsRollDeg = 0.0f;
+    float maxAbsLatG = 0.0f;
+    for (int i = 0; i < 120; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+        const auto tel = world->vehicleTelemetry();
+        for (const auto& w : tel.wheels) {
+            maxLateralSlipDeg = std::max(maxLateralSlipDeg, std::abs(w.lateral_slip_deg));
+        }
+        maxAbsRollDeg = std::max(maxAbsRollDeg, std::abs(tel.chassis_roll_deg));
+        maxAbsLatG = std::max(maxAbsLatG, std::abs(tel.lateral_acceleration_g));
+    }
+
+    CHECK(maxLateralSlipDeg > 5.0f);
+    CHECK(maxAbsRollDeg < 30.0f);
+    CHECK(maxAbsLatG < 0.90f);
+    CHECK(world->chassisCenterOfMassWorld()[1] > 0.5f);
+}
+
+void testProgressiveLateralGripAndSlipTracks() {
+    std::string error;
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    if (!world) {
+        return;
+    }
+
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 257;
+    flatCfg.sample_count_z = 257;
+    flatCfg.cell_size = 2.0f;
+    flatCfg.origin_x = -256.0f;
+    flatCfg.origin_z = -256.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.assign(257u * 257u, 0.0f);
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+
+    VehicleSuspensionConfig vehCfg{};
+    vehCfg.chassis.initial_position = {0.0f, 0.2f, 180.0f};
+    CHECK(world->createSuspendedVehicle(vehCfg, error));
+
+    offroad::world::TireTrackSystem trackSystem;
+    world->setTireTrackSystem(&trackSystem);
+    world->setPaused(false);
+    world->setDriveTarget(1.0f);
+
+    bool reachedSpeed = false;
+    for (int i = 0; i < 600; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+        if (world->vehicleTelemetry().chassis_speed_mps >= 12.0f) {
+            reachedSpeed = true;
+            break;
+        }
+    }
+    CHECK(reachedSpeed);
+    (void)trackSystem.consumePendingSegments();
+
+    // Induce high slip angle via abrupt steer + brief handbrake pulse, then release handbrake
+    world->setSteeringTarget(-1.0f);
+    world->setHandBrakeTarget(1.0f);
+    float maxSlipDeg = 0.0f;
+    float maxLatGAtHighSlip = 0.0f;
+    auto sampleSlipAndLatG = [&]() {
+        const auto tel = world->vehicleTelemetry();
+        float stepMaxSlip = 0.0f;
+        for (const auto& w : tel.wheels) {
+            stepMaxSlip = std::max(stepMaxSlip, std::abs(w.lateral_slip_deg));
+        }
+        maxSlipDeg = std::max(maxSlipDeg, stepMaxSlip);
+        if (stepMaxSlip > 10.0f) {
+            maxLatGAtHighSlip = std::max(maxLatGAtHighSlip, std::abs(tel.lateral_acceleration_g));
+        }
+    };
+    for (int i = 0; i < 30; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+        sampleSlipAndLatG();
+    }
+    world->setHandBrakeTarget(0.0f);
+    for (int i = 0; i < 90; ++i) {
+        CHECK(world->stepFrame(1.0f / 60.0f).step_succeeded);
+        sampleSlipAndLatG();
+    }
+
+    CHECK(maxSlipDeg > 10.0f);
+    CHECK(maxLatGAtHighSlip < 0.85f);
+    CHECK(std::abs(world->vehicleTelemetry().chassis_roll_deg) < 35.0f);
+
+    const auto slipSegments = trackSystem.consumePendingSegments();
+    CHECK(!slipSegments.empty());
+    float maxSlipIntensity = 0.0f;
+    for (const auto& seg : slipSegments) {
+        maxSlipIntensity = std::max(maxSlipIntensity, seg.slip_intensity);
+    }
+    CHECK(maxSlipIntensity > 0.25f);
+}
+
 } // namespace
 
 int main() {
@@ -1334,6 +1505,8 @@ int main() {
     testCenterOfMassAndRolloverTelemetry();
     testHandbrakeBehavior();
     testFixedStepRenderInterpolation();
+    testHighSpeedStepSteeringAndRolloverResistance();
+    testProgressiveLateralGripAndSlipTracks();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

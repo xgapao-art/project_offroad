@@ -451,7 +451,7 @@ bool PhysicsWorld::createTerrainCollider(
         JPH::EMotionType::Static,
         Layers::NON_MOVING
     );
-    bodySettings.mFriction = 0.85f;
+    bodySettings.mFriction = 0.68f;
     bodySettings.mRestitution = 0.0f;
 
     const JPH::Body* terrainBody = bodyInterface.CreateBody(bodySettings);
@@ -586,6 +586,11 @@ bool PhysicsWorld::createSuspendedVehicle(
         error = "Cannot create suspended vehicle: invalid rolling resistance configuration.";
         return false;
     }
+    if (!std::isfinite(config.front_anti_roll_bar_stiffness_nm) || config.front_anti_roll_bar_stiffness_nm < 0.0f ||
+        !std::isfinite(config.rear_anti_roll_bar_stiffness_nm) || config.rear_anti_roll_bar_stiffness_nm < 0.0f) {
+        error = "Cannot create suspended vehicle: invalid anti-roll bar stiffness.";
+        return false;
+    }
 
     if (!createChassisBody(config.chassis, error)) {
         return false;
@@ -597,7 +602,8 @@ bool PhysicsWorld::createSuspendedVehicle(
     vehicleSettings.mMaxPitchRollAngle = JPH::JPH_PI;
 
     vehicleSettings.mWheels.reserve(config.wheels.size());
-    for (const auto& wc : config.wheels) {
+    for (std::size_t i = 0; i < config.wheels.size(); ++i) {
+        const auto& wc = config.wheels[i];
         auto* wheel = new JPH::WheelSettingsWV();
         wheel->mPosition = JPH::Vec3(
             wc.attachment_position[0],
@@ -620,7 +626,45 @@ bool PhysicsWorld::createSuspendedVehicle(
         wheel->mMaxSteerAngle = JPH::DegreesToRadians(wc.max_steer_angle_deg);
         wheel->mMaxBrakeTorque = wc.max_brake_torque_nm;
         wheel->mMaxHandBrakeTorque = wc.max_hand_brake_torque_nm;
+
+        // Progressive off-road longitudinal friction curve (X = slip ratio, Y = friction).
+        wheel->mLongitudinalFriction.Clear();
+        wheel->mLongitudinalFriction.Reserve(4);
+        wheel->mLongitudinalFriction.AddPoint(0.0f, 0.0f);
+        wheel->mLongitudinalFriction.AddPoint(0.10f, 0.90f);
+        wheel->mLongitudinalFriction.AddPoint(0.28f, 0.74f);
+        wheel->mLongitudinalFriction.AddPoint(0.80f, 0.58f);
+
+        // Progressive off-road lateral friction curve (X = slip angle in degrees, Y = friction).
+        wheel->mLateralFriction.Clear();
+        wheel->mLateralFriction.Reserve(4);
+        wheel->mLateralFriction.AddPoint(0.0f, 0.0f);
+        if (i < 2) {
+            wheel->mLateralFriction.AddPoint(7.5f, 0.78f);
+            wheel->mLateralFriction.AddPoint(16.0f, 0.66f);
+            wheel->mLateralFriction.AddPoint(35.0f, 0.50f);
+        } else {
+            wheel->mLateralFriction.AddPoint(7.0f, 0.76f);
+            wheel->mLateralFriction.AddPoint(15.0f, 0.62f);
+            wheel->mLateralFriction.AddPoint(35.0f, 0.46f);
+        }
+
         vehicleSettings.mWheels.push_back(wheel);
+    }
+
+    if (config.front_anti_roll_bar_stiffness_nm > 0.0f) {
+        JPH::VehicleAntiRollBar frontBar;
+        frontBar.mLeftWheel = 0;
+        frontBar.mRightWheel = 1;
+        frontBar.mStiffness = config.front_anti_roll_bar_stiffness_nm;
+        vehicleSettings.mAntiRollBars.push_back(frontBar);
+    }
+    if (config.rear_anti_roll_bar_stiffness_nm > 0.0f) {
+        JPH::VehicleAntiRollBar rearBar;
+        rearBar.mLeftWheel = 2;
+        rearBar.mRightWheel = 3;
+        rearBar.mStiffness = config.rear_anti_roll_bar_stiffness_nm;
+        vehicleSettings.mAntiRollBars.push_back(rearBar);
     }
 
     auto* controllerSettings = new JPH::WheeledVehicleControllerSettings();

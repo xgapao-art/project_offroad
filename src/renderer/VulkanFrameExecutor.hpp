@@ -1,9 +1,12 @@
 #pragma once
 
 #include "renderer/VulkanBuffer.hpp"
+#include "renderer/VulkanGrassPipeline.hpp"
 #include "renderer/VulkanMeshPipeline.hpp"
 #include "renderer/VulkanOverlayPipeline.hpp"
 #include "renderer/VulkanShadowPipeline.hpp"
+#include "renderer/VulkanSmokePipeline.hpp"
+#include "world/GrassSystem.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -22,6 +25,7 @@ class VulkanFrameSync;
 class VulkanSwapchain;
 class VulkanSwapchainImageViews;
 class VulkanTrackMask;
+class VulkanGrassDeformMask;
 
 struct StaticMeshDrawCommand {
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
@@ -53,6 +57,26 @@ struct OverlayDrawData {
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     std::span<VulkanBuffer> frame_vertex_buffers;
     std::span<const OverlayVertex> vertices;
+};
+
+struct SmokeDrawData {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    std::span<VulkanBuffer> frame_vertex_buffers;
+    std::span<const SmokeVertex> vertices;
+    SmokePushConstants push_constants{};
+};
+
+struct GrassDrawData {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    VkBuffer vertex_buffer = VK_NULL_HANDLE;
+    VkBuffer index_buffer = VK_NULL_HANDLE;
+    VkBuffer instance_buffer = VK_NULL_HANDLE;
+    std::array<std::array<offroad::world::GrassLodRange, 3>, offroad::world::kGrassArchetypeCount> archetype_lods{};
+    std::span<const offroad::world::GrassChunkDraw> chunk_draws;
+    GrassPushConstants push_constants{};
 };
 
 enum class FrameStatus {
@@ -242,7 +266,10 @@ public:
         std::string& error,
         const OverlayDrawData* overlay = nullptr,
         const ShadowPassData* shadowPass = nullptr,
-        VulkanTrackMask* trackMask = nullptr
+        VulkanTrackMask* trackMask = nullptr,
+        const SmokeDrawData* smoke = nullptr,
+        const GrassDrawData* grass = nullptr,
+        VulkanGrassDeformMask* grassDeformMask = nullptr
     );
 
     [[nodiscard]]
@@ -273,7 +300,10 @@ public:
         std::string& error,
         const OverlayDrawData* overlay = nullptr,
         const ShadowPassData* shadowPass = nullptr,
-        VulkanTrackMask* trackMask = nullptr
+        VulkanTrackMask* trackMask = nullptr,
+        const SmokeDrawData* smoke = nullptr,
+        const GrassDrawData* grass = nullptr,
+        VulkanGrassDeformMask* grassDeformMask = nullptr
     );
 
     [[nodiscard]]

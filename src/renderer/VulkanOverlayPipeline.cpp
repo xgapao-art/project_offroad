@@ -1,7 +1,10 @@
 #include "renderer/VulkanOverlayPipeline.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <utility>
@@ -172,6 +175,44 @@ void emitQuad(
     outVertices[writeIndex++] = v01;
 }
 
+void emitArcRing(
+    float cx,
+    float cy,
+    float innerRadius,
+    float outerRadius,
+    float startAngleRad,
+    float endAngleRad,
+    int segments,
+    const std::array<float, 4>& color,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& writeIndex
+) noexcept {
+    if (segments <= 0 || writeIndex + static_cast<std::size_t>(segments) * 6 > outVertices.size()) {
+        return;
+    }
+    const float step = (endAngleRad - startAngleRad) / static_cast<float>(segments);
+    for (int i = 0; i < segments; ++i) {
+        const float a0 = startAngleRad + static_cast<float>(i) * step;
+        const float a1 = a0 + step;
+        const float c0 = std::cos(a0);
+        const float s0 = std::sin(a0);
+        const float c1 = std::cos(a1);
+        const float s1 = std::sin(a1);
+
+        const OverlayVertex i0{cx + c0 * innerRadius, cy + s0 * innerRadius, color[0], color[1], color[2], color[3]};
+        const OverlayVertex o0{cx + c0 * outerRadius, cy + s0 * outerRadius, color[0], color[1], color[2], color[3]};
+        const OverlayVertex o1{cx + c1 * outerRadius, cy + s1 * outerRadius, color[0], color[1], color[2], color[3]};
+        const OverlayVertex i1{cx + c1 * innerRadius, cy + s1 * innerRadius, color[0], color[1], color[2], color[3]};
+
+        outVertices[writeIndex++] = i0;
+        outVertices[writeIndex++] = o0;
+        outVertices[writeIndex++] = o1;
+        outVertices[writeIndex++] = i0;
+        outVertices[writeIndex++] = o1;
+        outVertices[writeIndex++] = i1;
+    }
+}
+
 void emitTextPass(
     std::string_view text,
     float originX,
@@ -264,6 +305,130 @@ std::size_t buildOverlayTextVertices(
         writeIndex
     );
     return writeIndex;
+}
+
+std::string_view formatTransmissionGearLabel(
+    int currentGear,
+    std::span<char> outBuf
+) noexcept {
+    if (outBuf.empty()) {
+        return {};
+    }
+    int n = 0;
+    if (currentGear < 0) {
+        n = std::snprintf(outBuf.data(), outBuf.size(), "R");
+    } else if (currentGear == 0) {
+        n = std::snprintf(outBuf.data(), outBuf.size(), "N");
+    } else {
+        n = std::snprintf(outBuf.data(), outBuf.size(), "D%d", currentGear);
+    }
+    if (n <= 0) {
+        return {};
+    }
+    const std::size_t len = std::min(static_cast<std::size_t>(n), outBuf.size() - 1);
+    return std::string_view(outBuf.data(), len);
+}
+
+std::uint32_t speedMpsToKmhRounded(float speedMps) noexcept {
+    if (!std::isfinite(speedMps)) {
+        return 0u;
+    }
+    const float kmh = std::abs(speedMps) * 3.6f;
+    if (!std::isfinite(kmh) || kmh <= 0.0f) {
+        return 0u;
+    }
+    const long rounded = std::lround(kmh);
+    return (rounded > 0) ? static_cast<std::uint32_t>(rounded) : 0u;
+}
+
+void appendVehicleInstrumentHudVertices(
+    int currentGear,
+    float speedMps,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex,
+    bool parkingBrakeEngaged
+) noexcept {
+    if (viewportWidth < 320.0f || viewportHeight < 120.0f || inOutWriteIndex + 30 > outVertices.size()) {
+        return;
+    }
+
+    constexpr float kPanelW = 228.0f;
+    constexpr float kPanelH = 74.0f;
+    constexpr float kMargin = 20.0f;
+    const float panelX = viewportWidth - kPanelW - kMargin;
+    const float panelY = viewportHeight - kPanelH - kMargin;
+
+    if (parkingBrakeEngaged) {
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float kDegToRad = kPi / 180.0f;
+        const float cx = panelX - 34.0f;
+        const float cy = panelY + kPanelH * 0.5f;
+        constexpr std::array<float, 4> kLampBg{0.04f, 0.05f, 0.07f, 0.60f};
+        constexpr std::array<float, 4> kBrakeRed{0.96f, 0.16f, 0.14f, 1.0f};
+
+        // Compact circular backing + automotive ( ! ) parking brake symbol
+        emitArcRing(cx, cy, 0.0f, 26.0f, 0.0f, 2.0f * kPi, 24, kLampBg, outVertices, inOutWriteIndex);
+        emitArcRing(cx, cy, 13.0f, 16.0f, 0.0f, 2.0f * kPi, 24, kBrakeRed, outVertices, inOutWriteIndex);
+        emitArcRing(cx, cy, 18.5f, 21.5f, -52.0f * kDegToRad, 52.0f * kDegToRad, 10, kBrakeRed, outVertices, inOutWriteIndex);
+        emitArcRing(cx, cy, 18.5f, 21.5f, 128.0f * kDegToRad, 232.0f * kDegToRad, 10, kBrakeRed, outVertices, inOutWriteIndex);
+        emitQuad(cx - 1.7f, cy - 8.5f, cx + 1.7f, cy + 2.5f, kBrakeRed, outVertices, inOutWriteIndex);
+        emitQuad(cx - 1.7f, cy + 5.0f, cx + 1.7f, cy + 8.5f, kBrakeRed, outVertices, inOutWriteIndex);
+    }
+
+    // Subtle dark translucent instrument backing + crisp 1px border
+    constexpr std::array<float, 4> kBgColor{0.04f, 0.05f, 0.07f, 0.64f};
+    constexpr std::array<float, 4> kBorderColor{0.78f, 0.82f, 0.86f, 0.28f};
+    emitQuad(panelX, panelY, panelX + kPanelW, panelY + kPanelH, kBgColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY, panelX + kPanelW, panelY + 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY + kPanelH - 1.0f, panelX + kPanelW, panelY + kPanelH, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY + 1.0f, panelX + 1.0f, panelY + kPanelH - 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX + kPanelW - 1.0f, panelY + 1.0f, panelX + kPanelW, panelY + kPanelH - 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+
+    std::array<char, 16> gearBuf{};
+    const std::string_view gearLabel = formatTransmissionGearLabel(currentGear, gearBuf);
+
+    std::array<char, 16> speedBuf{};
+    const std::uint32_t speedKmh = speedMpsToKmhRounded(speedMps);
+    const int speedWritten = std::snprintf(speedBuf.data(), speedBuf.size(), "%u", speedKmh);
+    const std::string_view speedLabel = (speedWritten > 0)
+        ? std::string_view(speedBuf.data(), std::min(static_cast<std::size_t>(speedWritten), speedBuf.size() - 1))
+        : std::string_view("0");
+
+    constexpr float kMainScale = 4.5f;
+    constexpr float kSubScale = 1.5f;
+    constexpr float kPadX = 18.0f;
+    constexpr float kMainY = 12.0f;
+    constexpr float kSubY = 51.0f;
+    constexpr std::array<float, 4> kShadowCol{0.0f, 0.0f, 0.0f, 0.85f};
+    constexpr std::array<float, 4> kSubCol{0.68f, 0.72f, 0.78f, 0.94f};
+
+    std::array<float, 4> gearCol{0.96f, 0.98f, 1.0f, 1.0f};
+    if (currentGear < 0) {
+        gearCol = {1.0f, 0.68f, 0.28f, 1.0f};
+    } else if (currentGear == 0) {
+        gearCol = {0.80f, 0.84f, 0.88f, 1.0f};
+    }
+    constexpr std::array<float, 4> kSpeedCol{0.96f, 0.98f, 1.0f, 1.0f};
+
+    // Left: Gear + "GEAR"
+    const float gearX = panelX + kPadX;
+    emitTextPass(gearLabel, gearX + 1.5f, panelY + kMainY + 1.5f, kMainScale, kShadowCol, outVertices, inOutWriteIndex);
+    emitTextPass(gearLabel, gearX, panelY + kMainY, kMainScale, gearCol, outVertices, inOutWriteIndex);
+    emitTextPass("GEAR", gearX, panelY + kSubY, kSubScale, kSubCol, outVertices, inOutWriteIndex);
+
+    // Right: Speed (right-aligned) + "km/h"
+    const float speedAdvance = 6.0f * kMainScale;
+    const float speedWidth = (speedLabel.empty() ? 0.0f : (static_cast<float>(speedLabel.size()) * speedAdvance - kMainScale));
+    const float rightEdge = panelX + kPanelW - kPadX;
+    const float speedX = rightEdge - speedWidth;
+    emitTextPass(speedLabel, speedX + 1.5f, panelY + kMainY + 1.5f, kMainScale, kShadowCol, outVertices, inOutWriteIndex);
+    emitTextPass(speedLabel, speedX, panelY + kMainY, kMainScale, kSpeedCol, outVertices, inOutWriteIndex);
+
+    const std::string_view unitLabel = "km/h";
+    const float unitWidth = static_cast<float>(unitLabel.size()) * (6.0f * kSubScale) - kSubScale;
+    emitTextPass(unitLabel, rightEdge - unitWidth, panelY + kSubY, kSubScale, kSubCol, outVertices, inOutWriteIndex);
 }
 
 std::optional<VulkanOverlayPipeline> VulkanOverlayPipeline::create(

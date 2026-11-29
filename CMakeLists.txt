@@ -182,6 +182,10 @@ target_link_libraries(project_offroad_assets
 )
 
 add_library(project_offroad_world STATIC
+    src/world/ExhaustSmokeSystem.cpp
+    src/world/ExhaustSmokeSystem.hpp
+    src/world/GrassSystem.cpp
+    src/world/GrassSystem.hpp
     src/world/TerrainData.cpp
     src/world/TerrainData.hpp
     src/world/TerrainGenerator.cpp
@@ -190,6 +194,8 @@ add_library(project_offroad_world STATIC
     src/world/TerrainMeshBuilder.hpp
     src/world/TireTrackSystem.cpp
     src/world/TireTrackSystem.hpp
+    src/world/WindSystem.cpp
+    src/world/WindSystem.hpp
 )
 
 target_include_directories(project_offroad_world
@@ -295,6 +301,12 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanShadowMap.hpp
     src/renderer/VulkanShadowPipeline.cpp
     src/renderer/VulkanShadowPipeline.hpp
+    src/renderer/VulkanGrassDeformMask.cpp
+    src/renderer/VulkanGrassDeformMask.hpp
+    src/renderer/VulkanGrassPipeline.cpp
+    src/renderer/VulkanGrassPipeline.hpp
+    src/renderer/VulkanSmokePipeline.cpp
+    src/renderer/VulkanSmokePipeline.hpp
     src/renderer/VulkanSurface.cpp
     src/renderer/VulkanSurface.hpp
     src/renderer/VulkanSwapchain.cpp
@@ -356,6 +368,14 @@ set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/overlay.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_mask.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_mask.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smoke.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smoke.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_wheel_dir.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_wheel_dir.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_body_deform.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_body_deform.frag"
 )
 set(PROJECT_OFFROAD_SHADER_OUTPUTS)
 foreach(SHADER_SRC IN LISTS PROJECT_OFFROAD_SHADER_SOURCES)

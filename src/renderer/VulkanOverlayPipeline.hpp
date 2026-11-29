@@ -57,6 +57,29 @@ std::size_t buildOverlayTextVertices(
     std::span<OverlayVertex> outVertices
 ) noexcept;
 
+/// Formats Jolt transmission gear index into `outBuf` (<0 -> "R", 0 -> "N", >0 -> "D1".."D5").
+[[nodiscard]]
+std::string_view formatTransmissionGearLabel(
+    int currentGear,
+    std::span<char> outBuf
+) noexcept;
+
+/// Converts vehicle speed in m/s to rounded non-negative integer km/h.
+[[nodiscard]]
+std::uint32_t speedMpsToKmhRounded(float speedMps) noexcept;
+
+/// Appends bottom-right gear & speed instrument HUD vertices (and optional parking-brake
+/// warning symbol immediately to its left) into `outVertices` at `inOutWriteIndex`.
+void appendVehicleInstrumentHudVertices(
+    int currentGear,
+    float speedMps,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex,
+    bool parkingBrakeEngaged = false
+) noexcept;
+
 class VulkanOverlayPipeline {
 public:
     [[nodiscard]]

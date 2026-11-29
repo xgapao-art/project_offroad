@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <array>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -174,11 +176,104 @@ void testOverlayPipelineStateAndLifetime() {
     CHECK(tracker.destroy_layout_calls == 1);
 }
 
+void testLongDiagnosticOverlayColorsAreConsistent() {
+    // Regression test for F3 diagnostics truncation where Pass 2 (white foreground)
+    // ran out of 65536 vertex budget, leaving DRIVE/STEER/GRASS/WIND as dark shadow-only quads.
+    const std::string longDiag =
+        "GPU: Test GPU\nFPS: 60\nSIMULATION RUNNING | CAM: FOLLOW (C)\n\n"
+        "SUSPENSION DIAGNOSTICS (F3)\n"
+        "FL len=0.290m comp=48% vel=+0.00m/s F=  4600N w=+0.0r/s HIT\n"
+        "FR len=0.290m comp=48% vel=+0.00m/s F=  4600N w=+0.0r/s HIT\n"
+        "RL len=0.290m comp=48% vel=+0.00m/s F=  4600N w=+0.0r/s HIT\n"
+        "RR len=0.290m comp=48% vel=+0.00m/s F=  4600N w=+0.0r/s HIT\n"
+        "SLIP FL(0.00,0.0d) FR(0.00,0.0d) RL(0.00,0.0d) RR(0.00,0.0d)\n"
+        "CHASSIS v=0.00m/s vy=+0.00m/s\n"
+        "ATTITUDE: pitch=+0.0deg roll=+0.0deg rollRate=+0.0deg/s\n"
+        "DYN: comH=0.75m latA=+0.00m/s2 (+0.00g)\n"
+        "TERRAIN: longitudinal=+0.0deg lateral=+0.0deg\n"
+        "DRIVE thr=0.00 brk=0.00 hb=0 gear=N rpm=900\n"
+        "STEER in=+0.00 FL=+0.0deg FR=+0.0deg\n"
+        "GRASS chunks=24 tufts=12000 tris=450000 LOD(4/10/10)\n"
+        "WIND dir=(+0.84,-0.54) base=2.50m/s gust=1.10m/s eff=3.60m/s";
+
+    constexpr std::size_t kOverlayCap = 262144;
+    std::vector<offroad::renderer::OverlayVertex> verts(kOverlayCap);
+    const offroad::renderer::OverlayTextStyle style{};
+    const std::size_t count = offroad::renderer::buildOverlayTextVertices(longDiag, style, verts);
+
+    CHECK(count > 65536);
+    CHECK(count < kOverlayCap);
+    // Second half of vertices is the foreground pass: every vertex must have white text_color.
+    const std::size_t half = count / 2;
+    CHECK(count % 2 == 0);
+    for (std::size_t i = half; i < count; ++i) {
+        CHECK(verts[i].r == style.text_color[0]);
+        CHECK(verts[i].g == style.text_color[1]);
+        CHECK(verts[i].b == style.text_color[2]);
+        CHECK(verts[i].a == style.text_color[3]);
+    }
+}
+
+void testVehicleInstrumentHudFormattingAndLayout() {
+    std::array<char, 8> buf{};
+    CHECK(offroad::renderer::formatTransmissionGearLabel(-1, buf) == "R");
+    CHECK(offroad::renderer::formatTransmissionGearLabel(0, buf) == "N");
+    CHECK(offroad::renderer::formatTransmissionGearLabel(1, buf) == "D1");
+    CHECK(offroad::renderer::formatTransmissionGearLabel(3, buf) == "D3");
+    CHECK(offroad::renderer::formatTransmissionGearLabel(5, buf) == "D5");
+
+    CHECK(offroad::renderer::speedMpsToKmhRounded(0.0f) == 0u);
+    CHECK(offroad::renderer::speedMpsToKmhRounded(10.0f) == 36u);
+    CHECK(offroad::renderer::speedMpsToKmhRounded(-10.0f) == 36u); // Reversing stays non-negative
+    CHECK(offroad::renderer::speedMpsToKmhRounded(std::numeric_limits<float>::quiet_NaN()) == 0u);
+
+    std::vector<offroad::renderer::OverlayVertex> verts(8192);
+    std::size_t writeIdx = 0;
+    offroad::renderer::appendVehicleInstrumentHudVertices(3, 11.67f, 1920.0f, 1080.0f, verts, writeIdx);
+    CHECK(writeIdx > 30);
+    CHECK((writeIdx % 6) == 0);
+    for (std::size_t i = 0; i < writeIdx; ++i) {
+        CHECK(verts[i].x >= 1600.0f && verts[i].x <= 1920.0f);
+        CHECK(verts[i].y >= 950.0f && verts[i].y <= 1080.0f);
+    }
+
+    // Resized viewport anchors to new bottom-right corner
+    std::size_t writeIdxSmall = 0;
+    offroad::renderer::appendVehicleInstrumentHudVertices(-1, 5.0f, 1280.0f, 720.0f, verts, writeIdxSmall, false);
+    CHECK(writeIdxSmall > 30);
+    for (std::size_t i = 0; i < writeIdxSmall; ++i) {
+        CHECK(verts[i].x >= 960.0f && verts[i].x <= 1280.0f);
+        CHECK(verts[i].y >= 590.0f && verts[i].y <= 720.0f);
+    }
+
+    // Parking brake indicator: visible immediately left of HUD when engaged, hidden when released
+    std::size_t writeIdxOff = 0;
+    offroad::renderer::appendVehicleInstrumentHudVertices(0, 0.0f, 1920.0f, 1080.0f, verts, writeIdxOff, false);
+    std::size_t writeIdxOn = 0;
+    offroad::renderer::appendVehicleInstrumentHudVertices(0, 0.0f, 1920.0f, 1080.0f, verts, writeIdxOn, true);
+    CHECK(writeIdxOn > writeIdxOff);
+
+    const float panelLeftX = 1920.0f - 228.0f - 20.0f; // 1672.0f
+    const float panelCenterY = 1080.0f - 74.0f - 20.0f + 37.0f; // 1023.0f
+    std::size_t redLeftCount = 0;
+    for (std::size_t i = 0; i < writeIdxOn; ++i) {
+        if (verts[i].r > 0.90f && verts[i].g < 0.25f && verts[i].b < 0.25f) {
+            ++redLeftCount;
+            CHECK(verts[i].x < panelLeftX);
+            CHECK(verts[i].x > panelLeftX - 70.0f);
+            CHECK(std::abs(verts[i].y - panelCenterY) < 30.0f);
+        }
+    }
+    CHECK(redLeftCount > 100);
+}
+
 } // namespace
 
 int main() {
     testTextVertexGeneration();
     testOverlayPipelineStateAndLifetime();
+    testLongDiagnosticOverlayColorsAreConsistent();
+    testVehicleInstrumentHudFormattingAndLayout();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

@@ -17,10 +17,13 @@
 #include "renderer/VulkanFrameSync.hpp"
 #include "renderer/VulkanGpuSelector.hpp"
 #include "renderer/VulkanInstance.hpp"
+#include "renderer/VulkanGrassDeformMask.hpp"
+#include "renderer/VulkanGrassPipeline.hpp"
 #include "renderer/VulkanMeshPipeline.hpp"
 #include "renderer/VulkanOverlayPipeline.hpp"
 #include "renderer/VulkanShadowMap.hpp"
 #include "renderer/VulkanShadowPipeline.hpp"
+#include "renderer/VulkanSmokePipeline.hpp"
 #include "renderer/VulkanPhysicalDevices.hpp"
 #include "renderer/VulkanQueueSelector.hpp"
 #include "renderer/VulkanSurface.hpp"
@@ -28,10 +31,13 @@
 #include "renderer/VulkanSwapchainImageViews.hpp"
 #include "renderer/VulkanTrackMask.hpp"
 #include "vehicle/VehicleHierarchy.hpp"
+#include "world/ExhaustSmokeSystem.hpp"
+#include "world/GrassSystem.hpp"
 #include "world/TerrainData.hpp"
 #include "world/TerrainGenerator.hpp"
 #include "world/TerrainMeshBuilder.hpp"
 #include "world/TireTrackSystem.hpp"
+#include "world/WindSystem.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -636,6 +642,157 @@ bool uploadVehicleToGpu(
     return true;
 }
 
+bool uploadExhaustPipePrimitives(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    const offroad::vehicle::VehicleHierarchy& vehicle,
+    const offroad::world::ExhaustSmokeConfig& smokeConfig,
+    std::vector<UploadedPrimitive>& outPrimitives,
+    std::string& error,
+    bool allowReadback
+) {
+    const auto chassisNodeOpt = vehicle.findNodeIndex("Chassis_Body");
+    const std::size_t chassisNodeIdx = chassisNodeOpt.value_or(0);
+    if (chassisNodeIdx >= vehicle.asset().nodes.size()) {
+        error = "Cannot attach exhaust pipe: missing Chassis_Body node.";
+        return false;
+    }
+
+    auto normalize3 = [](const std::array<float, 3>& v) {
+        const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        const float inv = (len > 1e-5f) ? (1.0f / len) : 1.0f;
+        return std::array<float, 3>{v[0] * inv, v[1] * inv, v[2] * inv};
+    };
+    auto cross3 = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        return std::array<float, 3>{
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]
+        };
+    };
+
+    const std::array<float, 3> outlet = smokeConfig.exhaust_local_pos;
+    const std::array<float, 3> dir = normalize3(smokeConfig.exhaust_local_dir);
+    const std::array<float, 3> upRef{0.0f, 1.0f, 0.0f};
+    const std::array<float, 3> right = normalize3(cross3(upRef, dir));
+    const std::array<float, 3> orthoUp = normalize3(cross3(dir, right));
+
+    constexpr float kPipeLength = 0.52f;
+    constexpr float kBoreDepth = 0.18f;
+    constexpr float kOuterRadius = 0.036f;
+    constexpr float kInnerRadius = 0.028f;
+    constexpr std::uint32_t kSegments = 16;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+
+    const std::array<float, 3> inlet{
+        outlet[0] - dir[0] * kPipeLength,
+        outlet[1] - dir[1] * kPipeLength,
+        outlet[2] - dir[2] * kPipeLength
+    };
+    const std::array<float, 3> boreBack{
+        outlet[0] - dir[0] * kBoreDepth,
+        outlet[1] - dir[1] * kBoreDepth,
+        outlet[2] - dir[2] * kBoreDepth
+    };
+
+    auto makeVertex = [](const std::array<float, 3>& p, const std::array<float, 3>& n) {
+        offroad::assets::AssetVertex v{};
+        v.position[0] = p[0];
+        v.position[1] = p[1];
+        v.position[2] = p[2];
+        v.normal[0] = n[0];
+        v.normal[1] = n[1];
+        v.normal[2] = n[2];
+        return v;
+    };
+
+    std::vector<offroad::assets::AssetVertex> steelVerts;
+    std::vector<std::uint32_t> steelIndices;
+    std::vector<offroad::assets::AssetVertex> boreVerts;
+    std::vector<std::uint32_t> boreIndices;
+
+    for (std::uint32_t i = 0; i <= kSegments; ++i) {
+        const float angle = kTwoPi * (static_cast<float>(i) / static_cast<float>(kSegments));
+        const float ca = std::cos(angle);
+        const float sa = std::sin(angle);
+        const std::array<float, 3> radial{
+            right[0] * ca + orthoUp[0] * sa,
+            right[1] * ca + orthoUp[1] * sa,
+            right[2] * ca + orthoUp[2] * sa
+        };
+        const std::array<float, 3> pIn{
+            inlet[0] + radial[0] * kOuterRadius,
+            inlet[1] + radial[1] * kOuterRadius,
+            inlet[2] + radial[2] * kOuterRadius
+        };
+        const std::array<float, 3> pOut{
+            outlet[0] + radial[0] * kOuterRadius,
+            outlet[1] + radial[1] * kOuterRadius,
+            outlet[2] + radial[2] * kOuterRadius
+        };
+        const std::array<float, 3> pRimInner{
+            outlet[0] + radial[0] * kInnerRadius,
+            outlet[1] + radial[1] * kInnerRadius,
+            outlet[2] + radial[2] * kInnerRadius
+        };
+        const std::array<float, 3> pBoreBack{
+            boreBack[0] + radial[0] * kInnerRadius,
+            boreBack[1] + radial[1] * kInnerRadius,
+            boreBack[2] + radial[2] * kInnerRadius
+        };
+
+        // Steel pipe outer cylinder + thick outlet lip
+        steelVerts.push_back(makeVertex(pIn, radial));
+        steelVerts.push_back(makeVertex(pOut, radial));
+        steelVerts.push_back(makeVertex(pOut, dir));
+        steelVerts.push_back(makeVertex(pRimInner, dir));
+
+        // Inner dark soot bore
+        const std::array<float, 3> negRadial{-radial[0], -radial[1], -radial[2]};
+        boreVerts.push_back(makeVertex(pRimInner, negRadial));
+        boreVerts.push_back(makeVertex(pBoreBack, negRadial));
+    }
+
+    for (std::uint32_t i = 0; i < kSegments; ++i) {
+        const std::uint32_t s0 = i * 4;
+        const std::uint32_t s1 = (i + 1) * 4;
+        steelIndices.insert(steelIndices.end(), {s0, s1, s1 + 1, s0, s1 + 1, s0 + 1});
+        steelIndices.insert(steelIndices.end(), {s0 + 2, s1 + 2, s1 + 3, s0 + 2, s1 + 3, s0 + 3});
+
+        const std::uint32_t b0 = i * 2;
+        const std::uint32_t b1 = (i + 1) * 2;
+        boreIndices.insert(boreIndices.end(), {b0, b0 + 1, b1 + 1, b0, b1 + 1, b1});
+    }
+
+    // Inner back cap at boreBack so outlet never shows through
+    const std::uint32_t capCenterIdx = static_cast<std::uint32_t>(boreVerts.size());
+    boreVerts.push_back(makeVertex(boreBack, dir));
+    for (std::uint32_t i = 0; i < kSegments; ++i) {
+        boreIndices.insert(boreIndices.end(), {capCenterIdx, i * 2 + 1, (i + 1) * 2 + 1});
+    }
+
+    PendingMeshUpload steelPipe{};
+    steelPipe.vertices = steelVerts;
+    steelPipe.indices = steelIndices;
+    steelPipe.base_color = {0.14f, 0.145f, 0.155f, 1.0f};
+    steelPipe.double_sided = true;
+    steelPipe.vehicle_node_index = chassisNodeIdx;
+    steelPipe.model_matrix = vehicle.nodeWorldMatrix(chassisNodeIdx);
+
+    PendingMeshUpload sootBore{};
+    sootBore.vertices = boreVerts;
+    sootBore.indices = boreIndices;
+    sootBore.base_color = {0.015f, 0.015f, 0.018f, 1.0f};
+    sootBore.double_sided = true;
+    sootBore.vehicle_node_index = chassisNodeIdx;
+    sootBore.model_matrix = vehicle.nodeWorldMatrix(chassisNodeIdx);
+
+    std::vector<PendingMeshUpload> pending;
+    pending.push_back(std::move(steelPipe));
+    pending.push_back(std::move(sootBore));
+    return uploadPendingMeshesBatched(device, commandPool, pending, outPrimitives, error, allowReadback);
+}
+
 bool verifyBufferReadback(
     offroad::renderer::VulkanDevice& device,
     offroad::renderer::VulkanCommandPool& commandPool,
@@ -1105,8 +1262,21 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanMeshPipeline> doubleSidedMeshPipeline;
     std::optional<offroad::renderer::VulkanOverlayPipeline> overlayPipeline;
     std::vector<offroad::renderer::VulkanBuffer> overlayVertexBuffers;
+    std::optional<offroad::renderer::VulkanSmokePipeline> smokePipeline;
+    std::vector<offroad::renderer::VulkanBuffer> smokeVertexBuffers;
+    std::optional<offroad::renderer::VulkanGrassPipeline> grassPipeline;
+    std::optional<offroad::renderer::VulkanGrassDeformMask> grassDeformMask;
+    std::optional<offroad::renderer::VulkanBuffer> grassVertexBuffer;
+    std::optional<offroad::renderer::VulkanBuffer> grassIndexBuffer;
+    std::optional<offroad::renderer::VulkanBuffer> grassInstanceBuffer;
+    offroad::world::GrassTuftMeshData grassTuftMesh = offroad::world::buildGrassTuftMeshes();
+    offroad::world::GrassField grassField{};
+    std::vector<offroad::world::GrassChunkDraw> grassChunkDraws;
+    offroad::world::GrassCullStats grassCullStats{};
     std::optional<offroad::renderer::VulkanTrackMask> trackMask;
     offroad::world::TireTrackSystem tireTrackSystem;
+    offroad::world::ExhaustSmokeSystem exhaustSmokeSystem;
+    offroad::world::WindSystem windSystem;
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::optional<offroad::vehicle::VehicleHierarchy> vehicle;
     std::optional<offroad::physics::PhysicsWorld> physicsWorld;
@@ -1118,6 +1288,14 @@ int main(int argc, char** argv) {
     const auto shadowVertShaderPath = resolveShaderPath("shadow_depth.vert.spv");
     const auto overlayVertShaderPath = resolveShaderPath("overlay.vert.spv");
     const auto overlayFragShaderPath = resolveShaderPath("overlay.frag.spv");
+    const auto smokeVertShaderPath = resolveShaderPath("smoke.vert.spv");
+    const auto smokeFragShaderPath = resolveShaderPath("smoke.frag.spv");
+    const auto grassVertShaderPath = resolveShaderPath("grass.vert.spv");
+    const auto grassFragShaderPath = resolveShaderPath("grass.frag.spv");
+    const auto grassWheelVertShaderPath = resolveShaderPath("grass_wheel_dir.vert.spv");
+    const auto grassWheelFragShaderPath = resolveShaderPath("grass_wheel_dir.frag.spv");
+    const auto grassBodyVertShaderPath = resolveShaderPath("grass_body_deform.vert.spv");
+    const auto grassBodyFragShaderPath = resolveShaderPath("grass_body_deform.frag.spv");
     const auto trackMaskVertShaderPath = resolveShaderPath("track_mask.vert.spv");
     const auto trackMaskFragShaderPath = resolveShaderPath("track_mask.frag.spv");
     std::size_t selectedDeviceIndex = 0;
@@ -1327,6 +1505,25 @@ int main(int argc, char** argv) {
                       << trackMask->capabilityReport() << '\n';
         }
 
+        {
+            offroad::renderer::GrassDeformMaskConfig deformCfg;
+            deformCfg.frames_in_flight = frameSync->framesInFlight();
+            std::string deformError;
+            grassDeformMask = offroad::renderer::VulkanGrassDeformMask::createFromFiles(
+                *logicalDevice,
+                grassWheelVertShaderPath,
+                grassWheelFragShaderPath,
+                grassBodyVertShaderPath,
+                grassBodyFragShaderPath,
+                deformCfg,
+                deformError
+            );
+            if (!grassDeformMask) {
+                std::cerr << "Error creating grass deformation mask: " << deformError << '\n';
+                return 1;
+            }
+        }
+
         offroad::renderer::ShadowPipelineConfig shadowConfig;
         shadowConfig.depth_format = shadowMap->format();
         shadowConfig.cull_mode = VK_CULL_MODE_BACK_BIT;
@@ -1354,7 +1551,7 @@ int main(int argc, char** argv) {
         }
 
         sceneDescriptors.device = logicalDevice->handle();
-        std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
+        std::array<VkDescriptorSetLayoutBinding, 5> bindings{};
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[0].descriptorCount = 1;
@@ -1368,7 +1565,17 @@ int main(int argc, char** argv) {
         bindings[2].binding = 2;
         bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[2].descriptorCount = 1;
-        bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        bindings[3].binding = 3;
+        bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[3].descriptorCount = 1;
+        bindings[3].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+
+        bindings[4].binding = 4;
+        bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[4].descriptorCount = 1;
+        bindings[4].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
         VkDescriptorSetLayoutCreateInfo dslInfo{};
         dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -1381,7 +1588,7 @@ int main(int argc, char** argv) {
 
         const std::uint32_t framesInFlight = frameSync->framesInFlight();
         std::array<VkDescriptorPoolSize, 2> poolSizes{};
-        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight * 2};
+        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight * 4};
         poolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight};
 
         VkDescriptorPoolCreateInfo poolInfo{};
@@ -1432,12 +1639,22 @@ int main(int argc, char** argv) {
             trackMaskImgInfo.imageView = trackMask->imageView();
             trackMaskImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+            VkDescriptorImageInfo wheelDirImgInfo{};
+            wheelDirImgInfo.sampler = grassDeformMask->wheelDirSampler();
+            wheelDirImgInfo.imageView = grassDeformMask->wheelDirImageView();
+            wheelDirImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            VkDescriptorImageInfo bodyDeformImgInfo{};
+            bodyDeformImgInfo.sampler = grassDeformMask->bodySampler();
+            bodyDeformImgInfo.imageView = grassDeformMask->bodyImageView();
+            bodyDeformImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
             VkDescriptorBufferInfo uboInfo{};
             uboInfo.buffer = sceneUniformBuffers.back().handle();
             uboInfo.offset = 0;
             uboInfo.range = sizeof(offroad::renderer::SceneUniforms);
 
-            std::array<VkWriteDescriptorSet, 3> writes{};
+            std::array<VkWriteDescriptorSet, 5> writes{};
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = sceneDescriptorSets[i];
             writes[0].dstBinding = 0;
@@ -1458,6 +1675,20 @@ int main(int argc, char** argv) {
             writes[2].descriptorCount = 1;
             writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[2].pImageInfo = &trackMaskImgInfo;
+
+            writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[3].dstSet = sceneDescriptorSets[i];
+            writes[3].dstBinding = 3;
+            writes[3].descriptorCount = 1;
+            writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[3].pImageInfo = &wheelDirImgInfo;
+
+            writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[4].dstSet = sceneDescriptorSets[i];
+            writes[4].dstBinding = 4;
+            writes[4].descriptorCount = 1;
+            writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[4].pImageInfo = &bodyDeformImgInfo;
 
             vkUpdateDescriptorSets(
                 logicalDevice->handle(),
@@ -1515,7 +1746,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        constexpr std::size_t kMaxOverlayVertices = 65536;
+        constexpr std::size_t kMaxOverlayVertices = 262144;
         const VkDeviceSize overlayBufferBytes =
             static_cast<VkDeviceSize>(kMaxOverlayVertices * sizeof(offroad::renderer::OverlayVertex));
         overlayVertexBuffers.reserve(frameSync->framesInFlight());
@@ -1533,6 +1764,58 @@ int main(int argc, char** argv) {
                 return 1;
             }
             overlayVertexBuffers.push_back(std::move(*vb));
+        }
+
+        offroad::renderer::SmokePipelineConfig smokeConfig;
+        smokeConfig.color_format = swapchain->imageFormat();
+        smokeConfig.depth_format = depthImage->format();
+        smokePipeline = offroad::renderer::VulkanSmokePipeline::createFromFiles(
+            logicalDevice->handle(),
+            smokeVertShaderPath,
+            smokeFragShaderPath,
+            smokeConfig,
+            pipelineError
+        );
+        if (!smokePipeline) {
+            std::cerr << "Error creating smoke pipeline: " << pipelineError << '\n';
+            return 1;
+        }
+
+        offroad::renderer::GrassPipelineConfig grassConfig;
+        grassConfig.color_format = swapchain->imageFormat();
+        grassConfig.depth_format = depthImage->format();
+        grassConfig.descriptor_set_layout = sceneDescriptors.layout;
+        grassPipeline = offroad::renderer::VulkanGrassPipeline::createFromFiles(
+            logicalDevice->handle(),
+            grassVertShaderPath,
+            grassFragShaderPath,
+            grassConfig,
+            pipelineError
+        );
+        if (!grassPipeline) {
+            std::cerr << "Error creating grass pipeline: " << pipelineError << '\n';
+            return 1;
+        }
+
+        const VkDeviceSize smokeBufferBytes = static_cast<VkDeviceSize>(
+            offroad::renderer::VulkanSmokePipeline::kMaxSmokeVertices *
+            sizeof(offroad::renderer::SmokeVertex)
+        );
+        smokeVertexBuffers.reserve(frameSync->framesInFlight());
+        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+            std::string smokeBufError;
+            auto vb = offroad::renderer::VulkanBuffer::create(
+                *logicalDevice,
+                smokeBufferBytes,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                smokeBufError
+            );
+            if (!vb) {
+                std::cerr << "Error creating smoke vertex buffer: " << smokeBufError << '\n';
+                return 1;
+            }
+            smokeVertexBuffers.push_back(std::move(*vb));
         }
 
         const auto assetPath = cli.asset_path.has_value()
@@ -1602,6 +1885,49 @@ int main(int argc, char** argv) {
             return 1;
         }
         uploadedPrimitives[terrainPrimIdx].is_terrain = true;
+
+        grassField = offroad::world::generateGrassField(*terrainData);
+        if (!grassField.instances.empty() &&
+            !grassTuftMesh.vertices.empty() &&
+            !grassTuftMesh.indices.empty()) {
+            auto toBytes = [](auto spanData) {
+                const auto raw = std::as_bytes(spanData);
+                return std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(raw.data()),
+                    raw.size()
+                );
+            };
+            auto vbUpload = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+                *logicalDevice,
+                *commandPool,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                toBytes(std::span<const offroad::world::GrassVertex>(grassTuftMesh.vertices))
+            );
+            auto ibUpload = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+                *logicalDevice,
+                *commandPool,
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                toBytes(std::span<const std::uint32_t>(grassTuftMesh.indices))
+            );
+            auto instUpload = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+                *logicalDevice,
+                *commandPool,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                toBytes(std::span<const offroad::world::GrassInstance>(grassField.instances))
+            );
+            if (vbUpload.status == offroad::renderer::BufferUploadStatus::Succeeded &&
+                ibUpload.status == offroad::renderer::BufferUploadStatus::Succeeded &&
+                instUpload.status == offroad::renderer::BufferUploadStatus::Succeeded &&
+                vbUpload.buffer && ibUpload.buffer && instUpload.buffer) {
+                grassVertexBuffer = std::move(*vbUpload.buffer);
+                grassIndexBuffer = std::move(*ibUpload.buffer);
+                grassInstanceBuffer = std::move(*instUpload.buffer);
+                std::cout << "Grass Field: " << grassField.instances.size()
+                          << " tufts across " << grassField.chunks.size() << " chunks\n";
+            } else {
+                std::cerr << "Warning: Grass GPU buffer upload failed; continuing without 3D grass.\n";
+            }
+        }
         std::cout << "Uploaded procedural terrain ("
                   << terrainMesh->vertices.size() << " vertices, "
                   << terrainMesh->indices.size() << " indices) as 1 mesh.\n";
@@ -1731,6 +2057,17 @@ int main(int argc, char** argv) {
                 cli.verify_buffer_readback)) {
             std::cerr << "Error uploading vehicle asset '" << vehicleAssetPath << "': "
                       << vehicleUploadError << '\n';
+            return 1;
+        }
+        if (!uploadExhaustPipePrimitives(
+                *logicalDevice,
+                *commandPool,
+                *vehicle,
+                exhaustSmokeSystem.config(),
+                uploadedPrimitives,
+                vehicleUploadError,
+                cli.verify_buffer_readback)) {
+            std::cerr << "Error uploading exhaust pipe geometry: " << vehicleUploadError << '\n';
             return 1;
         }
 
@@ -1939,6 +2276,7 @@ int main(int argc, char** argv) {
             meshPipeline.reset();
             doubleSidedMeshPipeline.reset();
             overlayPipeline.reset();
+            grassPipeline.reset();
 
             offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
             pipelineConfig.color_format = swapchain->imageFormat();
@@ -1983,6 +2321,22 @@ int main(int argc, char** argv) {
                 pipelineError
             );
             if (!overlayPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            offroad::renderer::GrassPipelineConfig grassConfig;
+            grassConfig.color_format = swapchain->imageFormat();
+            grassConfig.depth_format = depthImage->format();
+            grassConfig.descriptor_set_layout = sceneDescriptors.layout;
+            grassPipeline = offroad::renderer::VulkanGrassPipeline::createFromFiles(
+                logicalDevice->handle(),
+                grassVertShaderPath,
+                grassFragShaderPath,
+                grassConfig,
+                pipelineError
+            );
+            if (!grassPipeline) {
                 std::cerr << "Error: " << pipelineError << '\n';
                 return false;
             }
@@ -2037,9 +2391,9 @@ int main(int argc, char** argv) {
     offroad::renderer::SceneCameraController camera(initialFreeFlyCamera);
     auto lastFrameTime = std::chrono::steady_clock::now();
     offroad::renderer::FpsCounter fpsCounter;
-    constexpr std::size_t kMaxOverlayVertices = 65536;
-    std::array<offroad::renderer::OverlayVertex, kMaxOverlayVertices> overlayVertices{};
-    std::array<char, 1024> overlayTextBuf{};
+    constexpr std::size_t kMaxOverlayVertices = 262144;
+    std::vector<offroad::renderer::OverlayVertex> overlayVertices(kMaxOverlayVertices);
+    std::array<char, 2048> overlayTextBuf{};
     std::size_t overlayVertexCount = 0;
     std::uint32_t lastOverlayFps = std::numeric_limits<std::uint32_t>::max();
     bool lastOverlayHasSample = false;
@@ -2051,6 +2405,11 @@ int main(int argc, char** argv) {
     auto lastOverlayCamMode = camera.mode();
     auto lastDiagRefreshTime = std::chrono::steady_clock::now();
     constexpr auto kDiagRefreshInterval = std::chrono::milliseconds(125);
+    int lastHudGear = 0;
+    std::uint32_t lastHudSpeedKmh = 0;
+    bool lastHudParkingBrake = false;
+    std::uint32_t lastHudViewportW = 0;
+    std::uint32_t lastHudViewportH = 0;
 
     auto rebuildOverlayVertices = [&](bool hasSample, std::uint32_t fpsValue, bool isPaused, bool showDiag, bool showPlacement) {
         const char* simStatus = isPaused ? "SIMULATION PAUSED" : "SIMULATION RUNNING";
@@ -2138,7 +2497,9 @@ int main(int argc, char** argv) {
                     "DYN: comH=%s latA=%+.2fm/s2 (%+.2fg)\n"
                     "TERRAIN: longitudinal=%s lateral=%s\n"
                     "DRIVE thr=%.2f brk=%.2f hb=%.0f gear=%s rpm=%.0f\n"
-                    "STEER in=%+.2f FL=%+.1fdeg FR=%+.1fdeg",
+                    "STEER in=%+.2f FL=%+.1fdeg FR=%+.1fdeg\n"
+                    "GRASS chunks=%u tufts=%u tris=%u LOD(%u/%u/%u)\n"
+                    "WIND dir=(%+.2f,%+.2f) base=%.2fm/s gust=%.2fm/s eff=%.2fm/s",
                     t.wheels[0].label, t.wheels[0].suspension_length_m, t.wheels[0].compression_norm * 100.0f,
                     t.wheels[0].suspension_velocity_mps, t.wheels[0].spring_force_n, t.wheels[0].angular_velocity_rad_s, t.wheels[0].has_contact ? "HIT" : "AIR",
                     t.wheels[1].label, t.wheels[1].suspension_length_m, t.wheels[1].compression_norm * 100.0f,
@@ -2156,7 +2517,12 @@ int main(int argc, char** argv) {
                     comHeightBuf.data(), t.lateral_acceleration_mps2, t.lateral_acceleration_g,
                     longSlopeBuf.data(), latSlopeBuf.data(),
                     t.throttle_input, t.brake_input, t.hand_brake_input, gearBuf.data(), t.engine_rpm,
-                    t.steering_input, t.wheels[0].steer_angle_deg, t.wheels[1].steer_angle_deg
+                    t.steering_input, t.wheels[0].steer_angle_deg, t.wheels[1].steer_angle_deg,
+                    grassCullStats.visible_chunks, grassCullStats.visible_tufts, grassCullStats.visible_triangles,
+                    grassCullStats.lod0_chunks, grassCullStats.lod1_chunks, grassCullStats.lod2_chunks,
+                    windSystem.state().direction_xz[0], windSystem.state().direction_xz[1],
+                    windSystem.state().base_speed_mps, windSystem.state().gust_strength_mps,
+                    windSystem.state().effective_speed_mps
                 );
                 if (diagWritten > 0) {
                     textLen = std::min(
@@ -2173,6 +2539,32 @@ int main(int argc, char** argv) {
             overlayStyle,
             overlayVertices
         );
+        int hudGear = 0;
+        float hudSpeedMps = 0.0f;
+        bool hudParkingBrake = false;
+        if (physicsWorld) {
+            hudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
+            const auto vtHud = physicsWorld->vehicleTelemetry();
+            if (vtHud.valid) {
+                hudGear = vtHud.current_gear;
+                hudSpeedMps = vtHud.chassis_speed_mps;
+            }
+        }
+        const auto hudExtent = swapchain->extent();
+        offroad::renderer::appendVehicleInstrumentHudVertices(
+            hudGear,
+            hudSpeedMps,
+            static_cast<float>(hudExtent.width),
+            static_cast<float>(hudExtent.height),
+            overlayVertices,
+            overlayVertexCount,
+            hudParkingBrake
+        );
+        lastHudGear = hudGear;
+        lastHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(hudSpeedMps);
+        lastHudParkingBrake = hudParkingBrake;
+        lastHudViewportW = hudExtent.width;
+        lastHudViewportH = hudExtent.height;
         lastOverlayHasSample = hasSample;
         lastOverlayFps = fpsValue;
         lastOverlayPaused = isPaused;
@@ -2235,6 +2627,10 @@ int main(int argc, char** argv) {
             if (trackMask) {
                 trackMask->requestClear();
             }
+            if (grassDeformMask) {
+                grassDeformMask->requestClear();
+            }
+            exhaustSmokeSystem.reset();
             camera.reset();
             showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
             if (vehicle && physicsWorld->hasChassisBody()) {
@@ -2289,6 +2685,9 @@ int main(int argc, char** argv) {
         const auto frameNow = std::chrono::steady_clock::now();
         const float deltaSeconds = std::chrono::duration<float>(frameNow - lastFrameTime).count();
         lastFrameTime = frameNow;
+        if (!physicsWorld || !physicsWorld->isPaused()) {
+            windSystem.update(deltaSeconds);
+        }
 
         offroad::renderer::FreeFlyCameraInput cameraInput;
         float steeringTarget = 0.0f;
@@ -2363,26 +2762,42 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (audioSystem && physicsWorld) {
+        if (physicsWorld) {
             const auto vt = physicsWorld->vehicleTelemetry();
-            offroad::audio::AudioTelemetry at{};
-            at.valid = vt.valid;
-            at.paused = physicsWorld->isPaused();
-            at.engine_running = vt.valid;
-            at.engine_rpm = vt.engine_rpm;
-            at.throttle = vt.throttle_input;
-            at.gear = vt.current_gear;
-            // Initial acoustic-load approximation from throttle, gear engagement,
-            // and normalized RPM (not actual Jolt engine torque).
             const float rpmNorm = std::clamp((vt.engine_rpm - 900.0f) / (4500.0f - 900.0f), 0.0f, 1.0f);
             const float inGearFactor = (vt.current_gear != 0) ? 1.0f : 0.35f;
-            at.acoustic_load = std::clamp(
+            const float acousticLoad = std::clamp(
                 vt.throttle_input * (0.65f + 0.35f * inGearFactor) + rpmNorm * 0.20f,
                 0.0f,
                 1.0f
             );
-            at.master_gain = 1.0f;
-            (void)audioSystem->publishTelemetry(at);
+
+            if (audioSystem) {
+                offroad::audio::AudioTelemetry at{};
+                at.valid = vt.valid;
+                at.paused = physicsWorld->isPaused();
+                at.engine_running = vt.valid;
+                at.engine_rpm = vt.engine_rpm;
+                at.throttle = vt.throttle_input;
+                at.gear = vt.current_gear;
+                // Initial acoustic-load approximation from throttle, gear engagement,
+                // and normalized RPM (not actual Jolt engine torque).
+                at.acoustic_load = acousticLoad;
+                at.master_gain = 1.0f;
+                (void)audioSystem->publishTelemetry(at);
+            }
+
+            offroad::world::ExhaustSmokeInput smokeIn{};
+            smokeIn.throttle = vt.throttle_input;
+            smokeIn.engine_rpm = vt.engine_rpm;
+            smokeIn.acoustic_load = acousticLoad;
+            smokeIn.engine_running = vt.valid;
+            smokeIn.paused = physicsWorld->isPaused();
+            smokeIn.valid = vt.valid;
+            smokeIn.chassis_world_matrix = physicsWorld->interpolatedChassisWorldMatrix();
+            smokeIn.vehicle_velocity_mps = physicsWorld->chassisLinearVelocity();
+            smokeIn.wind = windSystem.state();
+            exhaustSmokeSystem.update(smokeIn, deltaSeconds);
         }
 
         if ((placementMoved || (physicsWorld && !physicsWorld->isPaused())) &&
@@ -2551,6 +2966,24 @@ int main(int argc, char** argv) {
         const bool placementModeActive = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
         const bool diagIntervalElapsed = showSuspensionDiagnostics &&
             ((now - lastDiagRefreshTime) >= kDiagRefreshInterval);
+        int curHudGear = 0;
+        std::uint32_t curHudSpeedKmh = 0;
+        bool curHudParkingBrake = false;
+        if (physicsWorld) {
+            curHudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
+            const auto vtHud = physicsWorld->vehicleTelemetry();
+            if (vtHud.valid) {
+                curHudGear = vtHud.current_gear;
+                curHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(vtHud.chassis_speed_mps);
+            }
+        }
+        const auto curHudExtent = swapchain->extent();
+        const bool hudChanged =
+            curHudGear != lastHudGear ||
+            curHudSpeedKmh != lastHudSpeedKmh ||
+            curHudParkingBrake != lastHudParkingBrake ||
+            curHudExtent.width != lastHudViewportW ||
+            curHudExtent.height != lastHudViewportH;
         if (fpsCounter.hasSample() != lastOverlayHasSample ||
             (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps) ||
             physicsPaused != lastOverlayPaused ||
@@ -2559,6 +2992,7 @@ int main(int argc, char** argv) {
             camera.mode() != lastOverlayCamMode ||
             placementMoved ||
             sceneReset ||
+            hudChanged ||
             diagIntervalElapsed) {
             rebuildOverlayVertices(
                 fpsCounter.hasSample(),
@@ -2584,7 +3018,101 @@ int main(int argc, char** argv) {
             const auto newTrackSegments = tireTrackSystem.consumePendingSegments();
             if (!newTrackSegments.empty()) {
                 trackMask->enqueueSegments(newTrackSegments);
+                if (grassDeformMask) {
+                    grassDeformMask->enqueueWheelSegments(newTrackSegments);
+                }
             }
+        }
+        if (grassDeformMask && physicsWorld && physicsWorld->hasChassisBody()) {
+            const auto m = physicsWorld->interpolatedChassisWorldMatrix();
+            const auto vel = physicsWorld->chassisLinearVelocity();
+            const float speed = std::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+            offroad::renderer::GrassBodyDeformInput bodyIn{};
+            bodyIn.chassis_center_xz = {m[12], m[14]};
+            bodyIn.chassis_forward_xz = {-m[8], -m[10]};
+            bodyIn.chassis_right_xz = {m[0], m[2]};
+            bodyIn.chassis_half_extents = {0.935f, 2.020f};
+            bodyIn.vehicle_speed_mps = speed;
+            bodyIn.delta_seconds = deltaSeconds;
+            bodyIn.paused = physicsWorld->isPaused();
+            bodyIn.valid = true;
+            grassDeformMask->setBodyDeformInput(bodyIn);
+
+            VkDescriptorImageInfo bodyImgInfo{
+                grassDeformMask->bodySampler(),
+                grassDeformMask->nextBodyImageView(),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            };
+            VkWriteDescriptorSet bodyWrite{
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                sceneDescriptorSets[frameIdx], 4, 0, 1,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bodyImgInfo, nullptr, nullptr
+            };
+            vkUpdateDescriptorSets(logicalDevice->handle(), 1, &bodyWrite, 0, nullptr);
+        }
+
+        static thread_local std::vector<std::pair<float, std::size_t>> smokeSortScratch;
+        static thread_local std::vector<offroad::renderer::SmokeVertex> smokeVertices;
+        if (smokeSortScratch.capacity() < offroad::world::ExhaustSmokeSystem::kMaxParticles) {
+            smokeSortScratch.reserve(offroad::world::ExhaustSmokeSystem::kMaxParticles);
+        }
+        if (smokeVertices.capacity() < offroad::renderer::VulkanSmokePipeline::kMaxSmokeVertices) {
+            smokeVertices.reserve(offroad::renderer::VulkanSmokePipeline::kMaxSmokeVertices);
+        }
+        offroad::renderer::buildSortedSmokeBillboardVertices(
+            exhaustSmokeSystem.particles(),
+            camera.position(),
+            smokeSortScratch,
+            smokeVertices
+        );
+        offroad::renderer::SmokePushConstants smokePc{};
+        std::copy(viewProj.begin(), viewProj.end(), smokePc.view_proj);
+        smokePc.camera_right[0] = view[0];
+        smokePc.camera_right[1] = view[4];
+        smokePc.camera_right[2] = view[8];
+        smokePc.camera_up[0] = view[1];
+        smokePc.camera_up[1] = view[5];
+        smokePc.camera_up[2] = view[9];
+
+        const offroad::renderer::SmokeDrawData smokeDrawData{
+            smokePipeline->handle(),
+            smokePipeline->layout(),
+            smokeVertexBuffers,
+            smokeVertices,
+            smokePc
+        };
+
+        offroad::renderer::GrassDrawData grassDrawData{};
+        if (grassPipeline && grassVertexBuffer && grassIndexBuffer && grassInstanceBuffer &&
+            !grassField.instances.empty()) {
+            const auto camPos = camera.position();
+            offroad::world::cullAndSelectGrassChunks(
+                grassField,
+                grassTuftMesh,
+                viewProj,
+                camPos,
+                grassChunkDraws,
+                grassCullStats
+            );
+            grassDrawData.pipeline = grassPipeline->handle();
+            grassDrawData.pipeline_layout = grassPipeline->layout();
+            grassDrawData.descriptor_set = sceneDescriptorSets[frameIdx];
+            grassDrawData.vertex_buffer = grassVertexBuffer->handle();
+            grassDrawData.index_buffer = grassIndexBuffer->handle();
+            grassDrawData.instance_buffer = grassInstanceBuffer->handle();
+            grassDrawData.archetype_lods = grassTuftMesh.archetype_lods;
+            grassDrawData.chunk_draws = grassChunkDraws;
+            grassDrawData.push_constants.camera_pos[0] = camPos[0];
+            grassDrawData.push_constants.camera_pos[1] = camPos[1];
+            grassDrawData.push_constants.camera_pos[2] = camPos[2];
+            grassDrawData.push_constants.camera_pos[3] = grassField.config.lod2_max_dist_m;
+            const auto& ws = windSystem.state();
+            grassDrawData.push_constants.wind_vel_time[0] = ws.plant_velocity_xz[0];
+            grassDrawData.push_constants.wind_vel_time[1] = ws.plant_velocity_xz[1];
+            grassDrawData.push_constants.wind_vel_time[2] = ws.accumulated_time_sec;
+            grassDrawData.push_constants.wind_vel_time[3] = ws.turbulence;
+            grassDrawData.push_constants.wind_params[0] = ws.base_speed_mps;
+            grassDrawData.push_constants.wind_params[1] = ws.gust_strength_mps;
         }
 
         std::string frameError;
@@ -2600,7 +3128,10 @@ int main(int argc, char** argv) {
             frameError,
             &overlayDrawData,
             &shadowPassData,
-            trackMask ? &*trackMask : nullptr
+            trackMask ? &*trackMask : nullptr,
+            &smokeDrawData,
+            grassDrawData.pipeline != VK_NULL_HANDLE ? &grassDrawData : nullptr,
+            grassDeformMask ? &*grassDeformMask : nullptr
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore

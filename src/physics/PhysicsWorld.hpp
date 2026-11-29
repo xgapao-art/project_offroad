@@ -62,9 +62,12 @@ struct VehicleSuspensionConfig {
     /// Speed (m/s) below which full steering angle is available.
     float steering_full_authority_speed_mps = 2.0f;
     /// Speed (m/s) at which steering authority reaches steering_high_speed_scale.
-    float steering_high_speed_mps = 14.0f;
+    float steering_high_speed_mps = 16.0f;
     /// Minimum steering scale factor at or above steering_high_speed_mps.
-    float steering_high_speed_scale = 0.25f;
+    float steering_high_speed_scale = 0.20f;
+    /// Front and rear anti-roll bar stiffness (N/m); 0 disables.
+    float front_anti_roll_bar_stiffness_nm = 3200.0f;
+    float rear_anti_roll_bar_stiffness_nm = 2600.0f;
     /// Engine peak torque (Nm) for low-speed off-road propulsion.
     float engine_max_torque_nm = 360.0f;
     /// Reverse throttle cap [0, 1] for controlled reverse speed.

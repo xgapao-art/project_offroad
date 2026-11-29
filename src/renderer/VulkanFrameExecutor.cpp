@@ -4,6 +4,7 @@
 #include "renderer/VulkanDepthImage.hpp"
 #include "renderer/VulkanDevice.hpp"
 #include "renderer/VulkanFrameSync.hpp"
+#include "renderer/VulkanGrassDeformMask.hpp"
 #include "renderer/VulkanSwapchain.hpp"
 #include "renderer/VulkanSwapchainImageViews.hpp"
 #include "renderer/VulkanTrackMask.hpp"
@@ -112,7 +113,10 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     std::string& error,
     const OverlayDrawData* overlay,
     const ShadowPassData* shadowPass,
-    VulkanTrackMask* trackMask
+    VulkanTrackMask* trackMask,
+    const SmokeDrawData* smoke,
+    const GrassDrawData* grass,
+    VulkanGrassDeformMask* grassDeformMask
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -129,7 +133,10 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         error,
         overlay,
         shadowPass,
-        trackMask
+        trackMask,
+        smoke,
+        grass,
+        grassDeformMask
     );
 }
 
@@ -174,7 +181,10 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     std::string& error,
     const OverlayDrawData* overlay,
     const ShadowPassData* shadowPass,
-    VulkanTrackMask* trackMask
+    VulkanTrackMask* trackMask,
+    const SmokeDrawData* smoke,
+    const GrassDrawData* grass,
+    VulkanGrassDeformMask* grassDeformMask
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -250,6 +260,23 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
     }
 
+    const bool hasSmokeDraw = (smoke != nullptr && !smoke->vertices.empty());
+    if (hasSmokeDraw) {
+        if (smoke->pipeline == VK_NULL_HANDLE ||
+            smoke->pipeline_layout == VK_NULL_HANDLE ||
+            frameIndex >= smoke->frame_vertex_buffers.size() ||
+            smoke->frame_vertex_buffers[frameIndex].handle() == VK_NULL_HANDLE) {
+            error = "Cannot render frame: invalid smoke pipeline or vertex buffer.";
+            return FrameStatus::Error;
+        }
+        const VkDeviceSize requiredBytes =
+            static_cast<VkDeviceSize>(smoke->vertices.size() * sizeof(SmokeVertex));
+        if (requiredBytes > smoke->frame_vertex_buffers[frameIndex].size()) {
+            error = "Cannot render frame: smoke vertex data exceeds buffer capacity.";
+            return FrameStatus::Error;
+        }
+    }
+
     if (shadowPass != nullptr) {
         if (shadowPass->shadow_image == VK_NULL_HANDLE ||
             shadowPass->shadow_image_view == VK_NULL_HANDLE ||
@@ -276,6 +303,17 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             vertexBytes.size()
         );
         if (!overlay->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
+            return FrameStatus::Error;
+        }
+    }
+
+    if (hasSmokeDraw) {
+        const auto vertexBytes = std::as_bytes(smoke->vertices);
+        const std::span<const std::uint8_t> byteSpan(
+            reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
+            vertexBytes.size()
+        );
+        if (!smoke->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
             return FrameStatus::Error;
         }
     }
@@ -341,6 +379,12 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
     if (trackMask != nullptr) {
         if (!trackMask->recordUpdate(cmd, frameIndex, error)) {
+            return FrameStatus::Error;
+        }
+    }
+
+    if (grassDeformMask != nullptr) {
+        if (!grassDeformMask->recordUpdate(cmd, frameIndex, error)) {
             return FrameStatus::Error;
         }
     }
@@ -606,6 +650,111 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             );
             ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
         }
+    }
+
+    if (grass != nullptr &&
+        grass->pipeline != VK_NULL_HANDLE &&
+        grass->pipeline_layout != VK_NULL_HANDLE &&
+        grass->vertex_buffer != VK_NULL_HANDLE &&
+        grass->index_buffer != VK_NULL_HANDLE &&
+        grass->instance_buffer != VK_NULL_HANDLE &&
+        !grass->chunk_draws.empty()) {
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grass->pipeline);
+        if (grass->descriptor_set != VK_NULL_HANDLE) {
+            ops_.cmd_bind_descriptor_sets(
+                cmd,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                grass->pipeline_layout,
+                0,
+                1,
+                &grass->descriptor_set,
+                0,
+                nullptr
+            );
+        }
+        if (drawBatch == nullptr || drawBatch->commands.empty()) {
+            VkViewport viewport{};
+            viewport.x = 0.0f;
+            viewport.y = 0.0f;
+            viewport.width = static_cast<float>(extent.width);
+            viewport.height = static_cast<float>(extent.height);
+            viewport.minDepth = 0.0f;
+            viewport.maxDepth = 1.0f;
+            ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
+
+            VkRect2D scissor{{0, 0}, extent};
+            ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
+        }
+
+        const std::array<VkBuffer, 2> grassVbs{grass->vertex_buffer, grass->instance_buffer};
+        const std::array<VkDeviceSize, 2> grassOffsets{0, 0};
+        ops_.cmd_bind_vertex_buffers(cmd, 0, 2, grassVbs.data(), grassOffsets.data());
+        ops_.cmd_bind_index_buffer(cmd, grass->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+        ops_.cmd_push_constants(
+            cmd,
+            grass->pipeline_layout,
+            VK_SHADER_STAGE_VERTEX_BIT,
+            0,
+            sizeof(GrassPushConstants),
+            &grass->push_constants
+        );
+        for (const auto& chunkDraw : grass->chunk_draws) {
+            if (chunkDraw.archetype >= grass->archetype_lods.size() ||
+                chunkDraw.lod >= grass->archetype_lods[chunkDraw.archetype].size() ||
+                chunkDraw.instance_count == 0u) {
+                continue;
+            }
+            const auto& lodRange = grass->archetype_lods[chunkDraw.archetype][chunkDraw.lod];
+            if (lodRange.index_count == 0u) {
+                continue;
+            }
+            ops_.cmd_draw_indexed(
+                cmd,
+                lodRange.index_count,
+                chunkDraw.instance_count,
+                lodRange.first_index,
+                0,
+                chunkDraw.first_instance
+            );
+        }
+    }
+
+    if (hasSmokeDraw) {
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smoke->pipeline);
+
+        if (drawBatch == nullptr || drawBatch->commands.empty()) {
+            VkViewport viewport{};
+            viewport.x = 0.0f;
+            viewport.y = 0.0f;
+            viewport.width = static_cast<float>(extent.width);
+            viewport.height = static_cast<float>(extent.height);
+            viewport.minDepth = 0.0f;
+            viewport.maxDepth = 1.0f;
+            ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
+
+            VkRect2D scissor{{0, 0}, extent};
+            ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
+        }
+
+        const VkBuffer smokeVb = smoke->frame_vertex_buffers[frameIndex].handle();
+        const VkDeviceSize zeroOffset = 0;
+        ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &smokeVb, &zeroOffset);
+
+        ops_.cmd_push_constants(
+            cmd,
+            smoke->pipeline_layout,
+            VK_SHADER_STAGE_VERTEX_BIT,
+            0,
+            sizeof(SmokePushConstants),
+            &smoke->push_constants
+        );
+        ops_.cmd_draw(
+            cmd,
+            static_cast<std::uint32_t>(smoke->vertices.size()),
+            1,
+            0,
+            0
+        );
     }
 
     if (hasOverlayDraw) {
