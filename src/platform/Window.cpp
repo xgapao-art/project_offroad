@@ -217,6 +217,12 @@ Window::Window(Window&& other) noexcept
     , should_close_(std::exchange(other.should_close_, false))
     , minimized_(std::exchange(other.minimized_, false))
     , framebuffer_resized_(std::exchange(other.framebuffer_resized_, false))
+    , pause_toggle_requested_(std::exchange(other.pause_toggle_requested_, false))
+    , diagnostic_overlay_toggle_requested_(std::exchange(other.diagnostic_overlay_toggle_requested_, false))
+    , placement_mode_toggle_requested_(std::exchange(other.placement_mode_toggle_requested_, false))
+    , scene_reset_requested_(std::exchange(other.scene_reset_requested_, false))
+    , camera_mode_toggle_requested_(std::exchange(other.camera_mode_toggle_requested_, false))
+    , handbrake_toggle_requested_(std::exchange(other.handbrake_toggle_requested_, false))
     , focused_(std::exchange(other.focused_, false))
     , mouse_look_active_(std::exchange(other.mouse_look_active_, false))
     , mouse_delta_x_(std::exchange(other.mouse_delta_x_, 0.0f))
@@ -236,6 +242,12 @@ Window& Window::operator=(Window&& other) noexcept {
         should_close_ = std::exchange(other.should_close_, false);
         minimized_ = std::exchange(other.minimized_, false);
         framebuffer_resized_ = std::exchange(other.framebuffer_resized_, false);
+        pause_toggle_requested_ = std::exchange(other.pause_toggle_requested_, false);
+        diagnostic_overlay_toggle_requested_ = std::exchange(other.diagnostic_overlay_toggle_requested_, false);
+        placement_mode_toggle_requested_ = std::exchange(other.placement_mode_toggle_requested_, false);
+        scene_reset_requested_ = std::exchange(other.scene_reset_requested_, false);
+        camera_mode_toggle_requested_ = std::exchange(other.camera_mode_toggle_requested_, false);
+        handbrake_toggle_requested_ = std::exchange(other.handbrake_toggle_requested_, false);
         focused_ = std::exchange(other.focused_, false);
         mouse_look_active_ = std::exchange(other.mouse_look_active_, false);
         mouse_delta_x_ = std::exchange(other.mouse_delta_x_, 0.0f);
@@ -340,10 +352,36 @@ void Window::processEvent(const SDL_Event& event) {
             }
             break;
         case SDL_EVENT_KEY_DOWN:
-            if (event.key.windowID == windowId &&
-                event.key.key == SDLK_F4 &&
-                (event.key.mod & SDL_KMOD_ALT) != 0) {
-                should_close_ = true;
+            if (event.key.windowID == windowId) {
+                if (event.key.key == SDLK_F4 &&
+                    (event.key.mod & SDL_KMOD_ALT) != 0) {
+                    should_close_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_P) {
+                    pause_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_F3) {
+                    diagnostic_overlay_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_F4 &&
+                           (event.key.mod & SDL_KMOD_ALT) == 0) {
+                    placement_mode_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_R &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    scene_reset_requested_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_C &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    camera_mode_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_SPACE &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    handbrake_toggle_requested_ = true;
+                }
             }
             break;
         default:
@@ -408,6 +446,30 @@ bool Window::isMinimized() const noexcept {
 
 bool Window::consumeFramebufferResized() noexcept {
     return std::exchange(framebuffer_resized_, false);
+}
+
+bool Window::consumePauseToggleRequested() noexcept {
+    return std::exchange(pause_toggle_requested_, false);
+}
+
+bool Window::consumeDiagnosticOverlayToggleRequested() noexcept {
+    return std::exchange(diagnostic_overlay_toggle_requested_, false);
+}
+
+bool Window::consumePlacementModeToggleRequested() noexcept {
+    return std::exchange(placement_mode_toggle_requested_, false);
+}
+
+bool Window::consumeSceneResetRequested() noexcept {
+    return std::exchange(scene_reset_requested_, false);
+}
+
+bool Window::consumeCameraModeToggleRequested() noexcept {
+    return std::exchange(camera_mode_toggle_requested_, false);
+}
+
+bool Window::consumeHandbrakeToggleRequested() noexcept {
+    return std::exchange(handbrake_toggle_requested_, false);
 }
 
 bool Window::isFocused() const noexcept {

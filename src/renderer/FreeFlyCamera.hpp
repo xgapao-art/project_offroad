@@ -74,4 +74,53 @@ private:
     FreeFlyCameraConfig config_{};
 };
 
+enum class CameraMode {
+    FreeFly,
+    ThirdPerson
+};
+
+struct ThirdPersonCameraConfig {
+    float follow_distance = 9.5f;
+    float follow_height = 3.2f;
+    float target_height_offset = 1.1f;
+    float position_smoothing_hz = 6.0f;
+    float target_smoothing_hz = 10.0f;
+    float max_delta_seconds = 0.1f;
+};
+
+/// Coordinates FreeFly and smoothed ThirdPerson vehicle-follow camera modes with seamless transitions.
+class SceneCameraController {
+public:
+    explicit SceneCameraController(
+        const FreeFlyCamera& initialFreeFly,
+        const ThirdPersonCameraConfig& thirdPersonConfig = {}
+    ) noexcept;
+
+    void toggleMode() noexcept;
+    void setMode(CameraMode mode) noexcept;
+    void reset() noexcept;
+
+    void update(
+        const FreeFlyCameraInput& freeFlyInput,
+        const std::array<float, 3>& vehiclePosition,
+        const std::array<float, 3>& vehicleForwardWorld,
+        float deltaSeconds
+    ) noexcept;
+
+    [[nodiscard]] CameraMode mode() const noexcept;
+    [[nodiscard]] const char* modeLabel() const noexcept;
+    [[nodiscard]] std::array<float, 16> viewMatrix() const noexcept;
+    [[nodiscard]] std::array<float, 3> position() const noexcept;
+    [[nodiscard]] std::array<float, 3> target() const noexcept;
+    [[nodiscard]] const ThirdPersonCameraConfig& thirdPersonConfig() const noexcept;
+
+private:
+    FreeFlyCamera initial_free_fly_;
+    FreeFlyCamera free_fly_;
+    ThirdPersonCameraConfig tp_config_{};
+    CameraMode mode_ = CameraMode::FreeFly;
+    std::array<float, 3> tp_position_{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> tp_target_{0.0f, 0.0f, 0.0f};
+};
+
 } // namespace offroad::renderer

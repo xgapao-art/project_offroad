@@ -19,6 +19,12 @@ public:
     void setRootPosition(const std::array<float, 3>& position) noexcept;
     void setRootMatrix(const std::array<float, 16>& matrix) noexcept;
 
+    void setNodeWorldMatrixOverride(
+        std::size_t nodeIndex,
+        const std::array<float, 16>& worldMatrix
+    );
+    void clearNodeWorldMatrixOverrides() noexcept;
+
     void updateWorldTransforms();
 
     [[nodiscard]]
@@ -47,6 +53,7 @@ private:
     offroad::assets::Asset asset_;
     std::array<float, 16> root_matrix_{};
     std::vector<std::array<float, 16>> world_matrices_;
+    std::vector<std::optional<std::array<float, 16>>> world_matrix_overrides_;
 };
 
 } // namespace offroad::vehicle

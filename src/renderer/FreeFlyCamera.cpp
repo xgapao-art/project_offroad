@@ -166,4 +166,132 @@ const std::array<float, 3>& FreeFlyCamera::worldUp() const noexcept {
     return world_up_;
 }
 
+SceneCameraController::SceneCameraController(
+    const FreeFlyCamera& initialFreeFly,
+    const ThirdPersonCameraConfig& thirdPersonConfig
+) noexcept
+    : initial_free_fly_(initialFreeFly)
+    , free_fly_(initialFreeFly)
+    , tp_config_(thirdPersonConfig)
+    , tp_position_(initialFreeFly.position())
+    , tp_target_({
+        initialFreeFly.position()[0] + initialFreeFly.forward()[0] * thirdPersonConfig.follow_distance,
+        initialFreeFly.position()[1] + initialFreeFly.forward()[1] * thirdPersonConfig.follow_distance,
+        initialFreeFly.position()[2] + initialFreeFly.forward()[2] * thirdPersonConfig.follow_distance
+    }) {}
+
+void SceneCameraController::toggleMode() noexcept {
+    setMode(mode_ == CameraMode::FreeFly ? CameraMode::ThirdPerson : CameraMode::FreeFly);
+}
+
+void SceneCameraController::setMode(CameraMode mode) noexcept {
+    if (mode_ == mode) {
+        return;
+    }
+    if (mode == CameraMode::ThirdPerson) {
+        // Seed third-person pose from current FreeFly pose for a smooth transition.
+        tp_position_ = free_fly_.position();
+        tp_target_ = {
+            free_fly_.position()[0] + free_fly_.forward()[0] * tp_config_.follow_distance,
+            free_fly_.position()[1] + free_fly_.forward()[1] * tp_config_.follow_distance,
+            free_fly_.position()[2] + free_fly_.forward()[2] * tp_config_.follow_distance
+        };
+    } else {
+        // Preserve current third-person pose when returning to FreeFlyCamera.
+        free_fly_ = FreeFlyCamera::fromLookAt(
+            tp_position_,
+            tp_target_,
+            free_fly_.worldUp()
+        );
+    }
+    mode_ = mode;
+}
+
+void SceneCameraController::reset() noexcept {
+    mode_ = CameraMode::FreeFly;
+    free_fly_ = initial_free_fly_;
+    tp_position_ = initial_free_fly_.position();
+    tp_target_ = {
+        initial_free_fly_.position()[0] + initial_free_fly_.forward()[0] * tp_config_.follow_distance,
+        initial_free_fly_.position()[1] + initial_free_fly_.forward()[1] * tp_config_.follow_distance,
+        initial_free_fly_.position()[2] + initial_free_fly_.forward()[2] * tp_config_.follow_distance
+    };
+}
+
+void SceneCameraController::update(
+    const FreeFlyCameraInput& freeFlyInput,
+    const std::array<float, 3>& vehiclePosition,
+    const std::array<float, 3>& vehicleForwardWorld,
+    float deltaSeconds
+) noexcept {
+    if (mode_ == CameraMode::FreeFly) {
+        free_fly_.update(freeFlyInput, deltaSeconds);
+        return;
+    }
+
+    // ThirdPerson mode: follow horizontal vehicle heading smoothly (ignore pitch/roll bumps).
+    const std::array<float, 3> headingFwd = normalizeOrFallback(
+        {vehicleForwardWorld[0], 0.0f, vehicleForwardWorld[2]},
+        {0.0f, 0.0f, -1.0f}
+    );
+    const std::array<float, 3> desiredPos{
+        vehiclePosition[0] - headingFwd[0] * tp_config_.follow_distance,
+        vehiclePosition[1] + tp_config_.follow_height,
+        vehiclePosition[2] - headingFwd[2] * tp_config_.follow_distance
+    };
+    const std::array<float, 3> desiredTarget{
+        vehiclePosition[0],
+        vehiclePosition[1] + tp_config_.target_height_offset,
+        vehiclePosition[2]
+    };
+
+    if (!std::isfinite(deltaSeconds) || deltaSeconds <= 0.0f) {
+        return;
+    }
+    const float clampedDt = (tp_config_.max_delta_seconds > 0.0f)
+        ? std::min(deltaSeconds, tp_config_.max_delta_seconds)
+        : deltaSeconds;
+
+    const float posAlpha = 1.0f - std::exp(-tp_config_.position_smoothing_hz * clampedDt);
+    const float tgtAlpha = 1.0f - std::exp(-tp_config_.target_smoothing_hz * clampedDt);
+    for (std::size_t i = 0; i < 3; ++i) {
+        tp_position_[i] += (desiredPos[i] - tp_position_[i]) * posAlpha;
+        tp_target_[i] += (desiredTarget[i] - tp_target_[i]) * tgtAlpha;
+    }
+}
+
+CameraMode SceneCameraController::mode() const noexcept {
+    return mode_;
+}
+
+const char* SceneCameraController::modeLabel() const noexcept {
+    return (mode_ == CameraMode::ThirdPerson) ? "FOLLOW" : "FREE-FLY";
+}
+
+std::array<float, 16> SceneCameraController::viewMatrix() const noexcept {
+    if (mode_ == CameraMode::FreeFly) {
+        return free_fly_.viewMatrix();
+    }
+    return lookAt(tp_position_, tp_target_, free_fly_.worldUp());
+}
+
+std::array<float, 3> SceneCameraController::position() const noexcept {
+    return (mode_ == CameraMode::FreeFly) ? free_fly_.position() : tp_position_;
+}
+
+std::array<float, 3> SceneCameraController::target() const noexcept {
+    if (mode_ == CameraMode::FreeFly) {
+        return {
+            free_fly_.position()[0] + free_fly_.forward()[0],
+            free_fly_.position()[1] + free_fly_.forward()[1],
+            free_fly_.position()[2] + free_fly_.forward()[2]
+        };
+    }
+    return tp_target_;
+}
+
+const ThirdPersonCameraConfig& SceneCameraController::thirdPersonConfig() const noexcept {
+    return tp_config_;
+}
+
 } // namespace offroad::renderer

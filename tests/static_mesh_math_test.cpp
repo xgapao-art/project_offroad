@@ -98,6 +98,44 @@ int main() {
     testLookAtAndPerspectiveVulkan();
     testOrthographicVulkan();
 
+    {
+        constexpr float kLightDirLen = 0.99644368f;
+        const std::array<float, 3> sunDir{
+            -0.75f / kLightDirLen,
+            0.40f / kLightDirLen,
+            0.52f / kLightDirLen
+        };
+        const std::array<float, 3> movedVehPos{40.0f, 12.0f, -30.0f};
+        const auto lightViewProj = offroad::renderer::computeDirectionalShadowViewProj(
+            movedVehPos,
+            sunDir
+        );
+
+        auto projectPoint = [&](const std::array<float, 3>& p) -> std::array<float, 3> {
+            const float x = lightViewProj[0] * p[0] + lightViewProj[4] * p[1] + lightViewProj[8] * p[2] + lightViewProj[12];
+            const float y = lightViewProj[1] * p[0] + lightViewProj[5] * p[1] + lightViewProj[9] * p[2] + lightViewProj[13];
+            const float z = lightViewProj[2] * p[0] + lightViewProj[6] * p[1] + lightViewProj[10] * p[2] + lightViewProj[14];
+            return {x * 0.5f + 0.5f, y * 0.5f + 0.5f, z};
+        };
+
+        const auto vehUvZ = projectPoint(movedVehPos);
+        CHECK(vehUvZ[0] >= 0.0f && vehUvZ[0] <= 1.0f);
+        CHECK(vehUvZ[1] >= 0.0f && vehUvZ[1] <= 1.0f);
+        CHECK(vehUvZ[2] >= 0.0f && vehUvZ[2] <= 1.0f);
+
+        // Projected shadow landing point on y = 0 terrain along -sunDir
+        const float tGround = movedVehPos[1] / sunDir[1];
+        const std::array<float, 3> groundShadowPos{
+            movedVehPos[0] - sunDir[0] * tGround,
+            0.0f,
+            movedVehPos[2] - sunDir[2] * tGround
+        };
+        const auto groundUvZ = projectPoint(groundShadowPos);
+        CHECK(groundUvZ[0] >= 0.0f && groundUvZ[0] <= 1.0f);
+        CHECK(groundUvZ[1] >= 0.0f && groundUvZ[1] <= 1.0f);
+        CHECK(groundUvZ[2] >= 0.0f && groundUvZ[2] <= 1.0f);
+    }
+
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";
         return 1;

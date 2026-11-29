@@ -109,4 +109,42 @@ std::array<float, 16> orthographicVulkan(
     };
 }
 
+std::array<float, 16> computeDirectionalShadowViewProj(
+    const std::array<float, 3>& focusWorldPos,
+    const std::array<float, 3>& sunDirectionNormalized,
+    float halfExtent,
+    float sunDistance,
+    float nearZ,
+    float farZ,
+    std::uint32_t shadowMapResolution
+) noexcept {
+    const std::array<float, 3> eye{
+        focusWorldPos[0] + sunDirectionNormalized[0] * sunDistance,
+        focusWorldPos[1] + sunDirectionNormalized[1] * sunDistance,
+        focusWorldPos[2] + sunDirectionNormalized[2] * sunDistance
+    };
+    const auto lightView = lookAt(eye, focusWorldPos, {0.0f, 1.0f, 0.0f});
+    const auto lightProj = orthographicVulkan(
+        -halfExtent,
+        halfExtent,
+        -halfExtent,
+        halfExtent,
+        nearZ,
+        farZ
+    );
+    auto lightViewProj = mulMat4(lightProj, lightView);
+
+    if (shadowMapResolution > 0u) {
+        const float halfRes = 0.5f * static_cast<float>(shadowMapResolution);
+        const float ndcX = lightViewProj[12];
+        const float ndcY = lightViewProj[13];
+        const float texelX = std::round(ndcX * halfRes) / halfRes;
+        const float texelY = std::round(ndcY * halfRes) / halfRes;
+        lightViewProj[12] += (texelX - ndcX);
+        lightViewProj[13] += (texelY - ndcY);
+    }
+
+    return lightViewProj;
+}
+
 } // namespace offroad::renderer

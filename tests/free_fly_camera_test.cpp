@@ -114,12 +114,69 @@ void testMouseLookPitchClampAndDeltaSafety() {
     CHECK(approxEq(moved, 1.0f));
 }
 
+void testSceneCameraControllerModesAndReset() {
+    using namespace offroad::renderer;
+
+    const auto initFreeFly = FreeFlyCamera::fromLookAt(
+        {4.44f, 2.898f, 8.94f},
+        {6.0f, 1.0f, 4.0f},
+        {0.0f, 1.0f, 0.0f}
+    );
+    ThirdPersonCameraConfig tpCfg{};
+    CHECK(approxEq(tpCfg.follow_distance, 9.5f));
+    CHECK(approxEq(tpCfg.follow_height, 3.2f));
+    CHECK(approxEq(tpCfg.target_height_offset, 1.1f));
+
+    SceneCameraController ctrl(initFreeFly, tpCfg);
+    CHECK(ctrl.mode() == CameraMode::FreeFly);
+
+    const std::array<float, 3> vehPos{10.0f, 0.0f, -20.0f};
+    const std::array<float, 3> vehFwd{0.0f, 0.0f, -1.0f};
+
+    // Toggle to ThirdPerson: starts from current FreeFly position (no teleport)
+    ctrl.toggleMode();
+    CHECK(ctrl.mode() == CameraMode::ThirdPerson);
+    CHECK(approxEq(ctrl.position()[0], 4.44f, 1e-4f));
+    CHECK(approxEq(ctrl.position()[1], 2.898f, 1e-4f));
+    CHECK(approxEq(ctrl.position()[2], 8.94f, 1e-4f));
+
+    // Update smoothly toward behind & above the vehicle (free-fly input ignored in ThirdPerson)
+    FreeFlyCameraInput ignoredMove{};
+    ignoredMove.move_forward = true;
+    ignoredMove.speed_boost = true;
+    for (int i = 0; i < 120; ++i) {
+        ctrl.update(ignoredMove, vehPos, vehFwd, 1.0f / 60.0f);
+    }
+    CHECK(approxEq(ctrl.position()[0], 10.0f, 0.05f));
+    CHECK(approxEq(ctrl.position()[1], 3.2f, 0.05f));
+    CHECK(approxEq(ctrl.position()[2], -20.0f + 9.5f, 0.05f));
+    CHECK(approxEq(ctrl.target()[1], 1.1f, 0.05f));
+
+    // Toggle back to FreeFly: preserves current third-person pose without jumping
+    const auto tpPos = ctrl.position();
+    ctrl.toggleMode();
+    CHECK(ctrl.mode() == CameraMode::FreeFly);
+    CHECK(approxEq(ctrl.position()[0], tpPos[0], 1e-4f));
+    CHECK(approxEq(ctrl.position()[1], tpPos[1], 1e-4f));
+    CHECK(approxEq(ctrl.position()[2], tpPos[2], 1e-4f));
+
+    // Reset restores FreeFly mode and startup camera pose
+    ctrl.toggleMode();
+    CHECK(ctrl.mode() == CameraMode::ThirdPerson);
+    ctrl.reset();
+    CHECK(ctrl.mode() == CameraMode::FreeFly);
+    CHECK(approxEq(ctrl.position()[0], 4.44f, 1e-4f));
+    CHECK(approxEq(ctrl.position()[1], 2.898f, 1e-4f));
+    CHECK(approxEq(ctrl.position()[2], 8.94f, 1e-4f));
+}
+
 } // namespace
 
 int main() {
     testInitialLookAtMatchesFixedCamera();
     testNormalizedDiagonalMovementAndBoost();
     testMouseLookPitchClampAndDeltaSafety();
+    testSceneCameraControllerModesAndReset();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

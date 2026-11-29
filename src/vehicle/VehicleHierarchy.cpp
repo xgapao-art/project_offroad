@@ -23,7 +23,8 @@ constexpr std::array<float, 16> kIdentityMatrix{
 VehicleHierarchy::VehicleHierarchy(offroad::assets::Asset asset)
     : asset_(std::move(asset))
     , root_matrix_(kIdentityMatrix)
-    , world_matrices_(asset_.nodes.size(), kIdentityMatrix) {
+    , world_matrices_(asset_.nodes.size(), kIdentityMatrix)
+    , world_matrix_overrides_(asset_.nodes.size(), std::nullopt) {
     updateWorldTransforms();
 }
 
@@ -38,9 +39,28 @@ void VehicleHierarchy::setRootMatrix(const std::array<float, 16>& matrix) noexce
     root_matrix_ = matrix;
 }
 
+void VehicleHierarchy::setNodeWorldMatrixOverride(
+    std::size_t nodeIndex,
+    const std::array<float, 16>& worldMatrix
+) {
+    if (world_matrix_overrides_.size() != asset_.nodes.size()) {
+        world_matrix_overrides_.assign(asset_.nodes.size(), std::nullopt);
+    }
+    if (nodeIndex < world_matrix_overrides_.size()) {
+        world_matrix_overrides_[nodeIndex] = worldMatrix;
+    }
+}
+
+void VehicleHierarchy::clearNodeWorldMatrixOverrides() noexcept {
+    std::fill(world_matrix_overrides_.begin(), world_matrix_overrides_.end(), std::nullopt);
+}
+
 void VehicleHierarchy::updateWorldTransforms() {
     if (world_matrices_.size() != asset_.nodes.size()) {
         world_matrices_.assign(asset_.nodes.size(), kIdentityMatrix);
+    }
+    if (world_matrix_overrides_.size() != asset_.nodes.size()) {
+        world_matrix_overrides_.assign(asset_.nodes.size(), std::nullopt);
     }
 
     if (!asset_.root_nodes.empty()) {
@@ -61,10 +81,13 @@ void VehicleHierarchy::updateNodeRecursive(
     }
 
     const auto& node = asset_.nodes[nodeIndex];
-    const auto world = offroad::renderer::mulMat4(
-        parentWorld,
-        offroad::assets::toLocalMatrix(node.transform)
-    );
+    const auto world = (nodeIndex < world_matrix_overrides_.size() &&
+                        world_matrix_overrides_[nodeIndex].has_value())
+        ? *world_matrix_overrides_[nodeIndex]
+        : offroad::renderer::mulMat4(
+              parentWorld,
+              offroad::assets::toLocalMatrix(node.transform)
+          );
     world_matrices_[nodeIndex] = world;
 
     for (std::size_t childIdx : node.children) {

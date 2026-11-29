@@ -67,6 +67,24 @@ public:
     bool consumeFramebufferResized() noexcept;
 
     [[nodiscard]]
+    bool consumePauseToggleRequested() noexcept;
+
+    [[nodiscard]]
+    bool consumeDiagnosticOverlayToggleRequested() noexcept;
+
+    [[nodiscard]]
+    bool consumePlacementModeToggleRequested() noexcept;
+
+    [[nodiscard]]
+    bool consumeSceneResetRequested() noexcept;
+
+    [[nodiscard]]
+    bool consumeCameraModeToggleRequested() noexcept;
+
+    [[nodiscard]]
+    bool consumeHandbrakeToggleRequested() noexcept;
+
+    [[nodiscard]]
     bool isFocused() const noexcept;
 
     [[nodiscard]]
@@ -107,6 +125,12 @@ private:
     bool should_close_ = false;
     bool minimized_ = false;
     bool framebuffer_resized_ = false;
+    bool pause_toggle_requested_ = false;
+    bool diagnostic_overlay_toggle_requested_ = false;
+    bool placement_mode_toggle_requested_ = false;
+    bool scene_reset_requested_ = false;
+    bool camera_mode_toggle_requested_ = false;
+    bool handbrake_toggle_requested_ = false;
     bool focused_ = true;
     bool mouse_look_active_ = false;
     float mouse_delta_x_ = 0.0f;

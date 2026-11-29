@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace offroad::renderer {
 
@@ -37,6 +38,18 @@ std::array<float, 16> orthographicVulkan(
     float top,
     float nearZ,
     float farZ
+) noexcept;
+
+/// Builds a texel-snapped directional light view-projection matrix centered on `focusWorldPos`.
+[[nodiscard]]
+std::array<float, 16> computeDirectionalShadowViewProj(
+    const std::array<float, 3>& focusWorldPos,
+    const std::array<float, 3>& sunDirectionNormalized,
+    float halfExtent = 72.0f,
+    float sunDistance = 100.0f,
+    float nearZ = 1.0f,
+    float farZ = 240.0f,
+    std::uint32_t shadowMapResolution = 2048u
 ) noexcept;
 
 } // namespace offroad::renderer
