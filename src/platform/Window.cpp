@@ -381,6 +381,9 @@ void Window::processEvent(const SDL_Event& event) {
                            (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
                            !SDL_TextInputActive(window_)) {
                     handbrake_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_F8) {
+                    frame_pacing_diag_toggle_requested_ = true;
                 }
             }
             break;
@@ -470,6 +473,10 @@ bool Window::consumeCameraModeToggleRequested() noexcept {
 
 bool Window::consumeHandbrakeToggleRequested() noexcept {
     return std::exchange(handbrake_toggle_requested_, false);
+}
+
+bool Window::consumeFramePacingDiagToggleRequested() noexcept {
+    return std::exchange(frame_pacing_diag_toggle_requested_, false);
 }
 
 bool Window::isFocused() const noexcept {

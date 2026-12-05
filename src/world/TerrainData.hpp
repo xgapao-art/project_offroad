@@ -8,6 +8,19 @@
 
 namespace offroad::world {
 
+struct WaterLagoonConfig {
+    bool enabled = true;
+    float center_x = -18.0f;
+    float center_z = 20.0f;
+    float radius_m = 18.0f;
+    float max_depth_below_zero_m = 1.35f;
+    float water_level_y = -0.25f;
+    float world_min_x = -50.0f;
+    float world_min_z = -12.0f;
+    float world_size_x = 64.0f;
+    float world_size_z = 64.0f;
+};
+
 struct TerrainConfig {
     std::uint32_t sample_count_x = 401;
     std::uint32_t sample_count_z = 401;
@@ -15,6 +28,7 @@ struct TerrainConfig {
     float origin_x = -100.0f;
     float origin_z = -100.0f;
     std::uint32_t seed = 1337;
+    WaterLagoonConfig lagoon{};
 };
 
 [[nodiscard]]

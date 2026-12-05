@@ -580,3 +580,34 @@ add_test(
     NAME "World.WindSystem"
     COMMAND wind_system_tests
 )
+
+add_executable(water_mesh_builder_tests
+    water_mesh_builder_test.cpp
+)
+
+target_link_libraries(water_mesh_builder_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.WaterMeshBuilder"
+    COMMAND water_mesh_builder_tests
+)
+
+add_executable(vulkan_water_tests
+    vulkan_water_test.cpp
+)
+
+target_link_libraries(vulkan_water_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.VulkanWater"
+    COMMAND vulkan_water_tests
+)

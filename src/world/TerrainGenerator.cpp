@@ -58,12 +58,12 @@ float valueNoise2D(float x, float z, std::uint32_t seed) noexcept {
     return vx0 + (vx1 - vx0) * uz;
 }
 
-float evaluateHeight(float x, float z, std::uint32_t seed) noexcept {
+float evaluateHeight(float x, float z, const TerrainConfig& config) noexcept {
     // Central flat starting area (~25 m radius): strictly 0 inside 20 m, smooth blend to 28 m.
     const float distFromCenter = std::sqrt(x * x + z * z);
     const float centerExitMask = smoothstep(20.0f, 28.0f, distFromCenter);
 
-    const float seedPhase = static_cast<float>(seed & 0xFFu) * 0.012f;
+    const float seedPhase = static_cast<float>(config.seed & 0xFFu) * 0.012f;
 
     // 1. Gentle waves (amplitude ~0.9 m) in the west sector, clear of the ditch.
     const float waveMask = boxMask(x, z, -95.0f, -24.0f, -15.0f, 42.0f, 10.0f);
@@ -87,16 +87,27 @@ float evaluateHeight(float x, float z, std::uint32_t seed) noexcept {
     // 5. Rocky / rough section in the north-west sector (deterministic seeded multi-octave noise).
     const float rockyMask = boxMask(x, z, -92.0f, -28.0f, -92.0f, -24.0f, 12.0f);
     const float rockyNoise =
-        0.48f * valueNoise2D(x * 0.16f, z * 0.16f, seed) +
-        0.24f * valueNoise2D(x * 0.38f, z * 0.38f, seed ^ 0x517CC1B7u) +
-        0.10f * valueNoise2D(x * 0.80f, z * 0.80f, seed ^ 0xA3B19535u);
+        0.48f * valueNoise2D(x * 0.16f, z * 0.16f, config.seed) +
+        0.24f * valueNoise2D(x * 0.38f, z * 0.38f, config.seed ^ 0x517CC1B7u) +
+        0.10f * valueNoise2D(x * 0.80f, z * 0.80f, config.seed ^ 0xA3B19535u);
+
+    // 6. Shallow wading lagoon basin driven by shared WaterLagoonConfig.
+    float lagoonHeight = 0.0f;
+    if (config.lagoon.enabled && config.lagoon.radius_m > 0.0f && config.lagoon.max_depth_below_zero_m > 0.0f) {
+        const float lx = x - config.lagoon.center_x;
+        const float lz = z - config.lagoon.center_z;
+        const float distLagoon = std::sqrt(lx * lx + lz * lz);
+        const float tLagoon = 1.0f - smoothstep(0.0f, config.lagoon.radius_m, distLagoon);
+        lagoonHeight = -config.lagoon.max_depth_below_zero_m * tLagoon * tLagoon;
+    }
 
     const float rawHeight =
         waveMask * waveHeight +
         hillHeight +
         slopeMask * slopeHeight +
         ditchMaskX * ditchHeight +
-        rockyMask * rockyNoise;
+        rockyMask * rockyNoise +
+        lagoonHeight;
 
     return centerExitMask * rawHeight;
 }
@@ -123,7 +134,7 @@ std::optional<TerrainData> generateTestTerrain(
         for (std::uint32_t ix = 0; ix < config.sample_count_x; ++ix) {
             const float x = terrain.gridToWorldX(ix);
             terrain.heights[rowOffset + static_cast<std::size_t>(ix)] =
-                evaluateHeight(x, z, config.seed);
+                evaluateHeight(x, z, config);
         }
     }
 

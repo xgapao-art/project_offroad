@@ -461,6 +461,36 @@ void testMoveAndMovedFromState() {
     CHECK(tracker.fences_destroyed == 3);
 }
 
+void testResetFrameFenceClearsStaleImageTracking() {
+    SyncMockTracker tracker;
+    SyncMockTracker::active() = &tracker;
+    const auto ops = makeMockOps();
+    std::string error;
+
+    auto sync = VulkanFrameSync::create(fakeDevice(1), 2, 3, error, ops);
+    CHECK(sync.has_value());
+
+    // Frame slot 0 renders image 0.
+    CHECK(sync->waitForFrame(0, error) == FenceWaitStatus::Signaled);
+    CHECK(sync->resetFrameFence(0, error));
+    CHECK(sync->markImageInFlight(0, 0, error));
+    CHECK(sync->imagesInFlight()[0] == sync->inFlightFences()[0]);
+
+    // Later, frame slot 0 finishes and resets its fence to render image 2.
+    // Image 0 must no longer point to slot 0's reused fence.
+    CHECK(sync->waitForFrame(0, error) == FenceWaitStatus::Signaled);
+    CHECK(sync->resetFrameFence(0, error));
+    CHECK(sync->imagesInFlight()[0] == VK_NULL_HANDLE);
+    CHECK(sync->markImageInFlight(2, 0, error));
+    CHECK(sync->imagesInFlight()[2] == sync->inFlightFences()[0]);
+
+    // Frame slot 1 acquires image 0 -> no false wait on slot 0's newer submission.
+    CHECK(sync->waitForFrame(1, error) == FenceWaitStatus::Signaled);
+    const int waitsBefore = tracker.wait_calls;
+    CHECK(sync->waitForImageInFlight(0, 1, error) == FenceWaitStatus::NotRequired);
+    CHECK(tracker.wait_calls == waitsBefore);
+}
+
 } // namespace
 
 int main() {
@@ -471,6 +501,7 @@ int main() {
     testWaitForFrameAndResetFrameFence();
     testImageOwnershipTracking();
     testMoveAndMovedFromState();
+    testResetFrameFenceClearsStaleImageTracking();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed.\n";

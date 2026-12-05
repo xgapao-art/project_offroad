@@ -75,6 +75,11 @@ CliParseResult parseCliOptions(int argc, char const* const* argv) {
             continue;
         }
 
+        if (arg == "--frame-pacing-diag") {
+            result.frame_pacing_diag = true;
+            continue;
+        }
+
         if (arg == "--gpu") {
             if (result.gpu_override.specified) {
                 result.error_message = "Duplicate --gpu option.";
@@ -149,6 +154,7 @@ std::string formatCliUsage(const char* programName) {
            "  --config-only           Load configuration and exit without creating a window\n"
            "  --vehicle-host-visible    Diagnostic: allocate Defender 90 buffers as HOST_VISIBLE | HOST_COHERENT\n"
            "  --verify-buffer-readback  Diagnostic: read back GPU buffers and compare byte-for-byte\n"
+           "  --frame-pacing-diag       Diagnostic: enable per-second frame pacing and Vulkan timing summary\n"
            "  --help, -h                Display this help message and exit\n";
 }
 

@@ -30,17 +30,21 @@
 #include "renderer/VulkanSwapchain.hpp"
 #include "renderer/VulkanSwapchainImageViews.hpp"
 #include "renderer/VulkanTrackMask.hpp"
+#include "renderer/VulkanWaterPipeline.hpp"
+#include "renderer/VulkanWaterSim.hpp"
 #include "vehicle/VehicleHierarchy.hpp"
 #include "world/ExhaustSmokeSystem.hpp"
 #include "world/GrassSystem.hpp"
 #include "world/TerrainData.hpp"
 #include "world/TerrainGenerator.hpp"
 #include "world/TerrainMeshBuilder.hpp"
+#include "world/WaterMeshBuilder.hpp"
 #include "world/TireTrackSystem.hpp"
 #include "world/WindSystem.hpp"
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -83,6 +87,161 @@ std::filesystem::path resolveDefaultVehicleAssetPath() {
 std::filesystem::path resolveShaderPath(const char* filename) {
     return resolveBaseRelativePath(std::filesystem::path("shaders") / filename);
 }
+
+struct FramePacingTracker {
+    static constexpr std::size_t kMaxSamples = 256;
+    static constexpr double kWindowSeconds = 1.0;
+
+    std::array<double, kMaxSamples> delta_ms_samples{};
+    std::size_t sample_count = 0;
+    double window_elapsed_sec = 0.0;
+    double delta_min_ms = 0.0;
+    double delta_max_ms = 0.0;
+    double delta_sum_ms = 0.0;
+    std::uint32_t out_of_band_frames = 0;
+
+    std::array<std::uint32_t, 4> substep_hist{}; // 0, 1, 2, >=3
+    std::uint32_t sim_frames = 0;
+    float alpha_min = 1.0f;
+    float alpha_max = 0.0f;
+    float prev_alpha = 0.0f;
+    float max_alpha_jump = 0.0f;
+    bool has_prev_alpha = false;
+
+    std::uint32_t timed_render_frames = 0;
+    double wait_fence_sum = 0.0, wait_fence_max = 0.0;
+    double acquire_sum = 0.0, acquire_max = 0.0;
+    double wait_image_sum = 0.0, wait_image_max = 0.0;
+    double record_sum = 0.0, record_max = 0.0;
+    double submit_sum = 0.0, submit_max = 0.0;
+    double present_sum = 0.0, present_max = 0.0;
+
+    void reset() noexcept {
+        sample_count = 0;
+        window_elapsed_sec = 0.0;
+        delta_min_ms = 0.0;
+        delta_max_ms = 0.0;
+        delta_sum_ms = 0.0;
+        out_of_band_frames = 0;
+        substep_hist.fill(0);
+        sim_frames = 0;
+        alpha_min = 1.0f;
+        alpha_max = 0.0f;
+        prev_alpha = 0.0f;
+        max_alpha_jump = 0.0f;
+        has_prev_alpha = false;
+        timed_render_frames = 0;
+        wait_fence_sum = 0.0; wait_fence_max = 0.0;
+        acquire_sum = 0.0; acquire_max = 0.0;
+        wait_image_sum = 0.0; wait_image_max = 0.0;
+        record_sum = 0.0; record_max = 0.0;
+        submit_sum = 0.0; submit_max = 0.0;
+        present_sum = 0.0; present_max = 0.0;
+    }
+
+    void recordLoopSample(
+        double deltaSeconds,
+        bool simActive,
+        std::uint32_t substepsExecuted,
+        float interpAlpha
+    ) noexcept {
+        const double deltaMs = deltaSeconds * 1000.0;
+        if (sample_count == 0) {
+            delta_min_ms = deltaMs;
+            delta_max_ms = deltaMs;
+        } else {
+            delta_min_ms = std::min(delta_min_ms, deltaMs);
+            delta_max_ms = std::max(delta_max_ms, deltaMs);
+        }
+        delta_sum_ms += deltaMs;
+        window_elapsed_sec += deltaSeconds;
+        if (deltaMs < 14.0 || deltaMs > 19.0) {
+            ++out_of_band_frames;
+        }
+        if (sample_count < kMaxSamples) {
+            delta_ms_samples[sample_count++] = deltaMs;
+        }
+
+        if (simActive) {
+            const std::size_t bin = std::min<std::size_t>(substepsExecuted, 3);
+            ++substep_hist[bin];
+            if (sim_frames == 0) {
+                alpha_min = interpAlpha;
+                alpha_max = interpAlpha;
+            } else {
+                alpha_min = std::min(alpha_min, interpAlpha);
+                alpha_max = std::max(alpha_max, interpAlpha);
+            }
+            if (has_prev_alpha) {
+                max_alpha_jump = std::max(max_alpha_jump, std::abs(interpAlpha - prev_alpha));
+            }
+            prev_alpha = interpAlpha;
+            has_prev_alpha = true;
+            ++sim_frames;
+        }
+    }
+
+    void recordRenderTimings(const offroad::renderer::FramePhaseTimingsMs& t) noexcept {
+        if (!t.valid) {
+            return;
+        }
+        ++timed_render_frames;
+        wait_fence_sum += t.wait_fence_ms;
+        wait_fence_max = std::max(wait_fence_max, t.wait_fence_ms);
+        acquire_sum += t.acquire_image_ms;
+        acquire_max = std::max(acquire_max, t.acquire_image_ms);
+        wait_image_sum += t.wait_image_ms;
+        wait_image_max = std::max(wait_image_max, t.wait_image_ms);
+        record_sum += t.record_commands_ms;
+        record_max = std::max(record_max, t.record_commands_ms);
+        submit_sum += t.queue_submit_ms;
+        submit_max = std::max(submit_max, t.queue_submit_ms);
+        present_sum += t.queue_present_ms;
+        present_max = std::max(present_max, t.queue_present_ms);
+    }
+
+    void maybeFlushAndPrint(std::uint32_t fpsDisplayed, const char* camLabel) {
+        if (sample_count == 0 || (window_elapsed_sec < kWindowSeconds && sample_count < kMaxSamples)) {
+            return;
+        }
+
+        std::sort(delta_ms_samples.begin(), delta_ms_samples.begin() + static_cast<std::ptrdiff_t>(sample_count));
+        const std::size_t p95Idx = std::min(
+            sample_count - 1,
+            static_cast<std::size_t>(std::ceil(0.95 * static_cast<double>(sample_count))) - 1
+        );
+        const double p95Ms = delta_ms_samples[p95Idx];
+        const double avgMs = delta_sum_ms / static_cast<double>(sample_count);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[FramePacing] n=" << sample_count
+                  << " fps=" << fpsDisplayed
+                  << " cam=" << (camLabel ? camLabel : "?")
+                  << " dt_ms(min/avg/p95/max)=" << delta_min_ms << "/" << avgMs << "/" << p95Ms << "/" << delta_max_ms
+                  << " out_[14,19]=" << out_of_band_frames
+                  << " substeps(0/1/2/3+)=" << substep_hist[0] << "/" << substep_hist[1] << "/" << substep_hist[2] << "/" << substep_hist[3];
+
+        if (sim_frames > 0) {
+            std::cout << std::setprecision(3)
+                      << " alpha(min/max/maxJump)=" << alpha_min << "/" << alpha_max << "/" << max_alpha_jump;
+        } else {
+            std::cout << " alpha=paused";
+        }
+
+        if (timed_render_frames > 0) {
+            const double invN = 1.0 / static_cast<double>(timed_render_frames);
+            std::cout << std::setprecision(2)
+                      << " | vk_ms(avg/max) waitFence=" << (wait_fence_sum * invN) << "/" << wait_fence_max
+                      << " acq=" << (acquire_sum * invN) << "/" << acquire_max
+                      << " waitImg=" << (wait_image_sum * invN) << "/" << wait_image_max
+                      << " rec=" << (record_sum * invN) << "/" << record_max
+                      << " sub=" << (submit_sum * invN) << "/" << submit_max
+                      << " pres=" << (present_sum * invN) << "/" << present_max;
+        }
+        std::cout << '\n';
+        reset();
+    }
+};
 
 struct UploadedPrimitive {
     offroad::renderer::VulkanBuffer vertex_buffer;
@@ -1247,6 +1406,7 @@ int main(int argc, char** argv) {
 
     std::optional<offroad::renderer::VulkanDevice> logicalDevice;
     ScopedSceneDescriptors sceneDescriptors;
+    ScopedSceneDescriptors waterDescriptors;
     std::optional<offroad::renderer::VulkanSwapchain> swapchain;
     std::optional<offroad::renderer::VulkanSwapchainImageViews> swapchainImageViews;
     std::optional<offroad::renderer::VulkanFrameSync> frameSync;
@@ -1266,6 +1426,14 @@ int main(int argc, char** argv) {
     std::vector<offroad::renderer::VulkanBuffer> smokeVertexBuffers;
     std::optional<offroad::renderer::VulkanGrassPipeline> grassPipeline;
     std::optional<offroad::renderer::VulkanGrassDeformMask> grassDeformMask;
+    std::optional<offroad::renderer::VulkanWaterSim> waterSim;
+    std::optional<offroad::renderer::VulkanWaterPipeline> waterPipeline;
+    std::vector<VkDescriptorSet> waterDescriptorSets;
+    std::optional<offroad::renderer::VulkanBuffer> waterVertexBuffer;
+    std::optional<offroad::renderer::VulkanBuffer> waterIndexBuffer;
+    std::uint32_t waterIndexCount = 0;
+    offroad::world::WaterLagoonConfig waterLagoonConfig{};
+    double waterVisualTimeSec = 0.0;
     std::optional<offroad::renderer::VulkanBuffer> grassVertexBuffer;
     std::optional<offroad::renderer::VulkanBuffer> grassIndexBuffer;
     std::optional<offroad::renderer::VulkanBuffer> grassInstanceBuffer;
@@ -1296,6 +1464,10 @@ int main(int argc, char** argv) {
     const auto grassWheelFragShaderPath = resolveShaderPath("grass_wheel_dir.frag.spv");
     const auto grassBodyVertShaderPath = resolveShaderPath("grass_body_deform.vert.spv");
     const auto grassBodyFragShaderPath = resolveShaderPath("grass_body_deform.frag.spv");
+    const auto waterSimVertShaderPath = resolveShaderPath("water_sim.vert.spv");
+    const auto waterSimFragShaderPath = resolveShaderPath("water_sim.frag.spv");
+    const auto waterVertShaderPath = resolveShaderPath("water.vert.spv");
+    const auto waterFragShaderPath = resolveShaderPath("water.frag.spv");
     const auto trackMaskVertShaderPath = resolveShaderPath("track_mask.vert.spv");
     const auto trackMaskFragShaderPath = resolveShaderPath("track_mask.frag.spv");
     std::size_t selectedDeviceIndex = 0;
@@ -1797,6 +1969,99 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        std::string waterSimError;
+        waterSim = offroad::renderer::VulkanWaterSim::createFromFiles(
+            *logicalDevice,
+            waterSimVertShaderPath,
+            waterSimFragShaderPath,
+            offroad::renderer::makeWaterSimConfig(waterLagoonConfig),
+            waterSimError
+        );
+        if (!waterSim) {
+            std::cerr << "Error creating water sim: " << waterSimError << '\n';
+            return 1;
+        }
+
+        waterDescriptors.device = logicalDevice->handle();
+        std::array<VkDescriptorSetLayoutBinding, 3> waterBindings{};
+        waterBindings[0].binding = 0;
+        waterBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        waterBindings[0].descriptorCount = 1;
+        waterBindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        waterBindings[1].binding = 1;
+        waterBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        waterBindings[1].descriptorCount = 1;
+        waterBindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+
+        waterBindings[2].binding = 2;
+        waterBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        waterBindings[2].descriptorCount = 1;
+        waterBindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        VkDescriptorSetLayoutCreateInfo waterDslInfo{};
+        waterDslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        waterDslInfo.bindingCount = static_cast<std::uint32_t>(waterBindings.size());
+        waterDslInfo.pBindings = waterBindings.data();
+        if (vkCreateDescriptorSetLayout(logicalDevice->handle(), &waterDslInfo, nullptr, &waterDescriptors.layout) != VK_SUCCESS) {
+            std::cerr << "Error: vkCreateDescriptorSetLayout failed for water.\n";
+            return 1;
+        }
+
+        std::array<VkDescriptorPoolSize, 2> waterPoolSizes{};
+        waterPoolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight * 2};
+        waterPoolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight};
+
+        VkDescriptorPoolCreateInfo waterPoolInfo{};
+        waterPoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        waterPoolInfo.maxSets = framesInFlight;
+        waterPoolInfo.poolSizeCount = static_cast<std::uint32_t>(waterPoolSizes.size());
+        waterPoolInfo.pPoolSizes = waterPoolSizes.data();
+        if (vkCreateDescriptorPool(logicalDevice->handle(), &waterPoolInfo, nullptr, &waterDescriptors.pool) != VK_SUCCESS) {
+            std::cerr << "Error: vkCreateDescriptorPool failed for water.\n";
+            return 1;
+        }
+
+        std::vector<VkDescriptorSetLayout> waterSetLayouts(framesInFlight, waterDescriptors.layout);
+        VkDescriptorSetAllocateInfo waterAllocInfo{};
+        waterAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        waterAllocInfo.descriptorPool = waterDescriptors.pool;
+        waterAllocInfo.descriptorSetCount = framesInFlight;
+        waterAllocInfo.pSetLayouts = waterSetLayouts.data();
+        waterDescriptorSets.resize(framesInFlight, VK_NULL_HANDLE);
+        if (vkAllocateDescriptorSets(logicalDevice->handle(), &waterAllocInfo, waterDescriptorSets.data()) != VK_SUCCESS) {
+            std::cerr << "Error: vkAllocateDescriptorSets failed for water.\n";
+            return 1;
+        }
+
+        for (std::uint32_t i = 0; i < framesInFlight; ++i) {
+            VkDescriptorImageInfo shadowImgInfo{shadowMap->sampler(), shadowMap->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorBufferInfo uboInfo{sceneUniformBuffers[i].handle(), 0, sizeof(offroad::renderer::SceneUniforms)};
+            VkDescriptorImageInfo waveImgInfo{waterSim->waveSampler(), waterSim->waveImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+            std::array<VkWriteDescriptorSet, 3> wWrites{};
+            wWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, waterDescriptorSets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shadowImgInfo, nullptr, nullptr};
+            wWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, waterDescriptorSets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+            wWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, waterDescriptorSets[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr};
+            vkUpdateDescriptorSets(logicalDevice->handle(), static_cast<std::uint32_t>(wWrites.size()), wWrites.data(), 0, nullptr);
+        }
+
+        offroad::renderer::WaterPipelineConfig waterConfig;
+        waterConfig.color_format = swapchain->imageFormat();
+        waterConfig.depth_format = depthImage->format();
+        waterConfig.descriptor_set_layout = waterDescriptors.layout;
+        waterPipeline = offroad::renderer::VulkanWaterPipeline::createFromFiles(
+            logicalDevice->handle(),
+            waterVertShaderPath,
+            waterFragShaderPath,
+            waterConfig,
+            pipelineError
+        );
+        if (!waterPipeline) {
+            std::cerr << "Error creating water pipeline: " << pipelineError << '\n';
+            return 1;
+        }
+
         const VkDeviceSize smokeBufferBytes = static_cast<VkDeviceSize>(
             offroad::renderer::VulkanSmokePipeline::kMaxSmokeVertices *
             sizeof(offroad::renderer::SmokeVertex)
@@ -1932,6 +2197,41 @@ int main(int argc, char** argv) {
                   << terrainMesh->vertices.size() << " vertices, "
                   << terrainMesh->indices.size() << " indices) as 1 mesh.\n";
 
+        waterLagoonConfig = terrainData->config.lagoon;
+        if (waterLagoonConfig.enabled) {
+            std::string waterMeshError;
+            const auto waterMesh = offroad::world::buildWaterMesh(*terrainData, waterLagoonConfig, 128, waterMeshError);
+            if (!waterMesh) {
+                std::cerr << "Error building water mesh: " << waterMeshError << '\n';
+                return 1;
+            }
+            const auto wVbBytes = std::as_bytes(std::span<const offroad::world::WaterVertex>(waterMesh->vertices));
+            auto wVbRes = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+                *logicalDevice,
+                *commandPool,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(wVbBytes.data()), wVbBytes.size())
+            );
+            if (wVbRes.status != offroad::renderer::BufferUploadStatus::Succeeded || !wVbRes.buffer) {
+                std::cerr << "Error uploading water vertex buffer: " << wVbRes.error << '\n';
+                return 1;
+            }
+            const auto wIbBytes = std::as_bytes(std::span<const std::uint32_t>(waterMesh->indices));
+            auto wIbRes = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
+                *logicalDevice,
+                *commandPool,
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(wIbBytes.data()), wIbBytes.size())
+            );
+            if (wIbRes.status != offroad::renderer::BufferUploadStatus::Succeeded || !wIbRes.buffer) {
+                std::cerr << "Error uploading water index buffer: " << wIbRes.error << '\n';
+                return 1;
+            }
+            waterVertexBuffer = std::move(*wVbRes.buffer);
+            waterIndexBuffer = std::move(*wIbRes.buffer);
+            waterIndexCount = static_cast<std::uint32_t>(waterMesh->indices.size());
+        }
+
         const auto vehicleAssetPath = resolveDefaultVehicleAssetPath();
         std::string vehicleAssetError;
         auto loadedVehicleAsset = offroad::assets::loadAssetFromFile(
@@ -2011,6 +2311,16 @@ int main(int argc, char** argv) {
         }
         vehicle->updateWorldTransforms();
         physicsWorld->setTireTrackSystem(&tireTrackSystem);
+        if (waterLagoonConfig.enabled) {
+            offroad::physics::WaterPhysicsConfig wpCfg{};
+            wpCfg.enabled = true;
+            wpCfg.water_level_y = waterLagoonConfig.water_level_y;
+            wpCfg.world_min_x = waterLagoonConfig.world_min_x;
+            wpCfg.world_min_z = waterLagoonConfig.world_min_z;
+            wpCfg.world_size_x = waterLagoonConfig.world_size_x;
+            wpCfg.world_size_z = waterLagoonConfig.world_size_z;
+            physicsWorld->setWaterPhysicsConfig(wpCfg);
+        }
 
         {
             offroad::audio::AudioSystemConfig audioConfig{};
@@ -2277,6 +2587,7 @@ int main(int argc, char** argv) {
             doubleSidedMeshPipeline.reset();
             overlayPipeline.reset();
             grassPipeline.reset();
+            waterPipeline.reset();
 
             offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
             pipelineConfig.color_format = swapchain->imageFormat();
@@ -2337,6 +2648,22 @@ int main(int argc, char** argv) {
                 pipelineError
             );
             if (!grassPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            offroad::renderer::WaterPipelineConfig waterConfig;
+            waterConfig.color_format = swapchain->imageFormat();
+            waterConfig.depth_format = depthImage->format();
+            waterConfig.descriptor_set_layout = waterDescriptors.layout;
+            waterPipeline = offroad::renderer::VulkanWaterPipeline::createFromFiles(
+                logicalDevice->handle(),
+                waterVertShaderPath,
+                waterFragShaderPath,
+                waterConfig,
+                pipelineError
+            );
+            if (!waterPipeline) {
                 std::cerr << "Error: " << pipelineError << '\n';
                 return false;
             }
@@ -2581,6 +2908,14 @@ int main(int argc, char** argv) {
     );
     bool loggedInitialVehicleDraws = false;
     std::uint32_t tracedFrames = 0;
+    bool framePacingDiagEnabled = cli.frame_pacing_diag;
+    FramePacingTracker framePacingTracker{};
+    frameExecutor->setTimingEnabled(framePacingDiagEnabled);
+    if (framePacingDiagEnabled) {
+        std::cout << "[FramePacing] diagnostics ENABLED (press F8 to toggle)\n";
+    }
+    std::vector<offroad::renderer::StaticMeshDrawCommand> drawCommands;
+    drawCommands.reserve(uploadedPrimitives.size());
 
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
     while (!window->shouldClose()) {
@@ -2610,6 +2945,14 @@ int main(int argc, char** argv) {
         if (window->consumeCameraModeToggleRequested()) {
             camera.toggleMode();
         }
+        if (window->consumeFramePacingDiagToggleRequested()) {
+            framePacingDiagEnabled = !framePacingDiagEnabled;
+            framePacingTracker.reset();
+            frameExecutor->setTimingEnabled(framePacingDiagEnabled);
+            std::cout << "[FramePacing] diagnostics "
+                      << (framePacingDiagEnabled ? "ENABLED" : "DISABLED")
+                      << " (press F8 to toggle)\n";
+        }
         if (window->consumeHandbrakeToggleRequested() && physicsWorld) {
             if (!physicsWorld->hasStartedSimulation()) {
                 physicsWorld->setPaused(false);
@@ -2630,6 +2973,10 @@ int main(int argc, char** argv) {
             if (grassDeformMask) {
                 grassDeformMask->requestClear();
             }
+            if (waterSim) {
+                waterSim->requestClear();
+            }
+            waterVisualTimeSec = 0.0;
             exhaustSmokeSystem.reset();
             camera.reset();
             showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
@@ -2648,6 +2995,16 @@ int main(int argc, char** argv) {
                 }
                 vehicle->updateWorldTransforms();
         physicsWorld->setTireTrackSystem(&tireTrackSystem);
+        if (waterLagoonConfig.enabled) {
+            offroad::physics::WaterPhysicsConfig wpCfg{};
+            wpCfg.enabled = true;
+            wpCfg.water_level_y = waterLagoonConfig.water_level_y;
+            wpCfg.world_min_x = waterLagoonConfig.world_min_x;
+            wpCfg.world_min_z = waterLagoonConfig.world_min_z;
+            wpCfg.world_size_x = waterLagoonConfig.world_size_x;
+            wpCfg.world_size_z = waterLagoonConfig.world_size_z;
+            physicsWorld->setWaterPhysicsConfig(wpCfg);
+        }
             }
             sceneReset = true;
         }
@@ -2752,6 +3109,9 @@ int main(int argc, char** argv) {
             }
         }
 
+        bool simSteppedThisFrame = false;
+        std::uint32_t substepsThisFrame = 0;
+        float interpAlphaThisFrame = 1.0f;
         if (physicsWorld && !physicsWorld->isPaused()) {
             physicsWorld->setSteeringTarget(steeringTarget);
             physicsWorld->setDriveTarget(driveTarget);
@@ -2760,6 +3120,9 @@ int main(int argc, char** argv) {
                 std::cerr << "Physics simulation step failed.\n";
                 return 1;
             }
+            simSteppedThisFrame = true;
+            substepsThisFrame = stepRes.substeps_executed;
+            interpAlphaThisFrame = physicsWorld->interpolationAlpha();
         }
 
         if (physicsWorld) {
@@ -2814,7 +3177,6 @@ int main(int argc, char** argv) {
                 }
             }
             vehicle->updateWorldTransforms();
-        physicsWorld->setTireTrackSystem(&tireTrackSystem);
         }
 
         {
@@ -2872,8 +3234,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::vector<offroad::renderer::StaticMeshDrawCommand> drawCommands;
-        drawCommands.reserve(uploadedPrimitives.size());
+        drawCommands.clear();
         for (const auto& prim : uploadedPrimitives) {
             const auto& modelMatrix = (prim.vehicle_node_index.has_value() && vehicle)
                 ? vehicle->nodeWorldMatrix(*prim.vehicle_node_index)
@@ -3115,6 +3476,67 @@ int main(int argc, char** argv) {
             grassDrawData.push_constants.wind_params[1] = ws.gust_strength_mps;
         }
 
+        offroad::renderer::WaterDrawData waterDrawData{};
+        if (waterLagoonConfig.enabled && waterSim && waterPipeline && waterVertexBuffer && waterIndexBuffer && waterIndexCount > 0) {
+            const bool simPaused = !physicsWorld || physicsWorld->isPaused();
+            if (!simPaused) {
+                waterVisualTimeSec += static_cast<double>(std::clamp(deltaSeconds, 0.0f, 0.10f));
+            }
+            offroad::renderer::WaterSimInput waterIn{};
+            if (physicsWorld) {
+                const auto wsSample = physicsWorld->waterInteractionSample();
+                waterIn.valid = wsSample.valid;
+                if (wsSample.valid) {
+                    const auto interpChassis = physicsWorld->interpolatedChassisPosition();
+                    waterIn.chassis_center_xz = {interpChassis[0], interpChassis[2]};
+                    waterIn.chassis_submersion = wsSample.chassis_submersion;
+                    waterIn.chassis_speed_mps = wsSample.chassis_speed_mps;
+                    for (std::size_t wi = 0; wi < 4; ++wi) {
+                        const auto wMat = physicsWorld->interpolatedWheelWorldMatrix(wi);
+                        waterIn.wheels[wi].pos_xz = {wMat[12], wMat[14]};
+                        waterIn.wheels[wi].submersion = wsSample.wheels[wi].submersion;
+                        waterIn.wheels[wi].speed_mps = wsSample.wheels[wi].speed_mps;
+                    }
+                }
+            }
+            waterSim->setInteractionInput(waterIn);
+
+            VkDescriptorImageInfo waveImgInfo{
+                waterSim->waveSampler(),
+                waterSim->previewNextWaveImageView(deltaSeconds, simPaused),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            };
+            VkWriteDescriptorSet waveWrite{
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                waterDescriptorSets[frameIdx], 2, 0, 1,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr
+            };
+            vkUpdateDescriptorSets(logicalDevice->handle(), 1, &waveWrite, 0, nullptr);
+
+            waterDrawData.pipeline = waterPipeline->handle();
+            waterDrawData.pipeline_layout = waterPipeline->layout();
+            waterDrawData.descriptor_set = waterDescriptorSets[frameIdx];
+            waterDrawData.vertex_buffer = waterVertexBuffer->handle();
+            waterDrawData.index_buffer = waterIndexBuffer->handle();
+            waterDrawData.index_count = waterIndexCount;
+            waterDrawData.sim_delta_seconds = deltaSeconds;
+            waterDrawData.sim_paused = simPaused;
+            waterDrawData.push_constants.water_params[0] = waterLagoonConfig.water_level_y;
+            waterDrawData.push_constants.water_params[1] = waterLagoonConfig.world_min_x;
+            waterDrawData.push_constants.water_params[2] = waterLagoonConfig.world_min_z;
+            waterDrawData.push_constants.water_params[3] = 1.0f / std::max(1.0e-3f, waterLagoonConfig.world_size_x);
+            waterDrawData.push_constants.domain_and_time[0] = 1.0f / std::max(1.0e-3f, waterLagoonConfig.world_size_z);
+            waterDrawData.push_constants.domain_and_time[1] = static_cast<float>(waterVisualTimeSec);
+            waterDrawData.push_constants.domain_and_time[2] = 1.0f;
+            const auto camPos = camera.position();
+            waterDrawData.push_constants.camera_pos[0] = camPos[0];
+            waterDrawData.push_constants.camera_pos[1] = camPos[1];
+            waterDrawData.push_constants.camera_pos[2] = camPos[2];
+            waterDrawData.push_constants.sun_dir[0] = sunDir[0];
+            waterDrawData.push_constants.sun_dir[1] = sunDir[1];
+            waterDrawData.push_constants.sun_dir[2] = sunDir[2];
+        }
+
         std::string frameError;
         const std::uint32_t frameIdxBefore = frameSync->currentFrameIndex();
         const auto status = frameExecutor->renderFrame(
@@ -3131,7 +3553,9 @@ int main(int argc, char** argv) {
             trackMask ? &*trackMask : nullptr,
             &smokeDrawData,
             grassDrawData.pipeline != VK_NULL_HANDLE ? &grassDrawData : nullptr,
-            grassDeformMask ? &*grassDeformMask : nullptr
+            grassDeformMask ? &*grassDeformMask : nullptr,
+            waterDrawData.pipeline != VK_NULL_HANDLE ? &waterDrawData : nullptr,
+            waterSim ? &*waterSim : nullptr
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore
@@ -3143,9 +3567,29 @@ int main(int argc, char** argv) {
         switch (status) {
             case offroad::renderer::FrameStatus::Rendered:
                 fpsCounter.recordFrame(std::chrono::steady_clock::now());
+                if (framePacingDiagEnabled) {
+                    framePacingTracker.recordLoopSample(
+                        static_cast<double>(deltaSeconds),
+                        simSteppedThisFrame,
+                        substepsThisFrame,
+                        interpAlphaThisFrame
+                    );
+                    framePacingTracker.recordRenderTimings(frameExecutor->lastFrameTimings());
+                    framePacingTracker.maybeFlushAndPrint(fpsCounter.fps(), camera.modeLabel());
+                }
                 break;
             case offroad::renderer::FrameStatus::SwapchainSuboptimal:
                 fpsCounter.recordFrame(std::chrono::steady_clock::now());
+                if (framePacingDiagEnabled) {
+                    framePacingTracker.recordLoopSample(
+                        static_cast<double>(deltaSeconds),
+                        simSteppedThisFrame,
+                        substepsThisFrame,
+                        interpAlphaThisFrame
+                    );
+                    framePacingTracker.recordRenderTimings(frameExecutor->lastFrameTimings());
+                    framePacingTracker.maybeFlushAndPrint(fpsCounter.fps(), camera.modeLabel());
+                }
                 recreatePending = true;
                 break;
             case offroad::renderer::FrameStatus::SwapchainOutOfDate:

@@ -275,11 +275,17 @@ struct PhysicsWorld::Impl {
 
     bool runtime_acquired = false;
     offroad::world::TireTrackSystem* tire_track_system = nullptr;
+    std::optional<offroad::world::TerrainData> terrain_data;
+    ChassisBodyConfig chassis_config{};
+    std::array<float, 4> wheel_radii{0.389f, 0.389f, 0.389f, 0.389f};
+    WaterPhysicsConfig water_config{};
+    WaterInteractionSample water_interaction{};
 
     void destroyVehicleAndChassis() noexcept {
         if (tire_track_system) {
             tire_track_system->reset();
         }
+        water_interaction = WaterInteractionSample{};
         prev_wheel_lengths.fill(0.0f);
         last_wheel_velocities.fill(0.0f);
         last_wheel_forces.fill(0.0f);
@@ -461,6 +467,7 @@ bool PhysicsWorld::createTerrainCollider(
     }
 
     impl_->terrain_body_id = terrainBody->GetID();
+    impl_->terrain_data = terrain;
     bodyInterface.AddBody(impl_->terrain_body_id, JPH::EActivation::DontActivate);
     impl_->physics_system->OptimizeBroadPhase();
 
@@ -527,6 +534,7 @@ bool PhysicsWorld::createChassisBody(
     }
 
     impl_->chassis_body_id = chassisBody->GetID();
+    impl_->chassis_config = config;
     bodyInterface.AddBody(impl_->chassis_body_id, JPH::EActivation::Activate);
     impl_->physics_system->OptimizeBroadPhase();
 
@@ -743,6 +751,10 @@ bool PhysicsWorld::createSuspendedVehicle(
     impl_->rolling_resistance_coeff = config.rolling_resistance_coeff;
     impl_->rolling_resistance_blend_speed_mps = config.rolling_resistance_blend_speed_mps;
     impl_->chassis_mass_kg = config.chassis.mass_kg;
+    impl_->chassis_config = config.chassis;
+    for (std::size_t i = 0; i < 4; ++i) {
+        impl_->wheel_radii[i] = config.wheels[i].radius;
+    }
     impl_->has_started_simulation = false;
     impl_->placement_mode_active = impl_->paused;
     impl_->initial_vehicle_config = config;
@@ -969,6 +981,184 @@ bool PhysicsWorld::stepFixed(float dt) {
         const JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
         impl_->prev_chassis_vel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
         impl_->has_prev_chassis_vel = true;
+    }
+
+    if (impl_->water_config.enabled && !impl_->chassis_body_id.IsInvalid()) {
+        const WaterPhysicsConfig& wc = impl_->water_config;
+        const bool validWaterCfg =
+            std::isfinite(wc.water_level_y) &&
+            std::isfinite(wc.world_min_x) && std::isfinite(wc.world_min_z) &&
+            std::isfinite(wc.world_size_x) && std::isfinite(wc.world_size_z) &&
+            wc.world_size_x > 0.0f && wc.world_size_z > 0.0f &&
+            std::isfinite(wc.max_buoyancy_weight_fraction) && wc.max_buoyancy_weight_fraction >= 0.0f &&
+            std::isfinite(wc.buoyancy_scale) && wc.buoyancy_scale >= 0.0f &&
+            std::isfinite(wc.linear_drag) && wc.linear_drag >= 0.0f &&
+            std::isfinite(wc.quadratic_drag) && wc.quadratic_drag >= 0.0f &&
+            std::isfinite(wc.angular_drag) && wc.angular_drag >= 0.0f &&
+            std::isfinite(wc.wheel_drag) && wc.wheel_drag >= 0.0f &&
+            std::isfinite(wc.max_buoyancy_accel) && wc.max_buoyancy_accel > 0.0f;
+
+        if (validWaterCfg) {
+            JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+            JPH::RVec3 rootPos = JPH::RVec3::sZero();
+            JPH::Quat rootRot = JPH::Quat::sIdentity();
+            bodyInterface.GetPositionAndRotation(impl_->chassis_body_id, rootPos, rootRot);
+            rootRot = rootRot.Normalized();
+
+            const JPH::Vec3 chassisVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+            const JPH::Vec3 chassisOmega = bodyInterface.GetAngularVelocity(impl_->chassis_body_id);
+
+            auto inWaterDomain = [&](float x, float z) noexcept -> bool {
+                if (x < wc.world_min_x || x > wc.world_min_x + wc.world_size_x ||
+                    z < wc.world_min_z || z > wc.world_min_z + wc.world_size_z) {
+                    return false;
+                }
+                if (impl_->terrain_data) {
+                    const float bedY = impl_->terrain_data->sampleHeight(x, z);
+                    if (!std::isfinite(bedY) || wc.water_level_y <= bedY) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            const float hx = impl_->chassis_config.half_extents[0];
+            const float hy = impl_->chassis_config.half_extents[1];
+            const float hz = impl_->chassis_config.half_extents[2];
+            const float cellHalfX = hx / 3.0f;
+            const float cellHalfY = hy / 2.0f;
+            const float cellHalfZ = hz / 3.0f;
+            const float cellMass = impl_->chassis_mass_kg / 18.0f;
+            const float maxCellBuoyancyForce = cellMass * wc.max_buoyancy_accel;
+            constexpr float kGravity = 9.81f;
+            const float vehicleWeightN = impl_->chassis_mass_kg * kGravity;
+            const float maxTotalBuoyancyN =
+                vehicleWeightN * std::clamp(wc.max_buoyancy_weight_fraction, 0.0f, 1.0f) * wc.buoyancy_scale;
+            const float chassisCellMaxBuoyancyN = (maxTotalBuoyancyN * 0.78f) / 18.0f;
+            const float wheelMaxBuoyancyN = (maxTotalBuoyancyN * 0.22f) / 4.0f;
+            float totalBuoyancyForceN = 0.0f;
+
+            float subSum = 0.0f;
+            for (int ix = 0; ix < 3; ++ix) {
+                for (int iy = 0; iy < 2; ++iy) {
+                    for (int iz = 0; iz < 3; ++iz) {
+                        const JPH::Vec3 localPt(
+                            static_cast<float>(ix - 1) * (2.0f * cellHalfX),
+                            impl_->chassis_config.center_offset_y + (static_cast<float>(iy) - 0.5f) * hy,
+                            static_cast<float>(iz - 1) * (2.0f * cellHalfZ)
+                        );
+                        const JPH::RVec3 worldPt = rootPos + JPH::RVec3(rootRot * localPt);
+                        const float px = static_cast<float>(worldPt.GetX());
+                        const float py = static_cast<float>(worldPt.GetY());
+                        const float pz = static_cast<float>(worldPt.GetZ());
+                        if (!inWaterDomain(px, pz)) {
+                            continue;
+                        }
+                        const float sub = std::clamp(
+                            (wc.water_level_y - (py - cellHalfY)) / (2.0f * cellHalfY),
+                            0.0f,
+                            1.0f
+                        );
+                        if (sub <= 0.0f) {
+                            continue;
+                        }
+                        subSum += sub;
+
+                        const float buoyMag = std::min(
+                            chassisCellMaxBuoyancyN * sub,
+                            maxCellBuoyancyForce
+                        );
+                        totalBuoyancyForceN += buoyMag;
+                        const JPH::Vec3 ptVel = bodyInterface.GetPointVelocity(impl_->chassis_body_id, worldPt);
+                        const float ptSpeed = ptVel.Length();
+                        JPH::Vec3 dragForce = JPH::Vec3::sZero();
+                        if (ptSpeed > 1.0e-4f && std::isfinite(ptSpeed)) {
+                            const float rawDrag = sub * ((wc.linear_drag / 18.0f) + (wc.quadratic_drag / 18.0f) * ptSpeed);
+                            const float maxAntiRev = (0.85f * cellMass * ptSpeed) / dt;
+                            const float clampedDrag = std::min(rawDrag * ptSpeed, maxAntiRev);
+                            dragForce = ptVel * (-clampedDrag / ptSpeed);
+                        }
+
+                        const JPH::Vec3 totalCellForce = JPH::Vec3(0.0f, buoyMag, 0.0f) + dragForce;
+                        bodyInterface.AddForce(
+                            impl_->chassis_body_id,
+                            totalCellForce,
+                            worldPt,
+                            JPH::EActivation::DontActivate
+                        );
+                    }
+                }
+            }
+
+            const float avgSub = subSum / 18.0f;
+            if (avgSub > 0.0f) {
+                const JPH::Vec3 angDragTorque = chassisOmega * (-wc.angular_drag * avgSub);
+                bodyInterface.AddTorque(
+                    impl_->chassis_body_id,
+                    angDragTorque,
+                    JPH::EActivation::DontActivate
+                );
+            }
+
+            WaterInteractionSample sample{};
+            sample.valid = true;
+            sample.chassis_center_xz = {
+                static_cast<float>(rootPos.GetX()),
+                static_cast<float>(rootPos.GetZ())
+            };
+            sample.chassis_submersion = avgSub;
+            sample.chassis_speed_mps = std::isfinite(chassisVel.Length()) ? chassisVel.Length() : 0.0f;
+
+            if (impl_->vehicle_constraint) {
+                const auto& wheels = impl_->vehicle_constraint->GetWheels();
+                const float wheelMassShare = impl_->chassis_mass_kg / 4.0f;
+                for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+                    const JPH::RMat44 wMat = impl_->vehicle_constraint->GetWheelWorldTransform(
+                        static_cast<JPH::uint>(wi),
+                        JPH::Vec3(1.0f, 0.0f, 0.0f),
+                        JPH::Vec3(0.0f, 1.0f, 0.0f)
+                    );
+                    const JPH::RVec3 wPos = wMat.GetTranslation();
+                    const float wx = static_cast<float>(wPos.GetX());
+                    const float wy = static_cast<float>(wPos.GetY());
+                    const float wz = static_cast<float>(wPos.GetZ());
+                    const float radius = impl_->wheel_radii[wi];
+
+                    sample.wheels[wi].world_pos = {wx, wy, wz};
+                    if (inWaterDomain(wx, wz) && radius > 0.0f) {
+                        const float subW = std::clamp(
+                            (wc.water_level_y - (wy - radius)) / (2.0f * radius),
+                            0.0f,
+                            1.0f
+                        );
+                        sample.wheels[wi].submersion = subW;
+                        const JPH::Vec3 wVel = bodyInterface.GetPointVelocity(impl_->chassis_body_id, wPos);
+                        const float wSpeed = wVel.Length();
+                        sample.wheels[wi].velocity_xz = {wVel.GetX(), wVel.GetZ()};
+                        sample.wheels[wi].speed_mps = std::hypot(wVel.GetX(), wVel.GetZ());
+                        if (subW > 0.0f) {
+                            const float wheelBuoyMag = wheelMaxBuoyancyN * subW;
+                            totalBuoyancyForceN += wheelBuoyMag;
+                            JPH::Vec3 fWheel(0.0f, wheelBuoyMag, 0.0f);
+                            if (wSpeed > 1.0e-4f && std::isfinite(wSpeed)) {
+                                const float rawWheelDrag = subW * wc.wheel_drag * (1.0f + 0.5f * wSpeed);
+                                const float maxWheelAntiRev = (0.85f * wheelMassShare * wSpeed) / dt;
+                                const float clampedWheelDrag = std::min(rawWheelDrag * wSpeed, maxWheelAntiRev);
+                                fWheel += wVel * (-clampedWheelDrag / wSpeed);
+                            }
+                            bodyInterface.AddForce(
+                                impl_->chassis_body_id,
+                                fWheel,
+                                wPos,
+                                JPH::EActivation::DontActivate
+                            );
+                        }
+                    }
+                }
+            }
+            sample.total_buoyancy_force_n = totalBuoyancyForceN;
+            impl_->water_interaction = sample;
+        }
     }
 
     constexpr int cCollisionSteps = 1;
@@ -1613,6 +1803,21 @@ void PhysicsWorld::setTireTrackSystem(offroad::world::TireTrackSystem* trackSyst
     if (impl_) {
         impl_->tire_track_system = trackSystem;
     }
+}
+
+void PhysicsWorld::setWaterPhysicsConfig(const WaterPhysicsConfig& config) noexcept {
+    if (impl_) {
+        impl_->water_config = config;
+    }
+}
+
+const WaterPhysicsConfig& PhysicsWorld::waterPhysicsConfig() const noexcept {
+    static const WaterPhysicsConfig kDefault{};
+    return impl_ ? impl_->water_config : kDefault;
+}
+
+WaterInteractionSample PhysicsWorld::waterInteractionSample() const noexcept {
+    return impl_ ? impl_->water_interaction : WaterInteractionSample{};
 }
 
 std::array<offroad::world::WheelContactSample, 4> PhysicsWorld::wheelContactSamples() const noexcept {

@@ -6,6 +6,7 @@
 #include "renderer/VulkanOverlayPipeline.hpp"
 #include "renderer/VulkanShadowPipeline.hpp"
 #include "renderer/VulkanSmokePipeline.hpp"
+#include "renderer/VulkanWaterPipeline.hpp"
 #include "world/GrassSystem.hpp"
 
 #include <vulkan/vulkan.h>
@@ -26,6 +27,7 @@ class VulkanSwapchain;
 class VulkanSwapchainImageViews;
 class VulkanTrackMask;
 class VulkanGrassDeformMask;
+class VulkanWaterSim;
 
 struct StaticMeshDrawCommand {
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
@@ -79,12 +81,34 @@ struct GrassDrawData {
     GrassPushConstants push_constants{};
 };
 
+struct WaterDrawData {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    VkBuffer vertex_buffer = VK_NULL_HANDLE;
+    VkBuffer index_buffer = VK_NULL_HANDLE;
+    std::uint32_t index_count = 0;
+    WaterPushConstants push_constants{};
+    float sim_delta_seconds = 0.0f;
+    bool sim_paused = true;
+};
+
 enum class FrameStatus {
     Rendered,
     SwapchainSuboptimal,
     SwapchainOutOfDate,
     DeviceLost,
     Error
+};
+
+struct FramePhaseTimingsMs {
+    double wait_fence_ms = 0.0;
+    double acquire_image_ms = 0.0;
+    double wait_image_ms = 0.0;
+    double record_commands_ms = 0.0;
+    double queue_submit_ms = 0.0;
+    double queue_present_ms = 0.0;
+    bool valid = false;
 };
 
 struct FrameExecutorOps {
@@ -269,7 +293,9 @@ public:
         VulkanTrackMask* trackMask = nullptr,
         const SmokeDrawData* smoke = nullptr,
         const GrassDrawData* grass = nullptr,
-        VulkanGrassDeformMask* grassDeformMask = nullptr
+        VulkanGrassDeformMask* grassDeformMask = nullptr,
+        const WaterDrawData* water = nullptr,
+        VulkanWaterSim* waterSim = nullptr
     );
 
     [[nodiscard]]
@@ -303,11 +329,21 @@ public:
         VulkanTrackMask* trackMask = nullptr,
         const SmokeDrawData* smoke = nullptr,
         const GrassDrawData* grass = nullptr,
-        VulkanGrassDeformMask* grassDeformMask = nullptr
+        VulkanGrassDeformMask* grassDeformMask = nullptr,
+        const WaterDrawData* water = nullptr,
+        VulkanWaterSim* waterSim = nullptr
     );
 
     [[nodiscard]]
     bool isSessionInvalidated() const noexcept;
+
+    void setTimingEnabled(bool enabled) noexcept;
+
+    [[nodiscard]]
+    bool isTimingEnabled() const noexcept;
+
+    [[nodiscard]]
+    const FramePhaseTimingsMs& lastFrameTimings() const noexcept;
 
 private:
     VulkanFrameExecutor(
@@ -323,6 +359,8 @@ private:
     FrameExecutorOps ops_{};
     bool session_invalidated_ = false;
     bool shadow_initialized_ = false;
+    bool timing_enabled_ = false;
+    FramePhaseTimingsMs last_frame_timings_{};
 };
 
 } // namespace offroad::renderer

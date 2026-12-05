@@ -122,6 +122,38 @@ struct TerrainSlopeEstimate {
     float lateral_deg = 0.0f;
 };
 
+struct WaterPhysicsConfig {
+    bool enabled = false;
+    float water_level_y = -0.25f;
+    float world_min_x = -50.0f;
+    float world_min_z = -12.0f;
+    float world_size_x = 64.0f;
+    float world_size_z = 64.0f;
+    float max_buoyancy_weight_fraction = 0.28f;
+    float buoyancy_scale = 1.0f;
+    float linear_drag = 380.0f;
+    float quadratic_drag = 650.0f;
+    float angular_drag = 1400.0f;
+    float wheel_drag = 220.0f;
+    float max_buoyancy_accel = 25.0f;
+};
+
+struct WaterWheelInteraction {
+    std::array<float, 3> world_pos{0.0f, 0.0f, 0.0f};
+    std::array<float, 2> velocity_xz{0.0f, 0.0f};
+    float submersion = 0.0f;
+    float speed_mps = 0.0f;
+};
+
+struct WaterInteractionSample {
+    bool valid = false;
+    std::array<float, 2> chassis_center_xz{0.0f, 0.0f};
+    float chassis_submersion = 0.0f;
+    float chassis_speed_mps = 0.0f;
+    float total_buoyancy_force_n = 0.0f;
+    std::array<WaterWheelInteraction, 4> wheels{};
+};
+
 struct VehicleTelemetry {
     bool valid = false;
     std::array<WheelTelemetry, 4> wheels{};
@@ -299,6 +331,14 @@ public:
     VehicleTelemetry vehicleTelemetry() const noexcept;
 
     void setTireTrackSystem(offroad::world::TireTrackSystem* trackSystem) noexcept;
+
+    void setWaterPhysicsConfig(const WaterPhysicsConfig& config) noexcept;
+
+    [[nodiscard]]
+    const WaterPhysicsConfig& waterPhysicsConfig() const noexcept;
+
+    [[nodiscard]]
+    WaterInteractionSample waterInteractionSample() const noexcept;
 
     [[nodiscard]]
     std::array<offroad::world::WheelContactSample, 4> wheelContactSamples() const noexcept;

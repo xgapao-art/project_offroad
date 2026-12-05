@@ -20,6 +20,7 @@ struct CliParseResult {
     bool config_only = false;
     bool vehicle_host_visible = false;
     bool verify_buffer_readback = false;
+    bool frame_pacing_diag = false;
     GpuSelectionOverride gpu_override;
     std::optional<std::filesystem::path> asset_path;
     std::string error_message;

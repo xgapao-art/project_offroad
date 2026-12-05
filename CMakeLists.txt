@@ -194,6 +194,8 @@ add_library(project_offroad_world STATIC
     src/world/TerrainMeshBuilder.hpp
     src/world/TireTrackSystem.cpp
     src/world/TireTrackSystem.hpp
+    src/world/WaterMeshBuilder.cpp
+    src/world/WaterMeshBuilder.hpp
     src/world/WindSystem.cpp
     src/world/WindSystem.hpp
 )
@@ -315,6 +317,10 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanSwapchainImageViews.hpp
     src/renderer/VulkanTrackMask.cpp
     src/renderer/VulkanTrackMask.hpp
+    src/renderer/VulkanWaterPipeline.cpp
+    src/renderer/VulkanWaterPipeline.hpp
+    src/renderer/VulkanWaterSim.cpp
+    src/renderer/VulkanWaterSim.hpp
 )
 
 target_include_directories(project_offroad_renderer
@@ -376,6 +382,10 @@ set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_wheel_dir.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_body_deform.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_body_deform.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_sim.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water_sim.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.frag"
 )
 set(PROJECT_OFFROAD_SHADER_OUTPUTS)
 foreach(SHADER_SRC IN LISTS PROJECT_OFFROAD_SHADER_SOURCES)

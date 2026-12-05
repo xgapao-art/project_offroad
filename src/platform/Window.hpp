@@ -85,6 +85,9 @@ public:
     bool consumeHandbrakeToggleRequested() noexcept;
 
     [[nodiscard]]
+    bool consumeFramePacingDiagToggleRequested() noexcept;
+
+    [[nodiscard]]
     bool isFocused() const noexcept;
 
     [[nodiscard]]
@@ -131,6 +134,7 @@ private:
     bool scene_reset_requested_ = false;
     bool camera_mode_toggle_requested_ = false;
     bool handbrake_toggle_requested_ = false;
+    bool frame_pacing_diag_toggle_requested_ = false;
     bool focused_ = true;
     bool mouse_look_active_ = false;
     float mouse_delta_x_ = 0.0f;

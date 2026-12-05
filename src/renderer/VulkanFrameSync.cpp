@@ -256,6 +256,15 @@ bool VulkanFrameSync::resetFrameFence(
         return false;
     }
 
+    // Any swapchain image previously associated with this fence has already finished
+    // (waitForFrame completed before resetFrameFence), so clear stale tracking to
+    // prevent false waitForImageInFlight waits once this fence is reused.
+    for (VkFence& tracked : images_in_flight_) {
+        if (tracked == fence) {
+            tracked = VK_NULL_HANDLE;
+        }
+    }
+
     error.clear();
     return true;
 }

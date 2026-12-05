@@ -8,7 +8,9 @@
 #include "renderer/VulkanSwapchain.hpp"
 #include "renderer/VulkanSwapchainImageViews.hpp"
 #include "renderer/VulkanTrackMask.hpp"
+#include "renderer/VulkanWaterSim.hpp"
 
+#include <chrono>
 #include <limits>
 
 namespace offroad::renderer {
@@ -17,6 +19,13 @@ namespace {
 
 FrameStatus classifyErrorResult(VkResult res) noexcept {
     return (res == VK_ERROR_DEVICE_LOST) ? FrameStatus::DeviceLost : FrameStatus::Error;
+}
+
+double durationMs(
+    std::chrono::steady_clock::time_point start,
+    std::chrono::steady_clock::time_point end
+) noexcept {
+    return std::chrono::duration<double, std::milli>(end - start).count();
 }
 
 } // namespace
@@ -82,6 +91,21 @@ bool VulkanFrameExecutor::isSessionInvalidated() const noexcept {
     return session_invalidated_;
 }
 
+void VulkanFrameExecutor::setTimingEnabled(bool enabled) noexcept {
+    timing_enabled_ = enabled;
+    if (!enabled) {
+        last_frame_timings_ = FramePhaseTimingsMs{};
+    }
+}
+
+bool VulkanFrameExecutor::isTimingEnabled() const noexcept {
+    return timing_enabled_;
+}
+
+const FramePhaseTimingsMs& VulkanFrameExecutor::lastFrameTimings() const noexcept {
+    return last_frame_timings_;
+}
+
 FrameStatus VulkanFrameExecutor::renderFrame(
     const VulkanSwapchain& swapchain,
     const VulkanSwapchainImageViews& imageViews,
@@ -116,7 +140,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     VulkanTrackMask* trackMask,
     const SmokeDrawData* smoke,
     const GrassDrawData* grass,
-    VulkanGrassDeformMask* grassDeformMask
+    VulkanGrassDeformMask* grassDeformMask,
+    const WaterDrawData* water,
+    VulkanWaterSim* waterSim
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -136,7 +162,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         trackMask,
         smoke,
         grass,
-        grassDeformMask
+        grassDeformMask,
+        water,
+        waterSim
     );
 }
 
@@ -184,7 +212,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     VulkanTrackMask* trackMask,
     const SmokeDrawData* smoke,
     const GrassDrawData* grass,
-    VulkanGrassDeformMask* grassDeformMask
+    VulkanGrassDeformMask* grassDeformMask,
+    const WaterDrawData* water,
+    VulkanWaterSim* waterSim
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -288,7 +318,15 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
     }
 
+    last_frame_timings_ = FramePhaseTimingsMs{};
+    const bool collectTimings = timing_enabled_;
+    using Clock = std::chrono::steady_clock;
+
+    const auto tWaitStart = collectTimings ? Clock::now() : Clock::time_point{};
     const FenceWaitStatus frameWait = frameSync.waitForFrame(frameIndex, error);
+    if (collectTimings) {
+        last_frame_timings_.wait_fence_ms = durationMs(tWaitStart, Clock::now());
+    }
     if (frameWait != FenceWaitStatus::Signaled) {
         if (frameWait == FenceWaitStatus::Timeout && error.empty()) {
             error = "Timed out waiting for frame fence.";
@@ -320,6 +358,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
     const VkSemaphore imageAvailableSemaphore = frameSync.imageAvailableSemaphores()[frameIndex];
     std::uint32_t imageIndex = 0;
+    const auto tAcquireStart = collectTimings ? Clock::now() : Clock::time_point{};
     const VkResult acquireRes = ops_.acquire_next_image(
         device_,
         swapchain,
@@ -328,6 +367,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         VK_NULL_HANDLE,
         &imageIndex
     );
+    if (collectTimings) {
+        last_frame_timings_.acquire_image_ms = durationMs(tAcquireStart, Clock::now());
+    }
 
     bool acquireSuboptimal = false;
     if (acquireRes == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -348,7 +390,11 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         return FrameStatus::Error;
     }
 
+    const auto tImageWaitStart = collectTimings ? Clock::now() : Clock::time_point{};
     const FenceWaitStatus imageWait = frameSync.waitForImageInFlight(imageIndex, frameIndex, error);
+    if (collectTimings) {
+        last_frame_timings_.wait_image_ms = durationMs(tImageWaitStart, Clock::now());
+    }
     if (imageWait == FenceWaitStatus::Timeout || imageWait == FenceWaitStatus::Error) {
         if (imageWait == FenceWaitStatus::Timeout && error.empty()) {
             error = "Timed out waiting for image-in-flight fence.";
@@ -356,6 +402,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         return FrameStatus::Error;
     }
 
+    const auto tRecordStart = collectTimings ? Clock::now() : Clock::time_point{};
     if (!commandPool.resetCommandBuffer(frameIndex, error)) {
         return FrameStatus::Error;
     }
@@ -385,6 +432,14 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
     if (grassDeformMask != nullptr) {
         if (!grassDeformMask->recordUpdate(cmd, frameIndex, error)) {
+            return FrameStatus::Error;
+        }
+    }
+
+    if (waterSim != nullptr) {
+        const float simDt = water ? water->sim_delta_seconds : 0.0f;
+        const bool simPaused = water ? water->sim_paused : true;
+        if (!waterSim->recordUpdate(cmd, simDt, simPaused, error)) {
             return FrameStatus::Error;
         }
     }
@@ -719,6 +774,52 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
     }
 
+    if (water != nullptr &&
+        water->pipeline != VK_NULL_HANDLE &&
+        water->pipeline_layout != VK_NULL_HANDLE &&
+        water->vertex_buffer != VK_NULL_HANDLE &&
+        water->index_buffer != VK_NULL_HANDLE &&
+        water->index_count > 0) {
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, water->pipeline);
+        if (water->descriptor_set != VK_NULL_HANDLE) {
+            ops_.cmd_bind_descriptor_sets(
+                cmd,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                water->pipeline_layout,
+                0,
+                1,
+                &water->descriptor_set,
+                0,
+                nullptr
+            );
+        }
+        if (drawBatch == nullptr || drawBatch->commands.empty()) {
+            VkViewport viewport{};
+            viewport.x = 0.0f;
+            viewport.y = 0.0f;
+            viewport.width = static_cast<float>(extent.width);
+            viewport.height = static_cast<float>(extent.height);
+            viewport.minDepth = 0.0f;
+            viewport.maxDepth = 1.0f;
+            ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
+
+            VkRect2D scissor{{0, 0}, extent};
+            ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
+        }
+        const VkDeviceSize zeroOffset = 0;
+        ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &water->vertex_buffer, &zeroOffset);
+        ops_.cmd_bind_index_buffer(cmd, water->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+        ops_.cmd_push_constants(
+            cmd,
+            water->pipeline_layout,
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            0,
+            sizeof(WaterPushConstants),
+            &water->push_constants
+        );
+        ops_.cmd_draw_indexed(cmd, water->index_count, 1, 0, 0, 0);
+    }
+
     if (hasSmokeDraw) {
         ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smoke->pipeline);
 
@@ -827,12 +928,16 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     );
 
     const VkResult endRes = ops_.end_command_buffer(cmd);
+    if (collectTimings) {
+        last_frame_timings_.record_commands_ms = durationMs(tRecordStart, Clock::now());
+    }
     if (endRes != VK_SUCCESS) {
         error = "vkEndCommandBuffer failed (VkResult " +
                 std::to_string(static_cast<int>(endRes)) + ").";
         return classifyErrorResult(endRes);
     }
 
+    const auto tSubmitStart = collectTimings ? Clock::now() : Clock::time_point{};
     if (!frameSync.resetFrameFence(frameIndex, error)) {
         return FrameStatus::Error;
     }
@@ -852,6 +957,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     submitInfo.pSignalSemaphores = &renderFinishedSemaphore;
 
     const VkResult submitRes = ops_.queue_submit(graphics_queue_, 1, &submitInfo, frameFence);
+    if (collectTimings) {
+        last_frame_timings_.queue_submit_ms = durationMs(tSubmitStart, Clock::now());
+    }
     if (submitRes != VK_SUCCESS) {
         session_invalidated_ = true;
         error = "vkQueueSubmit failed after fence reset (VkResult " +
@@ -872,7 +980,12 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     presentInfo.pSwapchains = &swapchain;
     presentInfo.pImageIndices = &imageIndex;
 
+    const auto tPresentStart = collectTimings ? Clock::now() : Clock::time_point{};
     const VkResult presentRes = ops_.queue_present(present_queue_, &presentInfo);
+    if (collectTimings) {
+        last_frame_timings_.queue_present_ms = durationMs(tPresentStart, Clock::now());
+        last_frame_timings_.valid = true;
+    }
 
     frameSync.advanceFrame();
 

@@ -1487,6 +1487,82 @@ void testProgressiveLateralGripAndSlipTracks() {
     CHECK(maxSlipIntensity > 0.25f);
 }
 
+void testWaterBuoyancyAndReset() {
+    std::string error;
+    TerrainConfig cfg{};
+    cfg.sample_count_x = 65;
+    cfg.sample_count_z = 65;
+    cfg.cell_size = 1.0f;
+    cfg.origin_x = -32.0f;
+    cfg.origin_z = -32.0f;
+    TerrainData lagoonPool{};
+    lagoonPool.config = cfg;
+    lagoonPool.heights.resize(static_cast<std::size_t>(cfg.sample_count_x) * cfg.sample_count_z, -1.35f);
+
+    auto worldWet = PhysicsWorld::create(PhysicsConfig{}, error);
+    auto worldDry = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(worldWet.has_value() && worldDry.has_value());
+    CHECK(worldWet->createTerrainCollider(lagoonPool, error));
+    CHECK(worldDry->createTerrainCollider(lagoonPool, error));
+
+    VehicleSuspensionConfig vCfg{};
+    vCfg.chassis.initial_position = {0.0f, -1.30f, 10.0f};
+    CHECK(worldWet->createSuspendedVehicle(vCfg, error));
+    CHECK(worldDry->createSuspendedVehicle(vCfg, error));
+
+    WaterPhysicsConfig wCfg{};
+    wCfg.enabled = true;
+    wCfg.water_level_y = -0.25f; // 1.10 m depth above -1.35 m bed
+    wCfg.world_min_x = -30.0f;
+    wCfg.world_min_z = -30.0f;
+    wCfg.world_size_x = 60.0f;
+    wCfg.world_size_z = 60.0f;
+    worldWet->setWaterPhysicsConfig(wCfg);
+
+    // While paused, no water interaction sample is produced
+    CHECK(!worldWet->waterInteractionSample().valid);
+
+    worldWet->setPaused(false);
+    worldDry->setPaused(false);
+
+    // 1. Settle in 1.10 m deep lagoon: all 4 wheels stay on the bed, chassis does not float
+    for (int i = 0; i < 120; ++i) {
+        CHECK(worldWet->stepFrame(1.0f / 60.0f).step_succeeded);
+        CHECK(worldDry->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+
+    const auto settledSample = worldWet->waterInteractionSample();
+    CHECK(settledSample.valid);
+    CHECK(settledSample.chassis_submersion > 0.05f);
+    CHECK(settledSample.total_buoyancy_force_n > 0.0f);
+    CHECK(settledSample.total_buoyancy_force_n < vCfg.chassis.mass_kg * 9.81f);
+    for (std::size_t w = 0; w < 4; ++w) {
+        CHECK(worldWet->wheelHasContact(w));
+    }
+
+    // 2. Drive forward: hydrodynamic drag slows wet vehicle compared to dry baseline
+    worldWet->setDriveTarget(1.0f);
+    worldDry->setDriveTarget(1.0f);
+    for (int i = 0; i < 120; ++i) {
+        CHECK(worldWet->stepFrame(1.0f / 60.0f).step_succeeded);
+        CHECK(worldDry->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const float wetSpeed = worldWet->vehicleTelemetry().chassis_speed_mps;
+    const float drySpeed = worldDry->vehicleTelemetry().chassis_speed_mps;
+    CHECK(drySpeed > 1.0f);
+    CHECK(wetSpeed < drySpeed - 0.3f);
+    for (std::size_t w = 0; w < 4; ++w) {
+        CHECK(worldWet->wheelHasContact(w));
+    }
+
+    // 3. resetScene() clears water interaction state
+    CHECK(worldWet->resetScene(error));
+    const auto resetSample = worldWet->waterInteractionSample();
+    CHECK(!resetSample.valid);
+    CHECK(resetSample.chassis_submersion == 0.0f);
+    CHECK(resetSample.total_buoyancy_force_n == 0.0f);
+}
+
 } // namespace
 
 int main() {
@@ -1507,6 +1583,7 @@ int main() {
     testFixedStepRenderInterpolation();
     testHighSpeedStepSteeringAndRolloverResistance();
     testProgressiveLateralGripAndSlipTracks();
+    testWaterBuoyancyAndReset();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";
