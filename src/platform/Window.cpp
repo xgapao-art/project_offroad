@@ -372,6 +372,11 @@ void Window::processEvent(const SDL_Event& event) {
                            !SDL_TextInputActive(window_)) {
                     scene_reset_requested_ = true;
                 } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_BACKSPACE &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    vehicle_recover_requested_ = true;
+                } else if (!event.key.repeat &&
                            event.key.scancode == SDL_SCANCODE_C &&
                            (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
                            !SDL_TextInputActive(window_)) {
@@ -465,6 +470,10 @@ bool Window::consumePlacementModeToggleRequested() noexcept {
 
 bool Window::consumeSceneResetRequested() noexcept {
     return std::exchange(scene_reset_requested_, false);
+}
+
+bool Window::consumeVehicleRecoverRequested() noexcept {
+    return std::exchange(vehicle_recover_requested_, false);
 }
 
 bool Window::consumeCameraModeToggleRequested() noexcept {

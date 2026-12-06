@@ -31,7 +31,110 @@ float clamp01(float v) noexcept {
 } // namespace
 
 TireTrackSystem::TireTrackSystem(TireTrackConfig config)
-    : config_(config) {}
+    : config_(config),
+      rut_depth_grid_(static_cast<std::size_t>(kRutGridResolution) * static_cast<std::size_t>(kRutGridResolution), 0u) {}
+
+void TireTrackSystem::stampRutSegment(
+    const std::array<float, 3>& startPos,
+    const std::array<float, 3>& endPos,
+    float widthM,
+    float depthM
+) noexcept {
+    if (rut_depth_grid_.empty() || depthM <= 1.0e-4f || !std::isfinite(depthM)) {
+        return;
+    }
+    const float clampedDepth = std::clamp(depthM, 0.0f, kRutGridMaxDepthM);
+    const float halfW = std::max(0.10f, widthM * 0.58f);
+    const float cellSize = kRutGridSizeM / static_cast<float>(kRutGridResolution);
+    const float invCell = 1.0f / cellSize;
+
+    const float minX = std::min(startPos[0], endPos[0]) - halfW;
+    const float maxX = std::max(startPos[0], endPos[0]) + halfW;
+    const float minZ = std::min(startPos[2], endPos[2]) - halfW;
+    const float maxZ = std::max(startPos[2], endPos[2]) + halfW;
+
+    const int ix0 = std::clamp(static_cast<int>(std::floor((minX - kRutGridMinX) * invCell)), 0, static_cast<int>(kRutGridResolution) - 1);
+    const int ix1 = std::clamp(static_cast<int>(std::ceil((maxX - kRutGridMinX) * invCell)), 0, static_cast<int>(kRutGridResolution) - 1);
+    const int iz0 = std::clamp(static_cast<int>(std::floor((minZ - kRutGridMinZ) * invCell)), 0, static_cast<int>(kRutGridResolution) - 1);
+    const int iz1 = std::clamp(static_cast<int>(std::ceil((maxZ - kRutGridMinZ) * invCell)), 0, static_cast<int>(kRutGridResolution) - 1);
+
+    const float sx = endPos[0] - startPos[0];
+    const float sz = endPos[2] - startPos[2];
+    const float segLenSq = sx * sx + sz * sz;
+    const float halfWSq = halfW * halfW;
+
+    for (int iz = iz0; iz <= iz1; ++iz) {
+        const float wz = kRutGridMinZ + (static_cast<float>(iz) + 0.5f) * cellSize;
+        const std::size_t rowOff = static_cast<std::size_t>(iz) * static_cast<std::size_t>(kRutGridResolution);
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            const float wx = kRutGridMinX + (static_cast<float>(ix) + 0.5f) * cellSize;
+            float t = 0.0f;
+            if (segLenSq > 1.0e-6f) {
+                t = std::clamp(((wx - startPos[0]) * sx + (wz - startPos[2]) * sz) / segLenSq, 0.0f, 1.0f);
+            }
+            const float cx = startPos[0] + sx * t;
+            const float cz = startPos[2] + sz * t;
+            const float dx = wx - cx;
+            const float dz = wz - cz;
+            const float dSq = dx * dx + dz * dz;
+            if (dSq >= halfWSq) {
+                continue;
+            }
+            const float normDist = std::sqrt(dSq) / halfW;
+            // Smooth parabolic tire-trough cross-section
+            const float profile = 1.0f - normDist * normDist;
+            const float localDepth = clampedDepth * profile;
+            const auto qDepth = static_cast<std::uint16_t>(
+                std::clamp(std::lround((localDepth / kRutGridMaxDepthM) * 65535.0f), 0l, 65535l)
+            );
+            std::uint16_t& cell = rut_depth_grid_[rowOff + static_cast<std::size_t>(ix)];
+            if (qDepth > cell) {
+                cell = qDepth;
+            }
+        }
+    }
+}
+
+float TireTrackSystem::sampleRutDepth(float worldX, float worldZ) const noexcept {
+    if (rut_depth_grid_.empty() || !std::isfinite(worldX) || !std::isfinite(worldZ)) {
+        return 0.0f;
+    }
+    const float u = (worldX - kRutGridMinX) / kRutGridSizeM;
+    const float v = (worldZ - kRutGridMinZ) / kRutGridSizeM;
+    if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f) {
+        return 0.0f;
+    }
+    const float gx = u * static_cast<float>(kRutGridResolution) - 0.5f;
+    const float gz = v * static_cast<float>(kRutGridResolution) - 0.5f;
+    const int x0 = std::clamp(static_cast<int>(std::floor(gx)), 0, static_cast<int>(kRutGridResolution) - 1);
+    const int z0 = std::clamp(static_cast<int>(std::floor(gz)), 0, static_cast<int>(kRutGridResolution) - 1);
+    const int x1 = std::min(x0 + 1, static_cast<int>(kRutGridResolution) - 1);
+    const int z1 = std::min(z0 + 1, static_cast<int>(kRutGridResolution) - 1);
+    const float fx = std::clamp(gx - static_cast<float>(x0), 0.0f, 1.0f);
+    const float fz = std::clamp(gz - static_cast<float>(z0), 0.0f, 1.0f);
+
+    const auto at = [&](int ix, int iz) noexcept -> float {
+        const std::size_t idx = static_cast<std::size_t>(iz) * static_cast<std::size_t>(kRutGridResolution) + static_cast<std::size_t>(ix);
+        return (static_cast<float>(rut_depth_grid_[idx]) / 65535.0f) * kRutGridMaxDepthM;
+    };
+    const float d00 = at(x0, z0);
+    const float d10 = at(x1, z0);
+    const float d01 = at(x0, z1);
+    const float d11 = at(x1, z1);
+    const float d0 = d00 + (d10 - d00) * fx;
+    const float d1 = d01 + (d11 - d01) * fx;
+    return d0 + (d1 - d0) * fz;
+}
+
+std::array<float, 2> TireTrackSystem::sampleRutGradientXZ(float worldX, float worldZ) const noexcept {
+    const float step = kRutGridSizeM / static_cast<float>(kRutGridResolution);
+    const float dL = sampleRutDepth(worldX - step, worldZ);
+    const float dR = sampleRutDepth(worldX + step, worldZ);
+    const float dB = sampleRutDepth(worldX, worldZ - step);
+    const float dF = sampleRutDepth(worldX, worldZ + step);
+    const float inv2Step = 0.5f / step;
+    return {(dR - dL) * inv2Step, (dF - dB) * inv2Step};
+}
 
 void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& samples) {
     for (std::size_t i = 0; i < kWheelCount; ++i) {
@@ -41,6 +144,7 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
         if (!sample.has_contact) {
             state.has_anchor = false;
             state.has_prev_dir = false;
+            state.last_dig_stamp_sinkage_m = 0.0f;
             continue;
         }
 
@@ -48,6 +152,44 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
             normalizeOr(sample.contact_lateral, {1.0f, 0.0f, 0.0f});
         const std::array<float, 3> normal =
             normalizeOr(sample.contact_normal, {0.0f, 1.0f, 0.0f});
+        const std::array<float, 3> longitudinal =
+            normalizeOr(sample.contact_longitudinal, {0.0f, 0.0f, -1.0f});
+
+        const float sand = clamp01(sample.sand_factor);
+        const float dig = std::clamp(sample.dig_intensity, 0.0f, 1.5f);
+        const float sink = std::max(0.0f, sample.wheel_sinkage_m);
+
+        // Stationary or slow digging in sand: carve a persistent pit in both GPU trackMask and CPU rut grid
+        if (sand > 0.25f && (sink > 0.04f || dig > 0.05f)) {
+            const float pitWidth = std::max(0.10f, sample.wheel_width_m) * (1.30f + 0.40f * std::min(sink / 0.32f, 1.0f));
+            const float halfLen = 0.24f + 0.14f * std::min(sink / 0.32f, 1.0f);
+            const std::array<float, 3> pStart{
+                sample.contact_pos[0] - longitudinal[0] * halfLen,
+                sample.contact_pos[1],
+                sample.contact_pos[2] - longitudinal[2] * halfLen
+            };
+            const std::array<float, 3> pEnd{
+                sample.contact_pos[0] + longitudinal[0] * halfLen,
+                sample.contact_pos[1],
+                sample.contact_pos[2] + longitudinal[2] * halfLen
+            };
+            stampRutSegment(pStart, pEnd, pitWidth, sink);
+            if (sink >= state.last_dig_stamp_sinkage_m + 0.015f || (dig > 0.15f && state.last_dig_stamp_sinkage_m <= 0.0f)) {
+                TireTrackSegment pitSeg{};
+                pitSeg.start_pos = pStart;
+                pitSeg.end_pos = pEnd;
+                pitSeg.start_lateral = lateral;
+                pitSeg.end_lateral = lateral;
+                pitSeg.contact_normal = normal;
+                pitSeg.width_m = pitWidth;
+                pitSeg.compaction_intensity = clamp01(0.50f + 0.50f * (sink / 0.32f));
+                pitSeg.slip_intensity = clamp01(0.45f + 0.55f * std::min(dig + sink / 0.32f, 1.0f));
+                pitSeg.wheel_index = static_cast<std::uint8_t>(i);
+                pending_segments_.push_back(pitSeg);
+                ++total_segments_generated_;
+                state.last_dig_stamp_sinkage_m = sink;
+            }
+        }
 
         if (!state.has_anchor) {
             state.has_anchor = true;
@@ -71,6 +213,7 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
             state.anchor_pos = sample.contact_pos;
             state.anchor_lateral = lateral;
             state.has_prev_dir = false;
+            state.last_dig_stamp_sinkage_m = 0.0f;
             continue;
         }
 
@@ -98,7 +241,7 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
         const float speed_ratio = clamp01(
             std::abs(sample.vehicle_speed_mps) / std::max(0.1f, config_.speed_reference_mps));
         const float compaction_intensity = clamp01(
-            0.25f + 0.60f * (load_ratio / 1.5f) + 0.15f * speed_ratio);
+            0.25f + 0.60f * (load_ratio / 1.5f) + 0.15f * speed_ratio + 0.32f * sand + 0.35f * dig);
 
         const float long_slip_norm = clamp01(std::abs(sample.longitudinal_slip));
         const float lat_slip_norm = clamp01(std::abs(sample.lateral_slip_deg) / 25.0f);
@@ -109,10 +252,12 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
         const float slip_intensity = clamp01(
             0.65f * long_slip_norm +
             0.55f * lat_slip_norm +
-            brake_boost * std::max(0.20f, moving_scale));
+            brake_boost * std::max(0.20f, moving_scale) +
+            sand * (0.20f + 0.45f * long_slip_norm) +
+            0.35f * dig);
 
         const float base_width = std::max(0.05f, sample.wheel_width_m);
-        const float width_m = base_width * (1.0f + config_.slip_width_gain * slip_intensity);
+        const float width_m = base_width * (1.0f + (config_.slip_width_gain + 0.20f * sand) * slip_intensity + 0.28f * sand + 0.22f * dig);
 
         TireTrackSegment segment{};
         segment.start_pos = state.anchor_pos;
@@ -128,10 +273,17 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
         pending_segments_.push_back(segment);
         ++total_segments_generated_;
 
+        // Stamp into persistent CPU rut depth grid (monotonically takes std::max)
+        const float targetRutDepth = (sand > 0.10f)
+            ? std::max(sink, 0.025f * sand + 0.06f * slip_intensity * sand)
+            : (0.012f * compaction_intensity + 0.025f * slip_intensity);
+        stampRutSegment(state.anchor_pos, sample.contact_pos, width_m, targetRutDepth);
+
         state.anchor_pos = sample.contact_pos;
         state.anchor_lateral = lateral;
         state.prev_dir = dir;
         state.has_prev_dir = true;
+        state.last_dig_stamp_sinkage_m = sink;
     }
 }
 
@@ -140,6 +292,7 @@ void TireTrackSystem::reset() {
         state = WheelTrackState{};
     }
     pending_segments_.clear();
+    std::fill(rut_depth_grid_.begin(), rut_depth_grid_.end(), static_cast<std::uint16_t>(0u));
     total_segments_generated_ = 0;
 }
 

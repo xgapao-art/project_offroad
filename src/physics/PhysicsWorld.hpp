@@ -106,6 +106,9 @@ struct WheelTelemetry {
     float angular_velocity_rad_s = 0.0f;
     float longitudinal_slip = 0.0f;
     float lateral_slip_deg = 0.0f;
+    float sand_factor = 0.0f;
+    float wheel_sinkage_m = 0.0f;
+    float wheel_dig_rate_mps = 0.0f;
     bool has_contact = false;
     std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
     std::array<float, 3> contact_normal_world{0.0f, 1.0f, 0.0f};
@@ -163,6 +166,7 @@ struct VehicleTelemetry {
     float hand_brake_input = 0.0f;
     bool brake_lights_on = false;
     bool reverse_lights_on = false;
+    bool low_range_enabled = false;
     int current_gear = 0;
     float engine_rpm = 0.0f;
     float chassis_speed_mps = 0.0f;
@@ -260,6 +264,12 @@ public:
     [[nodiscard]]
     float handBrakeInput() const noexcept;
 
+    void setLowRange(bool enabled) noexcept;
+    void toggleLowRange() noexcept;
+
+    [[nodiscard]]
+    bool isLowRange() const noexcept;
+
     [[nodiscard]]
     bool hasStartedSimulation() const noexcept;
 
@@ -288,6 +298,13 @@ public:
     /// Resets the runtime vehicle and simulation state to the initial startup configuration.
     [[nodiscard]]
     bool resetScene(std::string& error);
+
+    /// Recovers the vehicle in place (preserving X/Z and yaw), righting it if flipped,
+    /// lifting tire bottoms 0.50 m above terrain, clearing wheel sand sinkage, and dropping under gravity.
+    void recoverVehicleInPlace() noexcept;
+
+    /// Sets chassis orientation directly (Euler pitch, yaw, roll in radians) for unit testing.
+    void setChassisRotationEulerForTest(float pitchRad, float yawRad, float rollRad) noexcept;
 
     [[nodiscard]]
     bool hasTerrainCollider() const noexcept;

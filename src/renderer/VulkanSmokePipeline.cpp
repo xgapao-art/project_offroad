@@ -50,20 +50,35 @@ void buildSortedSmokeBillboardVertices(
     std::vector<std::pair<float, std::size_t>>& scratchSort,
     std::vector<SmokeVertex>& outVertices
 ) {
+    buildSortedSmokeBillboardVertices(particles, {}, cameraPos, scratchSort, outVertices);
+}
+
+void buildSortedSmokeBillboardVertices(
+    std::span<const offroad::world::SmokeParticle> particlesA,
+    std::span<const offroad::world::SmokeParticle> particlesB,
+    const std::array<float, 3>& cameraPos,
+    std::vector<std::pair<float, std::size_t>>& scratchSort,
+    std::vector<SmokeVertex>& outVertices
+) {
     scratchSort.clear();
     outVertices.clear();
 
-    for (std::size_t i = 0; i < particles.size(); ++i) {
-        const auto& p = particles[i];
-        if (!p.active || p.current_alpha <= 0.002f || p.current_size_m <= 0.002f) {
-            continue;
+    const std::size_t countA = particlesA.size();
+    auto pushActive = [&](std::span<const offroad::world::SmokeParticle> span, std::size_t baseOffset) {
+        for (std::size_t i = 0; i < span.size(); ++i) {
+            const auto& p = span[i];
+            if (!p.active || p.current_alpha <= 0.002f || p.current_size_m <= 0.002f) {
+                continue;
+            }
+            const float dx = p.pos[0] - cameraPos[0];
+            const float dy = p.pos[1] - cameraPos[1];
+            const float dz = p.pos[2] - cameraPos[2];
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            scratchSort.emplace_back(distSq, baseOffset + i);
         }
-        const float dx = p.pos[0] - cameraPos[0];
-        const float dy = p.pos[1] - cameraPos[1];
-        const float dz = p.pos[2] - cameraPos[2];
-        const float distSq = dx * dx + dy * dy + dz * dz;
-        scratchSort.emplace_back(distSq, i);
-    }
+    };
+    pushActive(particlesA, 0);
+    pushActive(particlesB, countA);
 
     if (scratchSort.empty()) {
         return;
@@ -86,7 +101,9 @@ void buildSortedSmokeBillboardVertices(
     }};
 
     for (const auto& entry : scratchSort) {
-        const auto& p = particles[entry.second];
+        const auto& p = (entry.second < countA)
+            ? particlesA[entry.second]
+            : particlesB[entry.second - countA];
         float r = 0.0f;
         float g = 0.0f;
         float b = 0.0f;
@@ -106,6 +123,10 @@ void buildSortedSmokeBillboardVertices(
             b = kSurfB + (kDeepB - kSurfB) * tintMix;
             alpha = p.current_alpha * (0.08f + 0.92f * depthVisibility) * ageFade;
             encodedSeed = -(1.0f + p.seed);
+        } else if (p.is_sand_dust) {
+            r = 0.82f;
+            g = 0.72f;
+            b = 0.54f;
         } else {
             // Non-linear linear-RGB curve for sRGB swapchain:
             // idle (d~0.24) -> ~0.15 light gray haze; hard accel (d~0.96) -> ~0.013 deep diesel soot

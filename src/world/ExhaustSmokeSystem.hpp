@@ -62,6 +62,7 @@ struct ExhaustSmokeInput {
 struct SmokeParticle {
     bool active = false;
     bool is_bubble = false;
+    bool is_sand_dust = false;
     std::array<float, 3> pos{0.0f, 0.0f, 0.0f};
     std::array<float, 3> vel{0.0f, 0.0f, 0.0f};
     float age_sec = 0.0f;

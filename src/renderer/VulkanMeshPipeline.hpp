@@ -31,9 +31,10 @@ struct SceneUniforms {
     float wheel_wetness[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float wheel_clean_inner_r[4]{1.0f, 1.0f, 1.0f, 1.0f};
     float wheel_center_local[4][4]{};
+    float sand_dust[4]{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
-static_assert(sizeof(SceneUniforms) == 560);
+static_assert(sizeof(SceneUniforms) == 576);
 
 struct StaticMeshPushConstants {
     float model[16]{};

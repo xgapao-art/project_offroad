@@ -101,13 +101,27 @@ float evaluateHeight(float x, float z, const TerrainConfig& config) noexcept {
         lagoonHeight = -config.lagoon.max_depth_below_zero_m * tLagoon * tLagoon;
     }
 
+    // 7. Wind-sculpted sand dunes & hollows in the dedicated sand zone.
+    float sandDuneHeight = 0.0f;
+    const float sandFactor = evaluateSandFactor(x, z, config.sand_zone);
+    if (sandFactor > 0.0f) {
+        const float phase1 = x * 0.145f + z * 0.095f + seedPhase;
+        const float phase2 = x * 0.085f - z * 0.165f + seedPhase * 1.7f;
+        const float ridge1 = 1.0f - std::abs(std::sin(phase1));
+        const float ridge2 = 1.0f - std::abs(std::sin(phase2));
+        const float macroDune = 2.15f * std::pow(ridge1, 1.35f) + 1.10f * std::pow(ridge2, 1.45f) - 0.85f;
+        const float hollow = 0.55f * valueNoise2D(x * 0.08f, z * 0.08f, config.seed ^ 0x5A17D001u);
+        sandDuneHeight = sandFactor * (macroDune + hollow);
+    }
+
     const float rawHeight =
         waveMask * waveHeight +
         hillHeight +
         slopeMask * slopeHeight +
         ditchMaskX * ditchHeight +
         rockyMask * rockyNoise +
-        lagoonHeight;
+        lagoonHeight +
+        sandDuneHeight;
 
     return centerExitMask * rawHeight;
 }

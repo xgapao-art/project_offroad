@@ -22,6 +22,7 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 wheelWetness;
     vec4 wheelCleanInnerR;
     vec4 wheelCenterLocal[4];
+    vec4 sandDust;
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
@@ -146,6 +147,14 @@ vec3 cellularStone2D(vec2 p, out vec2 outFromCenter) {
     return vec3(sqrt(minDist), cellId);
 }
 
+float evaluateSandFactor(vec2 worldXZ) {
+    float edgeWarp = (valueNoise2D(worldXZ * 0.18 + vec2(3.1, 7.7)) - 0.5) * 2.2;
+    vec2 p = worldXZ + vec2(edgeWarp, -edgeWarp * 0.7);
+    float mx = smoothstep(-23.0, -18.0, p.x) * (1.0 - smoothstep(18.0, 23.0, p.x));
+    float mz = smoothstep(-78.0, -73.0, p.y) * (1.0 - smoothstep(-37.0, -32.0, p.y));
+    return clamp(mx * mz, 0.0, 1.0);
+}
+
 void evaluateProceduralTerrainMaterial(
     vec2 worldXZ,
     vec3 geomNormal,
@@ -237,6 +246,7 @@ void evaluateProceduralTerrainMaterial(
     vec3 ground = baseSoil;
     vec2 gravelGradXZ = vec2(0.0);
     float stoneCoverage = 0.0;
+    float sandFactor = evaluateSandFactor(worldXZ);
 
     if (gravelMask * pebbleFade > 0.01) {
         vec2 stoneWarp = (vec2(fineGrain, microGrain) - 0.5) * 0.42;
@@ -309,7 +319,7 @@ void evaluateProceduralTerrainMaterial(
                     + 0.42 * vegMicro;
     float mossPatch = smoothstep(0.52, 0.66, mossField) * (0.45 + 0.55 * fineWeight);
     float mossMask = vegZone * mossPatch * flatness * (1.0 - gravelMask * 0.75)
-                   * (1.0 - trackVegSuppress * 0.96);
+                   * (1.0 - trackVegSuppress * 0.96) * (1.0 - sandFactor);
 
     vec3 mossDark  = vec3(0.068, 0.102, 0.045);
     vec3 mossOlive = vec3(0.112, 0.148, 0.068);
@@ -322,62 +332,105 @@ void evaluateProceduralTerrainMaterial(
                                             + valueNoise2D(qFine * 4.20) * 0.35);
     float grassMask = vegZone * tuftCluster * mix(0.35, tuftBlades, fineWeight)
                     * flatness * (1.0 - gravelMask * 0.90)
-                    * (1.0 - trackVegSuppress * 0.98);
+                    * (1.0 - trackVegSuppress * 0.98) * (1.0 - sandFactor);
 
     vec3 grassGreen = vec3(0.135, 0.188, 0.068);
     vec3 grassDry   = vec3(0.215, 0.200, 0.092);
     vec3 grassCol = mix(grassGreen, grassDry, smoothstep(0.35, 0.78, medium));
     ground = mix(ground, grassCol, grassMask * 0.80);
 
-    // Shallow groove directional relief & compaction/slip shading
+    // Dedicated sand dune surface: warm ochre sand, wind ripples, and subtle quartz grain glint
+    vec2 sandRippleGradXZ = vec2(0.0);
+    if (sandFactor > 0.001) {
+        vec2 sandWindP = vec2(worldXZ.x * 0.85 + worldXZ.y * 0.52, -worldXZ.x * 0.52 + worldXZ.y * 0.85);
+        float rippleWarp = (valueNoise2D(sandWindP * 0.65 + vec2(4.3, 9.1)) - 0.5) * 1.6;
+        float ripplePhase = sandWindP.x * 7.8 + rippleWarp;
+        float rippleWave = sin(ripplePhase);
+        float rippleSlope = cos(ripplePhase) * 7.8;
+        float rippleFade = 1.0 - smoothstep(0.06, 0.28, footprint);
+
+        vec3 sandCrest = vec3(0.76, 0.64, 0.44);
+        vec3 sandHollow = vec3(0.68, 0.56, 0.37);
+        float duneTone = clamp(0.5 + 0.5 * (macro - 0.5) + 0.25 * (geomNormal.y - 0.92) * 8.0, 0.0, 1.0);
+        vec3 sandCol = mix(sandHollow, sandCrest, duneTone);
+        sandCol *= (0.94 + 0.12 * grain);
+        sandCol *= (1.0 - 0.055 * (1.0 - rippleWave) * rippleFade);
+
+        // Subtle silica quartz grain sparkle on direct sunlight
+        float glintHash = valueNoise2D(worldXZ * 29.0 + vec2(17.3, 5.1));
+        float glint = smoothstep(0.91, 0.99, glintHash) * microWeight * max(dot(geomNormal, normalize(vec3(-0.75, 0.40, 0.52))), 0.0);
+        sandCol += vec3(0.28, 0.25, 0.20) * glint;
+
+        ground = mix(ground, sandCol, sandFactor);
+        stoneCoverage *= (1.0 - sandFactor);
+        sandRippleGradXZ = vec2(0.85, 0.52) * (rippleSlope * 0.016 * rippleFade * sandFactor);
+    }
+
+    // Sculpted 3D furrow + raised side berm directional relief & compaction/slip shading
     vec2 trackGradXZ = vec2(0.0);
-    float trackReliefFade = 1.0 - smoothstep(0.22, 0.75, footprint);
+    float trackReliefFade = 1.0 - smoothstep(0.25, 0.85, footprint);
     if (trackDepth > 0.001) {
-        // Estimate track mask gradient in world XZ to tilt normals into a shallow concave groove
+        // Compute analytic heightfield gradient of trough + raised displaced side berms
         vec2 trackTexel = 1.0 / vec2(textureSize(trackMask, 0));
         vec2 uvStep = max(trackTexel * 1.5, vec2(footprint * 0.25 / 200.0));
         vec2 sL = texture(trackMask, trackUV - vec2(uvStep.x, 0.0)).rg;
         vec2 sR = texture(trackMask, trackUV + vec2(uvStep.x, 0.0)).rg;
         vec2 sT = texture(trackMask, trackUV - vec2(uvStep.y, 0.0).yx).rg;
         vec2 sB = texture(trackMask, trackUV + vec2(uvStep.y, 0.0).yx).rg;
-        float dL = max(smoothstep(0.02, 0.72, sL.r), smoothstep(0.03, 0.75, sL.g) * 0.85);
-        float dR = max(smoothstep(0.02, 0.72, sR.r), smoothstep(0.03, 0.75, sR.g) * 0.85);
-        float dT = max(smoothstep(0.02, 0.72, sT.r), smoothstep(0.03, 0.75, sT.g) * 0.85);
-        float dB = max(smoothstep(0.02, 0.72, sB.r), smoothstep(0.03, 0.75, sB.g) * 0.85);
+        float dL = max(smoothstep(0.02, 0.78, sL.r), smoothstep(0.03, 0.80, sL.g) * 0.90);
+        float dR = max(smoothstep(0.02, 0.78, sR.r), smoothstep(0.03, 0.80, sR.g) * 0.90);
+        float dT = max(smoothstep(0.02, 0.78, sT.r), smoothstep(0.03, 0.80, sT.g) * 0.90);
+        float dB = max(smoothstep(0.02, 0.78, sB.r), smoothstep(0.03, 0.80, sB.g) * 0.90);
+
+        float troughDepthScale = 0.08 + 0.24 * sandFactor;
+        float bermHeightScale  = 0.025 + 0.11 * sandFactor;
+        float hL = -smoothstep(0.22, 0.92, dL) * troughDepthScale
+                 + smoothstep(0.02, 0.24, dL) * (1.0 - smoothstep(0.28, 0.62, dL)) * bermHeightScale;
+        float hR = -smoothstep(0.22, 0.92, dR) * troughDepthScale
+                 + smoothstep(0.02, 0.24, dR) * (1.0 - smoothstep(0.28, 0.62, dR)) * bermHeightScale;
+        float hT = -smoothstep(0.22, 0.92, dT) * troughDepthScale
+                 + smoothstep(0.02, 0.24, dT) * (1.0 - smoothstep(0.28, 0.62, dT)) * bermHeightScale;
+        float hB = -smoothstep(0.22, 0.92, dB) * troughDepthScale
+                 + smoothstep(0.02, 0.24, dB) * (1.0 - smoothstep(0.28, 0.62, dB)) * bermHeightScale;
+
         float worldStep = max(uvStep.x * 200.0, 1e-3);
-        vec2 depthGrad = vec2(dR - dL, dB - dT) / (2.0 * worldStep);
-        // Negative because deeper groove corresponds to lower surface height
-        trackGradXZ = -depthGrad * (kTrackGrooveDepth * 0.08 * trackReliefFade * (1.0 - stoneCoverage * 0.70));
+        vec2 heightGrad = vec2(hR - hL, hB - hT) / (2.0 * worldStep);
+        // outShadingNormal = normalize(geomNormal - tangentGrad) corresponds to heightfield normal (-dH/dx, 1, -dH/dz)
+        trackGradXZ = heightGrad * (trackReliefFade * (1.0 - stoneCoverage * 0.70));
 
         // Preserve recognizable stones while darkening/desaturating compacted soil
         float trackSoilMask = 1.0 - stoneCoverage * 0.55;
         float lum = dot(ground, vec3(0.299, 0.587, 0.114));
         vec3 compactedSoil = mix(ground, vec3(lum), trackCompaction * kTrackCompactionDesat)
                            * vec3(0.64, 0.61, 0.58);
-        ground = mix(ground, compactedSoil, trackCompaction * kTrackCompactionDarken * trackSoilMask);
+        ground = mix(ground, compactedSoil, trackCompaction * kTrackCompactionDarken * trackSoilMask * (1.0 - 0.65 * sandFactor));
 
-        // Subtle brighter disturbed shoulders + darker inner trough
-        float edgeShoulder = smoothstep(0.04, 0.32, trackDepth) * (1.0 - smoothstep(0.40, 0.82, trackDepth));
-        float centerTrough = smoothstep(0.30, 0.86, trackDepth);
-        ground *= (1.0 + edgeShoulder * kTrackShoulderLift * trackReliefFade * trackSoilMask);
-        ground *= (1.0 - centerTrough * kTrackTroughAO * trackSoilMask);
+        // Natural shadowing in deep ruts (no artificial bright outline; berm highlight comes from 3D normal & sun)
+        float centerTrough = smoothstep(0.28, 0.88, trackDepth);
+        float troughAO = mix(kTrackTroughAO, 0.28, sandFactor);
+        ground *= (1.0 - centerTrough * troughAO * trackSoilMask);
+        if (sandFactor > 0.01) {
+            vec3 dampSubSand = vec3(0.49, 0.38, 0.23);
+            ground = mix(ground, dampSubSand, centerTrough * sandFactor * 0.44);
+        }
 
-        // Darker scuffed appearance for G-channel slip/skid marks
-        vec3 skidSoil = mix(ground, vec3(lum * 0.82), 0.35) * vec3(0.46, 0.43, 0.40);
-        ground = mix(ground, skidSoil, trackSlip * kTrackSlipDarken * trackSoilMask);
+        // Darker scuffed appearance for G-channel slip/skid marks (warmer shadowed ochre on sand)
+        vec3 skidSoil = mix(ground, vec3(lum * 0.82), 0.35) * mix(vec3(0.46, 0.43, 0.40), vec3(0.72, 0.64, 0.52), sandFactor);
+        ground = mix(ground, skidSoil, trackSlip * kTrackSlipDarken * trackSoilMask * (1.0 - 0.45 * sandFactor));
     }
 
     // --- Stage 3: Material-specific tangent-plane normal perturbation ---
     // Preserve soil micro-relief inside tire tracks so compacted soil retains granular texture
     float soilReliefAtten = (1.0 - mossMask * 0.65)
                           * (1.0 - grassMask * 0.80)
-                          * (1.0 - stoneCoverage * 0.75);
+                          * (1.0 - stoneCoverage * 0.75)
+                          * (1.0 - sandFactor * 0.75);
     vec2 soilGradXZ = (medGradXZ * (0.14 * medFade)
                     + fineGradXZ * (0.045 * fineWeight)
                     + microGradXZ * (0.015 * microWeight)) * soilReliefAtten;
 
     vec2 mossGradXZ = (rot2T * (rot1T * vegMicroN.yz)) * (0.035 * mossMask * fineWeight);
-    vec2 totalGradXZ = soilGradXZ + gravelGradXZ + mossGradXZ + trackGradXZ;
+    vec2 totalGradXZ = soilGradXZ + gravelGradXZ * (1.0 - sandFactor) + mossGradXZ + trackGradXZ + sandRippleGradXZ * (1.0 - clamp(trackDepth * 1.4, 0.0, 1.0));
 
     vec3 gradWorld = vec3(totalGradXZ.x, 0.0, totalGradXZ.y);
     vec3 tangentGrad = gradWorld - geomNormal * dot(geomNormal, gradWorld);
@@ -439,6 +492,11 @@ void main() {
     if (pc.flags.z == 2u) {
         // Deep dark smoked automotive privacy glass tint
         baseAlbedo = vec3(0.02, 0.03, 0.035);
+    } else if (pc.flags.z == 5u) {
+        // Procedural granular soil variation for shatterable dirt clods
+        float clodGrain = fbm3D(inLocalPos * 5.5 + inBaseColor.rgb * 19.0);
+        float clodSpeck = noise3D(inLocalPos * 16.0);
+        baseAlbedo *= mix(0.76, 1.20, clodGrain * 0.75 + clodSpeck * 0.25);
     }
     vec3 shadingNormal = geomNormal;
     if (pc.flags.y != 0u) {
@@ -601,6 +659,7 @@ void main() {
         float rawWetness = state.r;
         float rawMud = state.g;
         vec3 noisePos = vehLocal;
+        float sandDustLevel = 0.0;
         if (isRotatingWheel) {
             vec3 chassisPos = vehLocal;
             int wheelIdx = 0;
@@ -614,6 +673,7 @@ void main() {
                     wheelIdx = wi;
                 }
             }
+            sandDustLevel = scene.sandDust[wheelIdx];
             float r = clamp(length(chassisPos.yz - scene.wheelCenterLocal[wheelIdx].yz) / 0.39, 0.0, 1.0);
             float innerCleanR = scene.wheelCleanInnerR[wheelIdx];
             float cleanWave = (noise3D(inLocalPos * 18.0) - 0.5) * 0.04;
@@ -629,6 +689,12 @@ void main() {
                 rawWetness = scene.wheelWetness[wheelIdx] * (1.0 - smoothstep(0.15, 0.55, outerMud));
             }
             noisePos = inLocalPos;
+        } else {
+            for (int wi = 0; wi < 4; ++wi) {
+                float dWheel = length(vehLocal - scene.wheelCenterLocal[wi].xyz);
+                float wheelWeight = 1.0 - smoothstep(0.55, 1.85, dWheel);
+                sandDustLevel = max(sandDustLevel, scene.sandDust[wi] * wheelWeight);
+            }
         }
 
         float wetNoise = fbm3D(noisePos * 5.5);
@@ -657,6 +723,18 @@ void main() {
         } else {
             mudMask = clamp(max(splatterMask, dustHaze), 0.0, 0.90);
         }
+        float sandActive = clamp(sandDustLevel / 0.45, 0.0, 1.0);
+        if (sandActive > 0.01) {
+            // Granular sand grain noise so dust looks like fine sand particles & wheel-arch splatters
+            float sandGrain = noise3D(noisePos * 42.0) * 0.60 + noise3D(noisePos * 95.0) * 0.40;
+            float grainMask = smoothstep(0.28, 0.78, sandGrain);
+            float sandCap = (pc.flags.z == 3u || pc.flags.z == 4u)
+                ? 0.42
+                : ((pc.flags.z == 2u) ? 0.05 : 0.40);
+            float sandLocalMask = sandActive * sandCap * (0.35 + 0.65 * grainMask);
+            mudMask = max(mudMask * (1.0 - 0.55 * sandActive), sandLocalMask);
+            mudMask = min(mudMask, mix(0.90, sandCap, sandActive));
+        }
 
         if (!isEmissiveLit) {
             if (pc.flags.z == 1u) {
@@ -674,6 +752,8 @@ void main() {
         vec3 dryMudColor = (pc.flags.z == 2u)
             ? vec3(0.22, 0.19, 0.15)
             : mix(dustCol, clumpCoreCol, clumpCore);
+        vec3 sandDustColor = vec3(0.76, 0.65, 0.47);
+        dryMudColor = mix(dryMudColor, sandDustColor, clamp(sandDustLevel / 0.45, 0.0, 1.0) * 0.90);
         vec3 wetMudColor = vec3(0.07, 0.05, 0.03);
         vec3 mudColor = mix(dryMudColor, wetMudColor, smoothstep(0.05, 0.45, effectiveWetness));
         baseAlbedo = mix(baseAlbedo, mudColor, mudMask);

@@ -54,11 +54,18 @@ void buildMudClodVertices(
         if (!p.active || p.size_m <= 0.002f) {
             continue;
         }
-        // Rich dark earthy brown / wet mud tones with per-clod shade variation
+        // Rich dark earthy brown / wet mud tones on dirt; warm sand grains on sand
         const float s = std::clamp(p.shade, 0.0f, 1.0f);
-        const float r = 0.09f + 0.14f * s;
-        const float g = 0.06f + 0.09f * s;
-        const float b = 0.035f + 0.055f * s;
+        const float mudR = 0.09f + 0.14f * s;
+        const float mudG = 0.06f + 0.09f * s;
+        const float mudB = 0.035f + 0.055f * s;
+        const float sandR = 0.72f + 0.12f * s;
+        const float sandG = 0.61f + 0.11f * s;
+        const float sandB = 0.43f + 0.09f * s;
+        const float sandMix = (p.sand_factor > 0.4f) ? std::clamp(p.sand_factor, 0.0f, 1.0f) : 0.0f;
+        const float r = mudR + (sandR - mudR) * sandMix;
+        const float g = mudG + (sandG - mudG) * sandMix;
+        const float b = mudB + (sandB - mudB) * sandMix;
 
         // Shrink smoothly when settled on terrain before disappearing
         float sizeScale = 1.0f;

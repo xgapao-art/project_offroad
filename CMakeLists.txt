@@ -195,6 +195,8 @@ target_link_libraries(project_offroad_assets
 )
 
 add_library(project_offroad_world STATIC
+    src/world/DirtClodSystem.cpp
+    src/world/DirtClodSystem.hpp
     src/world/ExhaustSmokeSystem.cpp
     src/world/ExhaustSmokeSystem.hpp
     src/world/TireMudSystem.cpp

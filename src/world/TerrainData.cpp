@@ -6,6 +6,34 @@
 
 namespace offroad::world {
 
+namespace {
+
+float sandSmoothstep(float edge0, float edge1, float x) noexcept {
+    if (edge0 >= edge1) {
+        return x >= edge1 ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+} // namespace
+
+float evaluateSandFactor(float x, float z, const SandZoneConfig& zone) noexcept {
+    if (!zone.enabled || !std::isfinite(x) || !std::isfinite(z)) {
+        return 0.0f;
+    }
+    const float feather = std::max(0.1f, zone.transition_m);
+    const float mx = sandSmoothstep(zone.min_x, zone.min_x + feather, x) *
+                     (1.0f - sandSmoothstep(zone.max_x - feather, zone.max_x, x));
+    const float mz = sandSmoothstep(zone.min_z, zone.min_z + feather, z) *
+                     (1.0f - sandSmoothstep(zone.max_z - feather, zone.max_z, z));
+    return std::clamp(mx * mz, 0.0f, 1.0f);
+}
+
+float getSandFactor(float x, float z) noexcept {
+    return evaluateSandFactor(x, z, SandZoneConfig{});
+}
+
 bool validateTerrainConfig(
     const TerrainConfig& config,
     std::size_t& outSampleCount,

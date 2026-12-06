@@ -309,16 +309,19 @@ std::size_t buildOverlayTextVertices(
 
 std::string_view formatTransmissionGearLabel(
     int currentGear,
-    std::span<char> outBuf
+    std::span<char> outBuf,
+    bool lowRange
 ) noexcept {
     if (outBuf.empty()) {
         return {};
     }
     int n = 0;
     if (currentGear < 0) {
-        n = std::snprintf(outBuf.data(), outBuf.size(), "R");
+        n = std::snprintf(outBuf.data(), outBuf.size(), lowRange ? "LR" : "R");
     } else if (currentGear == 0) {
         n = std::snprintf(outBuf.data(), outBuf.size(), "N");
+    } else if (lowRange) {
+        n = std::snprintf(outBuf.data(), outBuf.size(), "L1");
     } else {
         n = std::snprintf(outBuf.data(), outBuf.size(), "D%d", currentGear);
     }
@@ -348,7 +351,8 @@ void appendVehicleInstrumentHudVertices(
     float viewportHeight,
     std::span<OverlayVertex> outVertices,
     std::size_t& inOutWriteIndex,
-    bool parkingBrakeEngaged
+    bool parkingBrakeEngaged,
+    bool lowRange
 ) noexcept {
     if (viewportWidth < 320.0f || viewportHeight < 120.0f || inOutWriteIndex + 30 > outVertices.size()) {
         return;
@@ -387,7 +391,7 @@ void appendVehicleInstrumentHudVertices(
     emitQuad(panelX + kPanelW - 1.0f, panelY + 1.0f, panelX + kPanelW, panelY + kPanelH - 1.0f, kBorderColor, outVertices, inOutWriteIndex);
 
     std::array<char, 16> gearBuf{};
-    const std::string_view gearLabel = formatTransmissionGearLabel(currentGear, gearBuf);
+    const std::string_view gearLabel = formatTransmissionGearLabel(currentGear, gearBuf, lowRange);
 
     std::array<char, 16> speedBuf{};
     const std::uint32_t speedKmh = speedMpsToKmhRounded(speedMps);
@@ -409,6 +413,8 @@ void appendVehicleInstrumentHudVertices(
         gearCol = {1.0f, 0.68f, 0.28f, 1.0f};
     } else if (currentGear == 0) {
         gearCol = {0.80f, 0.84f, 0.88f, 1.0f};
+    } else if (lowRange) {
+        gearCol = {0.98f, 0.82f, 0.28f, 1.0f};
     }
     constexpr std::array<float, 4> kSpeedCol{0.96f, 0.98f, 1.0f, 1.0f};
 

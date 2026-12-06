@@ -34,6 +34,7 @@
 #include "renderer/VulkanWaterPipeline.hpp"
 #include "renderer/VulkanWaterSim.hpp"
 #include "vehicle/VehicleHierarchy.hpp"
+#include "world/DirtClodSystem.hpp"
 #include "world/ExhaustSmokeSystem.hpp"
 #include "world/TireMudSystem.hpp"
 #include "world/GrassSystem.hpp"
@@ -2026,6 +2027,7 @@ int main(int argc, char** argv) {
         std::array<float, 4> wheel_outer_mud{};
         std::array<float, 4> wheel_wetness{};
         std::array<float, 4> wheel_clean_inner_r{1.0f, 1.0f, 1.0f, 1.0f};
+        std::array<float, 4> wheel_sand_dust{};
         bool has_active = false;
         bool mud_has_active = false;
         bool gpu_initialized = false;
@@ -2069,8 +2071,10 @@ int main(int argc, char** argv) {
     offroad::world::TireTrackSystem tireTrackSystem;
     offroad::world::ExhaustSmokeSystem exhaustSmokeSystem;
     offroad::world::TireMudSystem tireMudSystem;
+    offroad::world::DirtClodSystem dirtClodSystem;
     offroad::world::WindSystem windSystem;
     std::vector<UploadedPrimitive> uploadedPrimitives;
+    std::vector<UploadedPrimitive> dirtClodPrimitives;
     std::optional<offroad::vehicle::VehicleHierarchy> vehicle;
     std::optional<offroad::physics::PhysicsWorld> physicsWorld;
     std::optional<offroad::audio::AudioSystem> audioSystem;
@@ -3404,6 +3408,30 @@ int main(int argc, char** argv) {
         }
         uploadedPrimitives[terrainPrimIdx].is_terrain = true;
 
+        {
+            const auto clodMeshes = offroad::world::buildProceduralDirtClodMeshes(dirtClodSystem.config().seed);
+            const std::array<float, 4> clodDefaultColor{0.18f, 0.13f, 0.09f, 0.92f};
+            for (const auto& cm : clodMeshes) {
+                std::string clodUploadErr;
+                if (!uploadIndexedMeshToGpu(
+                        *logicalDevice,
+                        *commandPool,
+                        cm.vertices,
+                        cm.indices,
+                        clodDefaultColor,
+                        terrainIdentity,
+                        dirtClodPrimitives,
+                        clodUploadErr,
+                        std::nullopt,
+                        false,
+                        false,
+                        cli.verify_buffer_readback)) {
+                    std::cerr << "Error uploading procedural dirt clod mesh: " << clodUploadErr << '\n';
+                    return 1;
+                }
+            }
+        }
+
         grassField = offroad::world::generateGrassField(*terrainData);
         if (!grassField.instances.empty() &&
             !grassTuftMesh.vertices.empty() &&
@@ -3515,6 +3543,7 @@ int main(int argc, char** argv) {
         };
         vehicle->setRootPosition(vehicleRootPos);
         vehicle->updateWorldTransforms();
+        dirtClodSystem.populate(*terrainData, {kVehicleStartX, kVehicleStartZ});
 
         std::string physicsError;
         offroad::physics::PhysicsConfig physicsConfig{};
@@ -4040,6 +4069,8 @@ int main(int argc, char** argv) {
     int lastHudGear = 0;
     std::uint32_t lastHudSpeedKmh = 0;
     bool lastHudParkingBrake = false;
+    bool lastHudLowRange = false;
+    bool prevShiftDown = false;
     std::uint32_t lastHudViewportW = 0;
     std::uint32_t lastHudViewportH = 0;
 
@@ -4102,9 +4133,11 @@ int main(int argc, char** argv) {
                 }
                 std::array<char, 8> gearBuf{};
                 if (t.current_gear < 0) {
-                    std::snprintf(gearBuf.data(), gearBuf.size(), "R");
+                    std::snprintf(gearBuf.data(), gearBuf.size(), t.low_range_enabled ? "LR" : "R");
                 } else if (t.current_gear == 0) {
                     std::snprintf(gearBuf.data(), gearBuf.size(), "N");
+                } else if (t.low_range_enabled) {
+                    std::snprintf(gearBuf.data(), gearBuf.size(), "L1");
                 } else {
                     std::snprintf(gearBuf.data(), gearBuf.size(), "D%d", t.current_gear);
                 }
@@ -4174,8 +4207,10 @@ int main(int argc, char** argv) {
         int hudGear = 0;
         float hudSpeedMps = 0.0f;
         bool hudParkingBrake = false;
+        bool hudLowRange = false;
         if (physicsWorld) {
             hudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
+            hudLowRange = physicsWorld->isLowRange();
             const auto vtHud = physicsWorld->vehicleTelemetry();
             if (vtHud.valid) {
                 hudGear = vtHud.current_gear;
@@ -4190,10 +4225,13 @@ int main(int argc, char** argv) {
             static_cast<float>(hudExtent.height),
             overlayVertices,
             overlayVertexCount,
-            hudParkingBrake
+            hudParkingBrake,
+            hudLowRange
         );
         lastHudGear = hudGear;
         lastHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(hudSpeedMps);
+        lastHudParkingBrake = hudParkingBrake;
+        lastHudLowRange = hudLowRange;
         lastHudParkingBrake = hudParkingBrake;
         lastHudViewportW = hudExtent.width;
         lastHudViewportH = hudExtent.height;
@@ -4266,6 +4304,23 @@ int main(int argc, char** argv) {
                 physicsWorld->toggleHandBrake();
             }
         }
+        if (window->consumeVehicleRecoverRequested() && physicsWorld && physicsWorld->hasChassisBody()) {
+            physicsWorld->recoverVehicleInPlace();
+            if (vehicle) {
+                vehicle->setRootMatrix(physicsWorld->chassisWorldMatrix());
+                if (physicsWorld->hasVehicleConstraint()) {
+                    for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
+                        if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
+                            vehicle->setNodeWorldMatrixOverride(
+                                *vehicleWheelNodeIndices[w],
+                                physicsWorld->wheelWorldMatrix(w)
+                            );
+                        }
+                    }
+                }
+                vehicle->updateWorldTransforms();
+            }
+        }
         bool sceneReset = false;
         if (window->consumeSceneResetRequested() && physicsWorld) {
             std::string resetError;
@@ -4285,6 +4340,7 @@ int main(int argc, char** argv) {
             waterVisualTimeSec = 0.0;
             exhaustSmokeSystem.reset();
             tireMudSystem.reset();
+            dirtClodSystem.reset();
             std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
             std::fill(vehicleWetness.mud_grid.begin(), vehicleWetness.mud_grid.end(), 0.0f);
             std::fill(vehicleWetness.upload_bytes.begin(), vehicleWetness.upload_bytes.end(), std::uint8_t{0});
@@ -4292,10 +4348,12 @@ int main(int argc, char** argv) {
             vehicleWetness.wheel_outer_mud.fill(0.0f);
             vehicleWetness.wheel_wetness.fill(0.0f);
             vehicleWetness.wheel_clean_inner_r.fill(1.0f);
+            vehicleWetness.wheel_sand_dust.fill(0.0f);
             vehicleWetness.has_active = false;
             vehicleWetness.mud_has_active = false;
             vehicleWetness.gpu_initialized = false;
             camera.reset();
+            prevShiftDown = false;
             showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
             if (vehicle && physicsWorld->hasChassisBody()) {
                 vehicle->clearNodeWorldMatrixOverrides();
@@ -4371,13 +4429,23 @@ int main(int argc, char** argv) {
         if (window->isFocused()) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             if (keys) {
-                if (camera.mode() == offroad::renderer::CameraMode::FreeFly) {
+                const bool freeFlyActive = (camera.mode() == offroad::renderer::CameraMode::FreeFly);
+                if (freeFlyActive) {
                     cameraInput.move_forward = keys[SDL_SCANCODE_UP];
                     cameraInput.move_backward = keys[SDL_SCANCODE_DOWN];
                     cameraInput.strafe_left = keys[SDL_SCANCODE_LEFT];
                     cameraInput.strafe_right = keys[SDL_SCANCODE_RIGHT];
                     cameraInput.speed_boost = keys[SDL_SCANCODE_LSHIFT];
                 }
+                const bool freeFlyCameraMoving = freeFlyActive &&
+                    (cameraInput.move_forward || cameraInput.move_backward ||
+                     cameraInput.strafe_left || cameraInput.strafe_right);
+                const bool shiftDown = (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) ||
+                                       ((SDL_GetModState() & SDL_KMOD_SHIFT) != 0);
+                if (shiftDown && !prevShiftDown && !freeFlyCameraMoving && physicsWorld) {
+                    physicsWorld->toggleLowRange();
+                }
+                prevShiftDown = shiftDown;
 
                 const bool steerLeft = keys[SDL_SCANCODE_A];
                 const bool steerRight = keys[SDL_SCANCODE_D];
@@ -4506,24 +4574,47 @@ int main(int argc, char** argv) {
                 mw.width_m = 0.275f;
                 mw.angular_velocity_rad_s = wt.angular_velocity_rad_s;
                 mw.longitudinal_slip = wt.longitudinal_slip;
+                mw.sand_factor = wt.sand_factor;
+                mw.dig_intensity = std::clamp(wt.wheel_dig_rate_mps / 0.10f, 0.0f, 1.5f);
                 mw.contact_point_world = wt.contact_point_world;
                 mw.contact_normal_world = wt.contact_normal_world;
                 mw.contact_longitudinal_world = wt.contact_longitudinal_world;
                 mw.contact_lateral_world = wt.contact_lateral_world;
                 mw.wheel_world_velocity_mps = smokeIn.vehicle_velocity_mps;
             }
+            mudIn.wind = windSystem.state();
             tireMudSystem.update(mudIn, deltaSeconds);
+
+            offroad::world::DirtClodUpdateInput clodIn{};
+            clodIn.valid = true;
+            clodIn.paused = physicsWorld->isPaused();
+            clodIn.terrain = loadedTerrainData ? &(*loadedTerrainData) : nullptr;
+            for (std::size_t wi = 0; wi < 4; ++wi) {
+                const auto& wt = vt.wheels[wi];
+                auto& cw = clodIn.wheels[wi];
+                cw.has_contact = wt.has_contact;
+                cw.world_pos = wt.contact_point_world;
+                cw.angular_velocity_rad_s = wt.angular_velocity_rad_s;
+                cw.longitudinal_world = wt.contact_longitudinal_world;
+                cw.wheel_velocity_mps = smokeIn.vehicle_velocity_mps;
+            }
+            dirtClodSystem.update(clodIn, deltaSeconds);
         }
 
         if ((placementMoved || (physicsWorld && !physicsWorld->isPaused())) &&
             vehicle && physicsWorld && physicsWorld->hasChassisBody()) {
             vehicle->setRootMatrix(physicsWorld->interpolatedChassisWorldMatrix());
             if (physicsWorld->hasVehicleConstraint()) {
+                const auto vtRender = physicsWorld->vehicleTelemetry();
                 for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
                     if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
+                        auto wMat = physicsWorld->interpolatedWheelWorldMatrix(w);
+                        if (vtRender.valid) {
+                            wMat[13] -= vtRender.wheels[w].wheel_sinkage_m;
+                        }
                         vehicle->setNodeWorldMatrixOverride(
                             *vehicleWheelNodeIndices[w],
-                            physicsWorld->interpolatedWheelWorldMatrix(w)
+                            wMat
                         );
                     }
                 }
@@ -4723,6 +4814,39 @@ int main(int argc, char** argv) {
                         }
                     }
 
+                    // Source 3: Shattered dirt clods add local mud to the hitting wheel & adjacent arch
+                    if (!anyWheelInWater && !dirtClodSystem.lastShatterEvents().empty()) {
+                        for (const auto& ev : dirtClodSystem.lastShatterEvents()) {
+                            const std::size_t w = ev.wheel_index;
+                            if (w >= 4) {
+                                continue;
+                            }
+                            vehicleWetness.wheel_outer_mud[w] = std::min(
+                                1.0f,
+                                vehicleWetness.wheel_outer_mud[w] + ev.clod_radius_m * 0.22f
+                            );
+                            const bool isLeft = (w == 0 || w == 2);
+                            const bool isFront = (w == 0 || w == 1);
+                            const int xMin = isLeft ? 0 : 9;
+                            const int xMax = isLeft ? 2 : 11;
+                            const int zMin = isFront ? 2 : 14;
+                            const int zMax = isFront ? 9 : 22;
+                            const float splashAdd = ev.clod_radius_m * 0.08f;
+                            for (int iz = zMin; iz <= zMax; ++iz) {
+                                for (int iy = 0; iy < 12; ++iy) {
+                                    for (int ix = xMin; ix <= xMax; ++ix) {
+                                        const std::size_t mIdx =
+                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
+                                            static_cast<std::size_t>(ix);
+                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + splashAdd);
+                                    }
+                                }
+                            }
+                            mudUpdated = true;
+                            vehicleWetness.mud_has_active = true;
+                        }
+                    }
+
                     // Source 2: Continuous wheel-arch / sill / lower-door / bumper spray + radial wheel washing
                     if (vtWet.valid) {
                         constexpr float kWheelRadius = 0.39f;
@@ -4764,6 +4888,10 @@ int main(int argc, char** argv) {
                                             vehicleWetness.wheel_inner_mud[w] - 0.85f * hubSub * speedFactor * clampedDt
                                         );
                                     }
+                                    vehicleWetness.wheel_sand_dust[w] = std::max(
+                                        0.0f,
+                                        vehicleWetness.wheel_sand_dust[w] - 1.20f * speedFactor * clampedDt
+                                    );
                                 }
                                 continue;
                             }
@@ -4781,17 +4909,39 @@ int main(int argc, char** argv) {
                             }
                             const float surfaceGripFactor = vehicleWetness.has_active ? 1.0f : 0.70f;
                             const float sprayAmount = std::clamp((rimSpeed * 0.010f + slip * 0.055f) * surfaceGripFactor * clampedDt, 0.0f, 0.035f);
-                            const float outerMudAdd = sprayAmount * 1.5f;
-                            vehicleWetness.wheel_outer_mud[w] = std::min(1.0f, vehicleWetness.wheel_outer_mud[w] + outerMudAdd);
-                            if (vehicleWetness.wheel_outer_mud[w] > 0.45f) {
-                                vehicleWetness.wheel_inner_mud[w] = std::min(
-                                    vehicleWetness.wheel_outer_mud[w],
-                                    vehicleWetness.wheel_inner_mud[w] + outerMudAdd * 0.30f
+                            const bool onSand = wt.sand_factor > 0.35f;
+                            if (onSand) {
+                                // Sand dust grows faster when wheel actually spins/slips on sand (capped at 0.45)
+                                const float slipBoost = 0.35f + std::min(slip, 1.5f) * 1.40f + std::clamp((rimSpeed - 1.5f) * 0.08f, 0.0f, 0.6f);
+                                vehicleWetness.wheel_sand_dust[w] = std::min(
+                                    0.45f,
+                                    vehicleWetness.wheel_sand_dust[w] + sprayAmount * slipBoost * 0.85f
                                 );
-                            }
-                            if (vehicleWetness.wheel_outer_mud[w] > vehicleWetness.wheel_inner_mud[w] &&
-                                vehicleWetness.wheel_wetness[w] < 0.05f) {
-                                vehicleWetness.wheel_clean_inner_r[w] = std::min(1.0f, vehicleWetness.wheel_clean_inner_r[w] + sprayAmount * 1.6f);
+                                if (vehicleWetness.wheel_outer_mud[w] > 0.32f) {
+                                    vehicleWetness.wheel_outer_mud[w] = std::max(0.32f, vehicleWetness.wheel_outer_mud[w] - sprayAmount * 1.8f);
+                                } else {
+                                    vehicleWetness.wheel_outer_mud[w] = std::min(0.32f, vehicleWetness.wheel_outer_mud[w] + sprayAmount * 0.45f);
+                                }
+                                if (vehicleWetness.wheel_inner_mud[w] > 0.18f) {
+                                    vehicleWetness.wheel_inner_mud[w] = std::max(0.18f, vehicleWetness.wheel_inner_mud[w] - sprayAmount * 1.2f);
+                                } else {
+                                    vehicleWetness.wheel_inner_mud[w] = std::min(0.18f, vehicleWetness.wheel_inner_mud[w] + sprayAmount * 0.15f);
+                                }
+                            } else {
+                                // Calm driving on solid dirt gradually sheds sand dust
+                                vehicleWetness.wheel_sand_dust[w] = std::max(0.0f, vehicleWetness.wheel_sand_dust[w] - sprayAmount * 1.1f);
+                                const float outerMudAdd = sprayAmount * 1.5f;
+                                vehicleWetness.wheel_outer_mud[w] = std::min(1.0f, vehicleWetness.wheel_outer_mud[w] + outerMudAdd);
+                                if (vehicleWetness.wheel_outer_mud[w] > 0.45f) {
+                                    vehicleWetness.wheel_inner_mud[w] = std::min(
+                                        vehicleWetness.wheel_outer_mud[w],
+                                        vehicleWetness.wheel_inner_mud[w] + outerMudAdd * 0.30f
+                                    );
+                                }
+                                if (vehicleWetness.wheel_outer_mud[w] > vehicleWetness.wheel_inner_mud[w] &&
+                                    vehicleWetness.wheel_wetness[w] < 0.05f) {
+                                    vehicleWetness.wheel_clean_inner_r[w] = std::min(1.0f, vehicleWetness.wheel_clean_inner_r[w] + sprayAmount * 1.6f);
+                                }
                             }
                             const bool isLeft = (w == 0 || w == 2);
                             const bool isFront = (w == 0 || w == 1);
@@ -4997,13 +5147,15 @@ int main(int argc, char** argv) {
                     }
                     if (vehicleWetness.wheel_inner_mud[w] > 0.001f ||
                         vehicleWetness.wheel_outer_mud[w] > 0.001f ||
-                        vehicleWetness.wheel_wetness[w] > 0.001f) {
+                        vehicleWetness.wheel_wetness[w] > 0.001f ||
+                        vehicleWetness.wheel_sand_dust[w] > 0.001f) {
                         anyWheelMud = true;
                     }
                     sceneUniforms.wheel_inner_mud[w] = vehicleWetness.wheel_inner_mud[w];
                     sceneUniforms.wheel_outer_mud[w] = vehicleWetness.wheel_outer_mud[w];
                     sceneUniforms.wheel_wetness[w] = vehicleWetness.wheel_wetness[w];
                     sceneUniforms.wheel_clean_inner_r[w] = vehicleWetness.wheel_clean_inner_r[w];
+                    sceneUniforms.sand_dust[w] = vehicleWetness.wheel_sand_dust[w];
                     if (vehicle && vehicleWheelNodeIndices[w].has_value()) {
                         const auto& wMat = vehicle->nodeWorldMatrix(*vehicleWheelNodeIndices[w]);
                         const auto& lc = vehicleWheelLocalBboxCenter[w];
@@ -5091,6 +5243,154 @@ int main(int argc, char** argv) {
                 vehicleDrawCommands.push_back(cmd);
             } else {
                 drawCommands.push_back(cmd);
+            }
+        }
+
+        if (dirtClodPrimitives.size() == offroad::world::DirtClodSystem::kMeshVariantCount) {
+            const auto camPos = camera.position();
+            constexpr float kMaxClodViewDistSq = 85.0f * 85.0f;
+
+            auto isClodVisible = [&](const std::array<float, 3>& p, float boundR) noexcept -> bool {
+                const float dx = p[0] - camPos[0];
+                const float dy = p[1] - camPos[1];
+                const float dz = p[2] - camPos[2];
+                if (dx * dx + dy * dy + dz * dz > kMaxClodViewDistSq) {
+                    return false;
+                }
+                const float cx = viewProj[0] * p[0] + viewProj[4] * p[1] + viewProj[8]  * p[2] + viewProj[12];
+                const float cy = viewProj[1] * p[0] + viewProj[5] * p[1] + viewProj[9]  * p[2] + viewProj[13];
+                const float cw = viewProj[3] * p[0] + viewProj[7] * p[1] + viewProj[11] * p[2] + viewProj[15];
+                if (cw <= -boundR * 2.0f) {
+                    return false;
+                }
+                const float limit = std::max(0.5f, cw) + boundR * 2.5f + 0.5f;
+                return std::abs(cx) <= limit && std::abs(cy) <= limit;
+            };
+
+            auto buildTrs = [](
+                const std::array<float, 3>& p,
+                const std::array<float, 3>& rot,
+                const std::array<float, 3>& s
+            ) noexcept -> std::array<float, 16> {
+                const float cx = std::cos(rot[0]);
+                const float sx = std::sin(rot[0]);
+                const float cy = std::cos(rot[1]);
+                const float sy = std::sin(rot[1]);
+                const float cz = std::cos(rot[2]);
+                const float sz = std::sin(rot[2]);
+                // R = Ry * Rx * Rz (column-major) * S
+                const float m00 = (cy * cz + sy * sx * sz) * s[0];
+                const float m10 = (cx * sz) * s[0];
+                const float m20 = (-sy * cz + cy * sx * sz) * s[0];
+                const float m01 = (-cy * sz + sy * sx * cz) * s[1];
+                const float m11 = (cx * cz) * s[1];
+                const float m21 = (sy * sz + cy * sx * cz) * s[1];
+                const float m02 = (sy * cx) * s[2];
+                const float m12 = (-sx) * s[2];
+                const float m22 = (cy * cx) * s[2];
+                return {
+                    m00, m10, m20, 0.0f,
+                    m01, m11, m21, 0.0f,
+                    m02, m12, m22, 0.0f,
+                    p[0], p[1], p[2], 1.0f
+                };
+            };
+
+            auto buildAlignedTrs = [](
+                const std::array<float, 3>& p,
+                const std::array<float, 3>& upN,
+                float yaw,
+                const std::array<float, 3>& s
+            ) noexcept -> std::array<float, 16> {
+                const float refX = (std::abs(upN[2]) < 0.9f) ? 0.0f : 1.0f;
+                const float refZ = (std::abs(upN[2]) < 0.9f) ? 1.0f : 0.0f;
+                // tangent X = normalize(cross(ref, upN))
+                float tx = 0.0f * upN[2] - refZ * upN[1];
+                float ty = refZ * upN[0] - refX * upN[2];
+                float tz = refX * upN[1] - 0.0f * upN[0];
+                const float tLen = std::sqrt(tx * tx + ty * ty + tz * tz);
+                if (tLen > 1.0e-6f) {
+                    tx /= tLen; ty /= tLen; tz /= tLen;
+                } else {
+                    tx = 1.0f; ty = 0.0f; tz = 0.0f;
+                }
+                // bitangent Z = cross(X, upN)
+                const float bx = ty * upN[2] - tz * upN[1];
+                const float by = tz * upN[0] - tx * upN[2];
+                const float bz = tx * upN[1] - ty * upN[0];
+                const float cy = std::cos(yaw);
+                const float sy = std::sin(yaw);
+                // Rotate X and Z around upN by yaw, then scale
+                const float ax0 = (tx * cy - bx * sy) * s[0];
+                const float ax1 = (ty * cy - by * sy) * s[0];
+                const float ax2 = (tz * cy - bz * sy) * s[0];
+                const float az0 = (tx * sy + bx * cy) * s[2];
+                const float az1 = (ty * sy + by * cy) * s[2];
+                const float az2 = (tz * sy + bz * cy) * s[2];
+                return {
+                    ax0, ax1, ax2, 0.0f,
+                    upN[0] * s[1], upN[1] * s[1], upN[2] * s[1], 0.0f,
+                    az0, az1, az2, 0.0f,
+                    p[0], p[1], p[2], 1.0f
+                };
+            };
+
+            auto emitClodDraw = [&](
+                std::uint8_t variant,
+                const std::array<float, 16>& modelMat,
+                const std::array<float, 3>& col,
+                float roughness
+            ) {
+                const auto& meshPrim = dirtClodPrimitives[variant % offroad::world::DirtClodSystem::kMeshVariantCount];
+                const auto lightMvp = offroad::renderer::mulMat4(lightViewProj, modelMat);
+                offroad::renderer::StaticMeshDrawCommand cmd;
+                cmd.vertex_buffer = meshPrim.vertex_buffer.handle();
+                cmd.index_buffer = meshPrim.index_buffer.handle();
+                cmd.index_count = meshPrim.index_count;
+                cmd.pipeline = meshPipeline->handle();
+                cmd.shadow_pipeline = shadowPipeline->handle();
+                std::memcpy(cmd.push_constants.model, modelMat.data(), sizeof(cmd.push_constants.model));
+                cmd.push_constants.base_color[0] = col[0];
+                cmd.push_constants.base_color[1] = col[1];
+                cmd.push_constants.base_color[2] = col[2];
+                cmd.push_constants.base_color[3] = roughness;
+                cmd.push_constants.flags[2] = 5u;
+                std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
+                drawCommands.push_back(cmd);
+            };
+
+            for (const auto& clod : dirtClodSystem.clods()) {
+                if (clod.shattered || !isClodVisible(clod.pos, clod.radius_m * 1.8f)) {
+                    continue;
+                }
+                emitClodDraw(
+                    clod.mesh_variant,
+                    buildAlignedTrs(clod.pos, clod.up_normal, clod.rotation_rad[1], clod.scale),
+                    clod.color,
+                    clod.roughness
+                );
+            }
+
+            if (dirtClodSystem.activeFragmentCount() > 0) {
+                for (const auto& frag : dirtClodSystem.fragments()) {
+                    if (!frag.active || frag.current_scale_factor <= 0.01f) {
+                        continue;
+                    }
+                    const std::array<float, 3> s{
+                        frag.base_scale[0] * frag.current_scale_factor,
+                        frag.base_scale[1] * frag.current_scale_factor,
+                        frag.base_scale[2] * frag.current_scale_factor
+                    };
+                    if (!isClodVisible(frag.pos, 0.12f)) {
+                        continue;
+                    }
+                    emitClodDraw(
+                        frag.mesh_variant,
+                        buildTrs(frag.pos, frag.rotation_rad, s),
+                        frag.color,
+                        frag.roughness
+                    );
+                }
             }
         }
 
@@ -5184,8 +5484,10 @@ int main(int argc, char** argv) {
         int curHudGear = 0;
         std::uint32_t curHudSpeedKmh = 0;
         bool curHudParkingBrake = false;
+        bool curHudLowRange = false;
         if (physicsWorld) {
             curHudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
+            curHudLowRange = physicsWorld->isLowRange();
             const auto vtHud = physicsWorld->vehicleTelemetry();
             if (vtHud.valid) {
                 curHudGear = vtHud.current_gear;
@@ -5197,6 +5499,7 @@ int main(int argc, char** argv) {
             curHudGear != lastHudGear ||
             curHudSpeedKmh != lastHudSpeedKmh ||
             curHudParkingBrake != lastHudParkingBrake ||
+            curHudLowRange != lastHudLowRange ||
             curHudExtent.width != lastHudViewportW ||
             curHudExtent.height != lastHudViewportH;
         if (fpsCounter.hasSample() != lastOverlayHasSample ||
@@ -5276,6 +5579,7 @@ int main(int argc, char** argv) {
         }
         offroad::renderer::buildSortedSmokeBillboardVertices(
             exhaustSmokeSystem.particles(),
+            tireMudSystem.dustClouds(),
             camera.position(),
             smokeSortScratch,
             smokeVertices

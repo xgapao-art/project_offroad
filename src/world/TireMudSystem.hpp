@@ -1,10 +1,13 @@
 #pragma once
 
+#include "world/ExhaustSmokeSystem.hpp"
 #include "world/TerrainData.hpp"
+#include "world/WindSystem.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace offroad::world {
 
@@ -32,6 +35,8 @@ struct TireMudWheelInput {
     float width_m = 0.275f;
     float angular_velocity_rad_s = 0.0f;
     float longitudinal_slip = 0.0f;
+    float sand_factor = 0.0f;
+    float dig_intensity = 0.0f;
     std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
     std::array<float, 3> contact_normal_world{0.0f, 1.0f, 0.0f};
     std::array<float, 3> contact_longitudinal_world{0.0f, 0.0f, -1.0f};
@@ -51,6 +56,7 @@ struct TireMudInput {
     };
     std::array<TireMudWheelInput, 4> wheels{};
     const TerrainData* terrain = nullptr;
+    std::optional<WindState> wind;
 };
 
 struct MudClodParticle {
@@ -66,12 +72,14 @@ struct MudClodParticle {
     float angular_vel_rad_s = 0.0f;
     float shade = 0.5f;
     float seed = 0.0f;
+    float sand_factor = 0.0f;
 };
 
 /// Deterministic, allocation-free CPU mud & dirt clod ballistic particle simulator.
 class TireMudSystem {
 public:
     static constexpr std::size_t kMaxParticles = 512;
+    static constexpr std::size_t kMaxDustClouds = 256;
 
     explicit TireMudSystem(TireMudConfig config = {}) noexcept;
 
@@ -80,6 +88,8 @@ public:
 
     [[nodiscard]] std::size_t activeCount() const noexcept;
     [[nodiscard]] const std::array<MudClodParticle, kMaxParticles>& particles() const noexcept;
+    [[nodiscard]] const std::array<SmokeParticle, kMaxDustClouds>& dustClouds() const noexcept;
+    [[nodiscard]] std::size_t activeDustCloudCount() const noexcept;
     [[nodiscard]] std::uint64_t totalEmittedCount() const noexcept;
     [[nodiscard]] const TireMudConfig& config() const noexcept;
 
@@ -93,13 +103,18 @@ private:
     };
 
     void emitClod(const TireMudWheelInput& wheel, const ChassisOBB& obb, float rimSpeed, float intensity) noexcept;
+    void emitSandDustCloud(const TireMudWheelInput& wheel, float rimSpeed, float slip) noexcept;
     void resolveChassisCollision(MudClodParticle& p, const ChassisOBB& obb) const noexcept;
     std::size_t acquireSlot() noexcept;
+    std::size_t acquireDustSlot() noexcept;
 
     TireMudConfig config_{};
     std::array<MudClodParticle, kMaxParticles> particles_{};
+    std::array<SmokeParticle, kMaxDustClouds> dust_clouds_{};
     std::array<float, 4> wheel_emit_accum_{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> dust_emit_accum_{0.0f, 0.0f, 0.0f, 0.0f};
     std::size_t active_count_ = 0;
+    std::size_t active_dust_count_ = 0;
     std::uint64_t total_emitted_count_ = 0;
     std::uint32_t prng_state_ = 0x243F6A88u;
 };

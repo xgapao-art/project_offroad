@@ -479,6 +479,9 @@ GrassField generateGrassField(const TerrainData& terrain, const GrassConfig& con
                         if (wx >= chunkMaxX || wz >= chunkMaxZ) {
                             continue;
                         }
+                        if (evaluateSandFactor(wx, wz, terrain.config.sand_zone) > 0.25f) {
+                            continue;
+                        }
 
                         const auto normal = sampleTerrainNormal(terrain, wx, wz);
                         const float suitability = evaluateTerrainGrassSuitability(wx, wz, normal[1], config);

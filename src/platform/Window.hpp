@@ -79,6 +79,9 @@ public:
     bool consumeSceneResetRequested() noexcept;
 
     [[nodiscard]]
+    bool consumeVehicleRecoverRequested() noexcept;
+
+    [[nodiscard]]
     bool consumeCameraModeToggleRequested() noexcept;
 
     [[nodiscard]]
@@ -132,6 +135,7 @@ private:
     bool diagnostic_overlay_toggle_requested_ = false;
     bool placement_mode_toggle_requested_ = false;
     bool scene_reset_requested_ = false;
+    bool vehicle_recover_requested_ = false;
     bool camera_mode_toggle_requested_ = false;
     bool handbrake_toggle_requested_ = false;
     bool frame_pacing_diag_toggle_requested_ = false;

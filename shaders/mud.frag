@@ -56,9 +56,10 @@ void main() {
     vec3 lightDir = normalize(pc.sunDir.xyz);
     float ndotl = max(dot(worldN, lightDir), 0.0);
 
-    // Subtle earthy roughness variation & wet sheen on darker clods
+    // Subtle earthy roughness variation & bright ambient on light sand grains
     vec3 baseCol = fragColorAlpha.rgb * (0.78 + 0.42 * fineNoise);
-    vec3 ambient = baseCol * vec3(0.24, 0.26, 0.25);
+    float sandBright = smoothstep(0.30, 0.65, baseCol.r);
+    vec3 ambient = baseCol * mix(vec3(0.24, 0.26, 0.25), vec3(0.54, 0.52, 0.48), sandBright);
     vec3 diffuse = baseCol * vec3(0.98, 0.94, 0.86) * (0.88 * ndotl);
     outColor = vec4(ambient + diffuse, 1.0);
 }

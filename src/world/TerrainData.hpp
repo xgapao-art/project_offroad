@@ -21,6 +21,15 @@ struct WaterLagoonConfig {
     float world_size_z = 64.0f;
 };
 
+struct SandZoneConfig {
+    bool enabled = true;
+    float min_x = -23.0f;
+    float max_x = 23.0f;
+    float min_z = -78.0f;
+    float max_z = -32.0f;
+    float transition_m = 5.0f;
+};
+
 struct TerrainConfig {
     std::uint32_t sample_count_x = 401;
     std::uint32_t sample_count_z = 401;
@@ -29,7 +38,14 @@ struct TerrainConfig {
     float origin_z = -100.0f;
     std::uint32_t seed = 1337;
     WaterLagoonConfig lagoon{};
+    SandZoneConfig sand_zone{};
 };
+
+[[nodiscard]]
+float evaluateSandFactor(float x, float z, const SandZoneConfig& zone) noexcept;
+
+[[nodiscard]]
+float getSandFactor(float x, float z) noexcept;
 
 [[nodiscard]]
 bool validateTerrainConfig(

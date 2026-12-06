@@ -47,10 +47,31 @@ void TireMudSystem::reset() noexcept {
     for (auto& p : particles_) {
         p = MudClodParticle{};
     }
+    for (auto& dc : dust_clouds_) {
+        dc = SmokeParticle{};
+    }
     wheel_emit_accum_.fill(0.0f);
+    dust_emit_accum_.fill(0.0f);
     active_count_ = 0;
+    active_dust_count_ = 0;
     total_emitted_count_ = 0;
     prng_state_ = 0x243F6A88u;
+}
+
+std::size_t TireMudSystem::acquireDustSlot() noexcept {
+    std::size_t oldestIdx = 0;
+    float maxRelAge = -1.0f;
+    for (std::size_t i = 0; i < kMaxDustClouds; ++i) {
+        if (!dust_clouds_[i].active) {
+            return i;
+        }
+        const float relAge = dust_clouds_[i].age_sec / std::max(0.05f, dust_clouds_[i].max_lifetime_sec);
+        if (relAge > maxRelAge) {
+            maxRelAge = relAge;
+            oldestIdx = i;
+        }
+    }
+    return oldestIdx;
 }
 
 std::size_t TireMudSystem::acquireSlot() noexcept {
@@ -176,9 +197,12 @@ void TireMudSystem::emitClod(
         wheel.wheel_world_velocity_mps[2] * 0.35f + ejectBack[2] * treadThrow + normalDir[2] * upwardLoft + latDir[2] * latCone
     };
 
-    // Skewed clod size: many small grit grains + occasional larger mud clods
+    // Skewed clod size: fine sand grains on sand, larger mud clods on dirt
+    const float sand = std::clamp(wheel.sand_factor, 0.0f, 1.0f);
     const float sizeSkew = r0 * r0;
-    p.size_m = 0.016f + 0.048f * sizeSkew + 0.012f * intensity * r4;
+    const float mudSize = 0.016f + 0.048f * sizeSkew + 0.012f * intensity * r4;
+    const float sandSize = 0.011f + 0.020f * r0 + 0.008f * intensity * r4;
+    p.size_m = mudSize + (sandSize - mudSize) * sand;
     p.age_sec = 0.0f;
     p.settled_age_sec = 0.0f;
     p.max_lifetime_sec = config_.min_lifetime_sec +
@@ -187,6 +211,7 @@ void TireMudSystem::emitClod(
     p.angular_vel_rad_s = (r4 - 0.5f) * 18.0f;
     p.shade = 0.30f + 0.65f * r1;
     p.seed = r3;
+    p.sand_factor = sand;
 
     resolveChassisCollision(p, obb);
 
@@ -194,6 +219,73 @@ void TireMudSystem::emitClod(
         ++active_count_;
     }
     ++total_emitted_count_;
+}
+
+void TireMudSystem::emitSandDustCloud(
+    const TireMudWheelInput& wheel,
+    float rimSpeed,
+    float slip
+) noexcept {
+    const std::size_t idx = acquireDustSlot();
+    const bool wasActive = dust_clouds_[idx].active;
+
+    const float r0 = nextUnitFloat(prng_state_);
+    const float r1 = nextUnitFloat(prng_state_);
+    const float r2 = nextUnitFloat(prng_state_);
+    const float r3 = nextUnitFloat(prng_state_);
+    const float r4 = nextUnitFloat(prng_state_);
+
+    const auto longDir = normalizeOr(wheel.contact_longitudinal_world, {0.0f, 0.0f, -1.0f});
+    const auto latDir = normalizeOr(wheel.contact_lateral_world, {1.0f, 0.0f, 0.0f});
+    const auto normalDir = normalizeOr(wheel.contact_normal_world, {0.0f, 1.0f, 0.0f});
+    const float spinSign = (wheel.angular_velocity_rad_s >= 0.0f) ? 1.0f : -1.0f;
+    const std::array<float, 3> ejectBack{
+        -longDir[0] * spinSign,
+        -longDir[1] * spinSign,
+        -longDir[2] * spinSign
+    };
+
+    const float backOff = 0.14f + 0.14f * r0;
+    const float upOff = 0.08f + 0.12f * r1;
+    const float latOff = (r2 - 0.5f) * (wheel.width_m * 0.9f);
+
+    SmokeParticle& dc = dust_clouds_[idx];
+    dc.active = true;
+    dc.is_bubble = false;
+    dc.is_sand_dust = true;
+    dc.pos = {
+        wheel.contact_point_world[0] + ejectBack[0] * backOff + normalDir[0] * upOff + latDir[0] * latOff,
+        wheel.contact_point_world[1] + ejectBack[1] * backOff + normalDir[1] * upOff + latDir[1] * latOff,
+        wheel.contact_point_world[2] + ejectBack[2] * backOff + normalDir[2] * upOff + latDir[2] * latOff
+    };
+
+    const float intensity = std::clamp(slip * 0.65f + rimSpeed * 0.08f, 0.15f, 1.0f);
+    const float backSpeed = 0.65f + 1.15f * intensity + 0.50f * r3;
+    const float upSpeed = 0.25f + 0.45f * intensity + 0.20f * r4;
+    const float latSpeed = (r1 - 0.5f) * (0.45f + 0.85f * intensity);
+
+    dc.vel = {
+        wheel.wheel_world_velocity_mps[0] * 0.25f + ejectBack[0] * backSpeed + latDir[0] * latSpeed,
+        upSpeed,
+        wheel.wheel_world_velocity_mps[2] * 0.25f + ejectBack[2] * backSpeed + latDir[2] * latSpeed
+    };
+
+    dc.age_sec = 0.0f;
+    dc.max_lifetime_sec = 0.9f + 0.7f * r3; // 0.9 .. 1.6 s
+    dc.start_size_m = 0.18f + 0.14f * r0;    // 0.18 .. 0.32 m
+    dc.end_size_m = dc.start_size_m * (2.5f + 1.0f * r2); // 2.5x .. 3.5x expansion
+    dc.current_size_m = dc.start_size_m;
+    dc.initial_alpha = 0.14f + 0.10f * (0.5f * intensity + 0.5f * r4); // 0.14 .. 0.24
+    dc.current_alpha = 0.0f;
+    dc.darkness = 0.0f;
+    dc.rotation_rad = r2 * 6.2831853f;
+    dc.angular_vel_rad_s = (r4 - 0.5f) * 1.6f;
+    dc.seed = r1;
+    dc.submerged_depth_m = 0.0f;
+
+    if (!wasActive) {
+        ++active_dust_count_;
+    }
 }
 
 void TireMudSystem::update(const TireMudInput& input, float deltaSeconds) noexcept {
@@ -282,9 +374,55 @@ void TireMudSystem::update(const TireMudInput& input, float deltaSeconds) noexce
     }
     active_count_ = liveCount;
 
-    // 2. Emit new mud clods per wheel
+    // 1b. Advance soft wind-driven sand dust clouds
+    std::array<float, 3> windVel{0.35f, 0.0f, -0.15f};
+    if (input.wind.has_value()) {
+        windVel = {
+            input.wind->direction_xz[0] * input.wind->effective_speed_mps,
+            0.0f,
+            input.wind->direction_xz[1] * input.wind->effective_speed_mps
+        };
+    }
+    const float dustAirBlend = 1.0f - std::exp(-2.8f * dt);
+    std::size_t liveDustCount = 0;
+    for (auto& dc : dust_clouds_) {
+        if (!dc.active) {
+            continue;
+        }
+        dc.age_sec += dt;
+        if (dc.age_sec >= dc.max_lifetime_sec) {
+            dc.active = false;
+            continue;
+        }
+        const float lifeNorm = std::clamp(dc.age_sec / dc.max_lifetime_sec, 0.0f, 1.0f);
+        const float turb = std::sin(dc.age_sec * 4.5f + dc.seed * 19.0f) * 0.18f;
+        const std::array<float, 3> targetVel{
+            windVel[0] + turb,
+            0.22f + 0.12f * dc.seed, // Gentle upward rise (0.15 .. 0.35 m/s)
+            windVel[2] - turb * 0.7f
+        };
+        dc.vel[0] += (targetVel[0] - dc.vel[0]) * dustAirBlend;
+        dc.vel[1] += (targetVel[1] - dc.vel[1]) * dustAirBlend;
+        dc.vel[2] += (targetVel[2] - dc.vel[2]) * dustAirBlend;
+
+        dc.pos[0] += dc.vel[0] * dt;
+        dc.pos[1] += dc.vel[1] * dt;
+        dc.pos[2] += dc.vel[2] * dt;
+        dc.rotation_rad += dc.angular_vel_rad_s * dt;
+
+        const float expandT = 1.0f - std::pow(1.0f - lifeNorm, 1.4f);
+        dc.current_size_m = dc.start_size_m + (dc.end_size_m - dc.start_size_m) * expandT;
+        const float fadeIn = std::clamp(dc.age_sec / 0.12f, 0.0f, 1.0f);
+        const float fadeOut = std::pow(std::max(0.0f, 1.0f - lifeNorm), 1.35f);
+        dc.current_alpha = dc.initial_alpha * fadeIn * fadeOut;
+        ++liveDustCount;
+    }
+    active_dust_count_ = liveDustCount;
+
+    // 2. Emit new mud clods & sand dust clouds per wheel
     if (!input.valid) {
         wheel_emit_accum_.fill(0.0f);
+        dust_emit_accum_.fill(0.0f);
         return;
     }
 
@@ -296,6 +434,7 @@ void TireMudSystem::update(const TireMudInput& input, float deltaSeconds) noexce
 
         if (!w.has_contact || w.submerged_in_water || rimSpeed <= config_.min_rim_speed_mps) {
             wheel_emit_accum_[wi] = 0.0f;
+            dust_emit_accum_[wi] = 0.0f;
             continue;
         }
 
@@ -305,13 +444,28 @@ void TireMudSystem::update(const TireMudInput& input, float deltaSeconds) noexce
             0.05f,
             1.0f
         );
-        const float rate = config_.idle_rate_per_sec +
+        const float digBoost = std::clamp(sanitizeFinite(w.dig_intensity, 0.0f), 0.0f, 1.5f);
+        float rate = config_.idle_rate_per_sec +
             (config_.max_rate_per_sec - config_.idle_rate_per_sec) * intensity;
+        if (w.sand_factor > 0.4f) {
+            rate *= 1.0f + 1.35f * std::clamp(w.sand_factor, 0.0f, 1.0f) * (0.5f + 0.8f * std::min(slipFactor, 1.5f) + 0.9f * digBoost);
+        }
 
         wheel_emit_accum_[wi] += rate * dt;
         while (wheel_emit_accum_[wi] >= 1.0f) {
             wheel_emit_accum_[wi] -= 1.0f;
             emitClod(w, obb, rimSpeed, intensity);
+        }
+
+        if (w.sand_factor > 0.35f && (slipFactor > 0.18f || rimSpeed > 2.2f || digBoost > 0.05f)) {
+            const float dustRate = (8.0f + 18.0f * std::min(slipFactor, 1.2f) + 1.2f * std::min(rimSpeed, 8.0f) + 16.0f * digBoost) * w.sand_factor;
+            dust_emit_accum_[wi] += dustRate * dt;
+            while (dust_emit_accum_[wi] >= 1.0f) {
+                dust_emit_accum_[wi] -= 1.0f;
+                emitSandDustCloud(w, rimSpeed, slipFactor);
+            }
+        } else {
+            dust_emit_accum_[wi] = 0.0f;
         }
     }
 }
@@ -319,6 +473,9 @@ void TireMudSystem::update(const TireMudInput& input, float deltaSeconds) noexce
 std::size_t TireMudSystem::activeCount() const noexcept { return active_count_; }
 const std::array<MudClodParticle, TireMudSystem::kMaxParticles>&
 TireMudSystem::particles() const noexcept { return particles_; }
+const std::array<SmokeParticle, TireMudSystem::kMaxDustClouds>&
+TireMudSystem::dustClouds() const noexcept { return dust_clouds_; }
+std::size_t TireMudSystem::activeDustCloudCount() const noexcept { return active_dust_count_; }
 std::uint64_t TireMudSystem::totalEmittedCount() const noexcept { return total_emitted_count_; }
 const TireMudConfig& TireMudSystem::config() const noexcept { return config_; }
 

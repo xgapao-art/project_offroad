@@ -1,0 +1,123 @@
+#pragma once
+
+#include "assets/AssetModel.hpp"
+#include "world/TerrainData.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace offroad::world {
+
+struct DirtClodConfig {
+    std::uint32_t seed = 0x434C4F44u;
+    std::size_t clod_count = 260;
+    float min_radius_m = 0.08f;
+    float max_radius_m = 0.25f;
+    float water_clearance_m = 0.15f;
+    float wheel_hit_radius_m = 0.42f;
+    float gravity_mps2 = 9.81f;
+    float air_drag_per_sec = 0.45f;
+    float bounce_restitution = 0.25f;
+    float min_fragment_lifetime_sec = 1.5f;
+    float max_fragment_lifetime_sec = 3.0f;
+    float fragment_shrink_sec = 0.45f;
+    float max_delta_seconds = 0.10f;
+    float placement_half_extent_m = 68.0f;
+    float spawn_clearance_m = 2.5f;
+};
+
+struct DirtClodMeshData {
+    std::vector<offroad::assets::AssetVertex> vertices;
+    std::vector<std::uint32_t> indices;
+};
+
+struct DirtClod {
+    std::array<float, 3> pos{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> scale{0.12f, 0.10f, 0.12f};
+    std::array<float, 3> rotation_rad{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> up_normal{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> color{0.18f, 0.13f, 0.09f};
+    float radius_m = 0.12f;
+    float roughness = 0.92f;
+    std::uint8_t mesh_variant = 0;
+    bool shattered = false;
+};
+
+struct DirtClodFragment {
+    bool active = false;
+    std::array<float, 3> pos{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> vel{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> base_scale{0.03f, 0.03f, 0.03f};
+    std::array<float, 3> rotation_rad{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> angular_vel_rad_s{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> color{0.18f, 0.13f, 0.09f};
+    float roughness = 0.92f;
+    float age_sec = 0.0f;
+    float max_lifetime_sec = 2.0f;
+    float current_scale_factor = 1.0f;
+    std::uint8_t mesh_variant = 0;
+};
+
+struct DirtClodWheelInput {
+    bool has_contact = false;
+    std::array<float, 3> world_pos{0.0f, 0.0f, 0.0f};
+    float angular_velocity_rad_s = 0.0f;
+    std::array<float, 3> longitudinal_world{0.0f, 0.0f, -1.0f};
+    std::array<float, 3> wheel_velocity_mps{0.0f, 0.0f, 0.0f};
+};
+
+struct DirtClodUpdateInput {
+    bool valid = true;
+    bool paused = false;
+    std::array<DirtClodWheelInput, 4> wheels{};
+    const TerrainData* terrain = nullptr;
+};
+
+struct DirtClodShatterEvent {
+    std::size_t wheel_index = 0;
+    float clod_radius_m = 0.15f;
+    std::array<float, 3> world_pos{0.0f, 0.0f, 0.0f};
+};
+
+/// Generates 4 distinct procedural faceted/lumpy dirt clod mesh variants.
+[[nodiscard]]
+std::array<DirtClodMeshData, 4> buildProceduralDirtClodMeshes(std::uint32_t seed = 0x434C4F44u);
+
+/// Deterministic, allocation-free-during-update system of shatterable terrain dirt clods.
+class DirtClodSystem {
+public:
+    static constexpr std::size_t kMeshVariantCount = 4;
+    static constexpr std::size_t kMaxFragments = 512;
+
+    explicit DirtClodSystem(DirtClodConfig config = {}) noexcept;
+
+    void populate(const TerrainData& terrain, std::array<float, 2> avoidSpawnXZ = {0.0f, 0.0f});
+    void reset() noexcept;
+    void update(const DirtClodUpdateInput& input, float deltaSeconds) noexcept;
+
+    [[nodiscard]] const std::vector<DirtClod>& clods() const noexcept;
+    [[nodiscard]] std::size_t intactClodCount() const noexcept;
+    [[nodiscard]] const std::array<DirtClodFragment, kMaxFragments>& fragments() const noexcept;
+    [[nodiscard]] std::size_t activeFragmentCount() const noexcept;
+    [[nodiscard]] const std::vector<DirtClodShatterEvent>& lastShatterEvents() const noexcept;
+    [[nodiscard]] const DirtClodConfig& config() const noexcept;
+
+private:
+    void shatterClod(
+        DirtClod& clod,
+        std::size_t wheelIndex,
+        const DirtClodWheelInput& wheel
+    ) noexcept;
+    std::size_t acquireFragmentSlot() noexcept;
+
+    DirtClodConfig config_{};
+    std::vector<DirtClod> clods_;
+    std::array<DirtClodFragment, kMaxFragments> fragments_{};
+    std::vector<DirtClodShatterEvent> last_shatter_events_;
+    std::size_t active_fragment_count_ = 0;
+    std::uint32_t prng_state_ = 0x434C4F44u;
+};
+
+} // namespace offroad::world

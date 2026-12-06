@@ -32,6 +32,9 @@ struct WheelContactSample {
     bool brake_active = false;
     bool handbrake_active = false;
     float vehicle_speed_mps = 0.0f;
+    float sand_factor = 0.0f;
+    float dig_intensity = 0.0f;
+    float wheel_sinkage_m = 0.0f;
 };
 
 struct TireTrackSegment {
@@ -49,6 +52,11 @@ struct TireTrackSegment {
 class TireTrackSystem {
 public:
     static constexpr std::size_t kWheelCount = 4;
+    static constexpr std::uint32_t kRutGridResolution = 1024;
+    static constexpr float kRutGridMinX = -80.0f;
+    static constexpr float kRutGridMinZ = -80.0f;
+    static constexpr float kRutGridSizeM = 160.0f;
+    static constexpr float kRutGridMaxDepthM = 0.50f;
 
     explicit TireTrackSystem(TireTrackConfig config = {});
 
@@ -60,6 +68,12 @@ public:
     [[nodiscard]] std::size_t totalSegmentsGenerated() const noexcept;
     [[nodiscard]] const TireTrackConfig& config() const noexcept;
 
+    /// Bilinear O(1) lookup of persistent CPU rut depth in meters at world (x, z).
+    [[nodiscard]] float sampleRutDepth(float worldX, float worldZ) const noexcept;
+
+    /// Central-difference gradient (dDepth/dx, dDepth/dz) pointing toward deeper rut center.
+    [[nodiscard]] std::array<float, 2> sampleRutGradientXZ(float worldX, float worldZ) const noexcept;
+
 private:
     struct WheelTrackState {
         bool has_anchor = false;
@@ -67,11 +81,20 @@ private:
         std::array<float, 3> anchor_lateral{1.0f, 0.0f, 0.0f};
         bool has_prev_dir = false;
         std::array<float, 3> prev_dir{0.0f, 0.0f, 0.0f};
+        float last_dig_stamp_sinkage_m = 0.0f;
     };
+
+    void stampRutSegment(
+        const std::array<float, 3>& startPos,
+        const std::array<float, 3>& endPos,
+        float widthM,
+        float depthM
+    ) noexcept;
 
     TireTrackConfig config_{};
     std::array<WheelTrackState, kWheelCount> wheel_states_{};
     std::vector<TireTrackSegment> pending_segments_{};
+    std::vector<std::uint16_t> rut_depth_grid_;
     std::size_t total_segments_generated_ = 0;
 };
 

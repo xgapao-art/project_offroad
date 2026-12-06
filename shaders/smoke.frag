@@ -85,10 +85,16 @@ void main() {
         discard;
     }
 
-    // Dark dense diesel soot core transitioning to softer, slightly lighter gray outer wisps
+    // Dark dense diesel soot core transitioning to softer outer wisps; keep warm sand dust bright
     float topShade = clamp(fragCornerUV.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 coreColor = fragColorAlpha.rgb * 0.58;
-    vec3 outerColor = fragColorAlpha.rgb * (1.12 + 0.18 * topShade) + vec3(0.025);
+    float isSandDust = smoothstep(0.55, 0.72, fragColorAlpha.r) *
+                       smoothstep(0.10, 0.22, fragColorAlpha.r - fragColorAlpha.b);
+    vec3 sootCore = fragColorAlpha.rgb * 0.58;
+    vec3 sootOuter = fragColorAlpha.rgb * (1.12 + 0.18 * topShade) + vec3(0.025);
+    vec3 sandCore = fragColorAlpha.rgb * 0.94;
+    vec3 sandOuter = fragColorAlpha.rgb * (1.03 + 0.08 * topShade);
+    vec3 coreColor = mix(sootCore, sandCore, isSandDust);
+    vec3 outerColor = mix(sootOuter, sandOuter, isSandDust);
     vec3 col = mix(outerColor, coreColor, coreMask);
     outColor = vec4(col, alpha);
 }
