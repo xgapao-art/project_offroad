@@ -195,7 +195,7 @@ void testCreateMoveAndDestructionOrder() {
         CHECK(depth->format() == VK_FORMAT_D32_SFLOAT);
         CHECK(depth->extent().width == 1280);
         CHECK(depth->extent().height == 720);
-        CHECK(tracker.last_usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        CHECK(tracker.last_usage == (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
         CHECK(tracker.last_view_aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
 
         VulkanDepthImage moved(std::move(*depth));

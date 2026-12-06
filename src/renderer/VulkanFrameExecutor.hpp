@@ -3,6 +3,7 @@
 #include "renderer/VulkanBuffer.hpp"
 #include "renderer/VulkanGrassPipeline.hpp"
 #include "renderer/VulkanMeshPipeline.hpp"
+#include "renderer/VulkanMudPipeline.hpp"
 #include "renderer/VulkanOverlayPipeline.hpp"
 #include "renderer/VulkanShadowPipeline.hpp"
 #include "renderer/VulkanSmokePipeline.hpp"
@@ -67,6 +68,42 @@ struct SmokeDrawData {
     std::span<VulkanBuffer> frame_vertex_buffers;
     std::span<const SmokeVertex> vertices;
     SmokePushConstants push_constants{};
+};
+
+struct MudDrawData {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    std::span<VulkanBuffer> frame_vertex_buffers;
+    std::span<const MudVertex> vertices;
+    MudPushConstants push_constants{};
+};
+
+struct SsrSceneCopyData {
+    VkImage color_image = VK_NULL_HANDLE;
+    VkImage depth_image = VK_NULL_HANDLE;
+    VkExtent2D extent{};
+    const StaticMeshDrawBatch* vehicle_draw_batch = nullptr;
+};
+
+struct EnvCubemapPassData {
+    VkImage color_image = VK_NULL_HANDLE;
+    std::array<VkImageView, 6> face_views{};
+    VkImage depth_image = VK_NULL_HANDLE;
+    VkImageView depth_view = VK_NULL_HANDLE;
+    std::uint32_t size = 128;
+    std::uint32_t mip_levels = 1;
+    std::uint32_t face_start = 0;
+    std::uint32_t face_count = 1;
+    VkPipeline front_cull_mesh_pipeline = VK_NULL_HANDLE;
+    VkPipeline double_sided_mesh_pipeline = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 6> scene_descriptor_sets{};
+    std::array<VkDescriptorSet, 6> water_descriptor_sets{};
+};
+
+struct VehicleWetnessUploadData {
+    VkImage image = VK_NULL_HANDLE;
+    std::span<const VulkanBuffer> frame_staging_buffers;
+    VkExtent3D extent{12, 40, 24};
 };
 
 struct GrassDrawData {
@@ -161,6 +198,33 @@ struct FrameExecutorOps {
         VkPipelineBindPoint,
         VkPipeline
     );
+    using CmdCopyImageFn = void (*)(
+        VkCommandBuffer,
+        VkImage,
+        VkImageLayout,
+        VkImage,
+        VkImageLayout,
+        std::uint32_t,
+        const VkImageCopy*
+    );
+    using CmdBlitImageFn = void (*)(
+        VkCommandBuffer,
+        VkImage,
+        VkImageLayout,
+        VkImage,
+        VkImageLayout,
+        std::uint32_t,
+        const VkImageBlit*,
+        VkFilter
+    );
+    using CmdCopyBufferToImageFn = void (*)(
+        VkCommandBuffer,
+        VkBuffer,
+        VkImage,
+        VkImageLayout,
+        std::uint32_t,
+        const VkBufferImageCopy*
+    );
     using CmdSetViewportFn = void (*)(
         VkCommandBuffer,
         std::uint32_t,
@@ -224,6 +288,9 @@ struct FrameExecutorOps {
     BeginCommandBufferFn begin_command_buffer = vkBeginCommandBuffer;
     EndCommandBufferFn end_command_buffer = vkEndCommandBuffer;
     CmdPipelineBarrierFn cmd_pipeline_barrier = vkCmdPipelineBarrier;
+    CmdCopyImageFn cmd_copy_image = vkCmdCopyImage;
+    CmdBlitImageFn cmd_blit_image = vkCmdBlitImage;
+    CmdCopyBufferToImageFn cmd_copy_buffer_to_image = vkCmdCopyBufferToImage;
     CmdBeginRenderingFn cmd_begin_rendering = vkCmdBeginRendering;
     CmdEndRenderingFn cmd_end_rendering = vkCmdEndRendering;
     QueueSubmitFn queue_submit = vkQueueSubmit;
@@ -295,7 +362,11 @@ public:
         const GrassDrawData* grass = nullptr,
         VulkanGrassDeformMask* grassDeformMask = nullptr,
         const WaterDrawData* water = nullptr,
-        VulkanWaterSim* waterSim = nullptr
+        VulkanWaterSim* waterSim = nullptr,
+        const MudDrawData* mud = nullptr,
+        const SsrSceneCopyData* ssr = nullptr,
+        const EnvCubemapPassData* envCubemap = nullptr,
+        const VehicleWetnessUploadData* vehicleWetness = nullptr
     );
 
     [[nodiscard]]
@@ -331,7 +402,11 @@ public:
         const GrassDrawData* grass = nullptr,
         VulkanGrassDeformMask* grassDeformMask = nullptr,
         const WaterDrawData* water = nullptr,
-        VulkanWaterSim* waterSim = nullptr
+        VulkanWaterSim* waterSim = nullptr,
+        const MudDrawData* mud = nullptr,
+        const SsrSceneCopyData* ssr = nullptr,
+        const EnvCubemapPassData* envCubemap = nullptr,
+        const VehicleWetnessUploadData* vehicleWetness = nullptr
     );
 
     [[nodiscard]]

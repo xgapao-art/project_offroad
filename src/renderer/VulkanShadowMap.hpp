@@ -50,7 +50,7 @@ std::optional<ShadowDepthFormatSelection> selectShadowDepthFormat(
 
 class VulkanShadowMap {
 public:
-    static constexpr std::uint32_t kDefaultResolution = 2048;
+    static constexpr std::uint32_t kDefaultResolution = 4096;
 
     [[nodiscard]]
     static std::optional<VulkanShadowMap> create(

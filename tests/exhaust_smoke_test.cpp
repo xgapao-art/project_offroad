@@ -250,6 +250,51 @@ void testSharedWindAdvectionAndZeroWind() {
           "Strong +X wind advects smoke particles along +X");
 }
 
+void testUnderwaterBubblesAndSurfacePop() {
+    offroad::world::ExhaustSmokeSystem sys;
+    auto in = makeInput(0.8f, 3200.0f, 0.7f);
+    in.water_enabled = true;
+    in.water_level_y = 1.0f; // exhaust at y ~ 0.31 is submerged 0.69 m below surface
+    in.water_min_x = -20.0f;
+    in.water_min_z = -20.0f;
+    in.water_size_x = 40.0f;
+    in.water_size_z = 40.0f;
+
+    bool sawBubble = false;
+    bool sawSmoke = false;
+    bool allBelowSurface = true;
+    for (int i = 0; i < 90; ++i) {
+        sys.update(in, 1.0f / 60.0f);
+        for (const auto& p : sys.particles()) {
+            if (!p.active) {
+                continue;
+            }
+            if (p.is_bubble) {
+                sawBubble = true;
+            } else {
+                sawSmoke = true;
+            }
+            if (p.pos[1] >= in.water_level_y) {
+                allBelowSurface = false;
+            }
+        }
+    }
+    check(sawBubble && !sawSmoke, "Submerged exhaust emits bubbles and suppresses smoke");
+    check(allBelowSurface, "Underwater bubbles pop at water surface and never fly into air");
+
+    // Idle emits fewer bubbles than full throttle
+    offroad::world::ExhaustSmokeSystem idleSys;
+    auto idleIn = in;
+    idleIn.throttle = 0.0f;
+    idleIn.engine_rpm = 900.0f;
+    idleIn.acoustic_load = 0.0f;
+    for (int i = 0; i < 60; ++i) {
+        idleSys.update(idleIn, 1.0f / 60.0f);
+    }
+    check(sys.totalEmittedCount() > idleSys.totalEmittedCount() * 3,
+          "Full throttle submerged exhaust emits significantly more bubbles than idle");
+}
+
 } // namespace
 
 int main() {
@@ -257,6 +302,7 @@ int main() {
     testWorldPositionIndependenceGrowthAndDecay();
     testPauseResetCapacityDeterminismAndSafety();
     testSharedWindAdvectionAndZeroWind();
+    testUnderwaterBubblesAndSurfacePop();
 
     if (gFailures == 0) {
         std::cout << "ALL EXHAUST SMOKE TESTS PASSED\n";

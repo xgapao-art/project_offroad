@@ -1,0 +1,325 @@
+#include "world/TireMudSystem.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace offroad::world {
+namespace {
+
+float sanitizeFinite(float v, float fallback) noexcept {
+    return std::isfinite(v) ? v : fallback;
+}
+
+float nextUnitFloat(std::uint32_t& state) noexcept {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) * (1.0f / 16777215.0f);
+}
+
+std::array<float, 3> normalizeOr(
+    const std::array<float, 3>& v,
+    const std::array<float, 3>& fallback
+) noexcept {
+    const float x = sanitizeFinite(v[0], fallback[0]);
+    const float y = sanitizeFinite(v[1], fallback[1]);
+    const float z = sanitizeFinite(v[2], fallback[2]);
+    const float len = std::sqrt(x * x + y * y + z * z);
+    if (len <= 1.0e-5f || !std::isfinite(len)) {
+        return fallback;
+    }
+    const float inv = 1.0f / len;
+    return {x * inv, y * inv, z * inv};
+}
+
+float dot3(const std::array<float, 3>& a, const std::array<float, 3>& b) noexcept {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+} // namespace
+
+TireMudSystem::TireMudSystem(TireMudConfig config) noexcept
+    : config_(config) {
+    reset();
+}
+
+void TireMudSystem::reset() noexcept {
+    for (auto& p : particles_) {
+        p = MudClodParticle{};
+    }
+    wheel_emit_accum_.fill(0.0f);
+    active_count_ = 0;
+    total_emitted_count_ = 0;
+    prng_state_ = 0x243F6A88u;
+}
+
+std::size_t TireMudSystem::acquireSlot() noexcept {
+    std::size_t oldestIdx = 0;
+    float maxRelAge = -1.0f;
+    for (std::size_t i = 0; i < kMaxParticles; ++i) {
+        if (!particles_[i].active) {
+            return i;
+        }
+        const float relAge = particles_[i].age_sec / std::max(0.05f, particles_[i].max_lifetime_sec);
+        if (relAge > maxRelAge) {
+            maxRelAge = relAge;
+            oldestIdx = i;
+        }
+    }
+    return oldestIdx;
+}
+
+void TireMudSystem::resolveChassisCollision(MudClodParticle& p, const ChassisOBB& obb) const noexcept {
+    const std::array<float, 3> rel{
+        p.pos[0] - obb.center[0],
+        p.pos[1] - obb.center[1],
+        p.pos[2] - obb.center[2]
+    };
+    const float lx = dot3(rel, obb.axis_x);
+    const float ly = dot3(rel, obb.axis_y);
+    const float lz = dot3(rel, obb.axis_z);
+
+    const float margin = p.size_m * 0.55f;
+    const float hx = obb.half_extents[0] + margin;
+    const float hy = obb.half_extents[1] + margin;
+    const float hz = obb.half_extents[2] + margin;
+
+    if (std::abs(lx) >= hx || std::abs(ly) >= hy || std::abs(lz) >= hz) {
+        return;
+    }
+
+    const float penX = hx - std::abs(lx);
+    const float penY = hy - std::abs(ly);
+    const float penZ = hz - std::abs(lz);
+
+    std::array<float, 3> worldNormal{0.0f, 1.0f, 0.0f};
+    float pushDist = 0.0f;
+    if (penX <= penY && penX <= penZ) {
+        const float sgn = (lx >= 0.0f) ? 1.0f : -1.0f;
+        worldNormal = {obb.axis_x[0] * sgn, obb.axis_x[1] * sgn, obb.axis_x[2] * sgn};
+        pushDist = penX + 0.005f;
+    } else if (penY <= penX && penY <= penZ) {
+        const float sgn = (ly >= 0.0f) ? 1.0f : -1.0f;
+        worldNormal = {obb.axis_y[0] * sgn, obb.axis_y[1] * sgn, obb.axis_y[2] * sgn};
+        pushDist = penY + 0.005f;
+    } else {
+        const float sgn = (lz >= 0.0f) ? 1.0f : -1.0f;
+        worldNormal = {obb.axis_z[0] * sgn, obb.axis_z[1] * sgn, obb.axis_z[2] * sgn};
+        pushDist = penZ + 0.005f;
+    }
+
+    p.pos[0] += worldNormal[0] * pushDist;
+    p.pos[1] += worldNormal[1] * pushDist;
+    p.pos[2] += worldNormal[2] * pushDist;
+
+    const float vn = dot3(p.vel, worldNormal);
+    if (vn < 0.0f) {
+        const float restitution = std::clamp(config_.chassis_restitution, 0.0f, 0.8f);
+        const float impulse = (1.0f + restitution) * vn;
+        p.vel[0] = (p.vel[0] - impulse * worldNormal[0]) * 0.72f;
+        p.vel[1] = (p.vel[1] - impulse * worldNormal[1]) * 0.72f;
+        p.vel[2] = (p.vel[2] - impulse * worldNormal[2]) * 0.72f;
+    }
+}
+
+void TireMudSystem::emitClod(
+    const TireMudWheelInput& wheel,
+    const ChassisOBB& obb,
+    float rimSpeed,
+    float intensity
+) noexcept {
+    const std::size_t idx = acquireSlot();
+    const bool wasActive = particles_[idx].active;
+
+    const float r0 = nextUnitFloat(prng_state_);
+    const float r1 = nextUnitFloat(prng_state_);
+    const float r2 = nextUnitFloat(prng_state_);
+    const float r3 = nextUnitFloat(prng_state_);
+    const float r4 = nextUnitFloat(prng_state_);
+
+    const std::array<float, 3> normalDir = normalizeOr(wheel.contact_normal_world, {0.0f, 1.0f, 0.0f});
+    const std::array<float, 3> longDir = normalizeOr(wheel.contact_longitudinal_world, {0.0f, 0.0f, -1.0f});
+    const std::array<float, 3> latDir = normalizeOr(wheel.contact_lateral_world, {1.0f, 0.0f, 0.0f});
+
+    // Positive angular velocity rotates forward -> bottom tread kicks dirt backward (-longDir).
+    const float rollSign = (wheel.angular_velocity_rad_s >= 0.0f) ? 1.0f : -1.0f;
+    const std::array<float, 3> ejectBack{
+        -rollSign * longDir[0],
+        -rollSign * longDir[1],
+        -rollSign * longDir[2]
+    };
+
+    const float radius = std::max(0.15f, sanitizeFinite(wheel.radius_m, 0.389f));
+    const float width = std::max(0.10f, sanitizeFinite(wheel.width_m, 0.275f));
+
+    // Spawn at rear-bottom tread exit, outside the contact patch
+    const float backOffset = radius * (0.58f + 0.16f * r0);
+    const float upOffset = 0.04f + 0.07f * r1;
+    const float latOffset = (r2 - 0.5f) * width * 0.90f;
+
+    MudClodParticle& p = particles_[idx];
+    p.active = true;
+    p.settled = false;
+    p.pos = {
+        wheel.contact_point_world[0] + ejectBack[0] * backOffset + normalDir[0] * upOffset + latDir[0] * latOffset,
+        wheel.contact_point_world[1] + ejectBack[1] * backOffset + normalDir[1] * upOffset + latDir[1] * latOffset,
+        wheel.contact_point_world[2] + ejectBack[2] * backOffset + normalDir[2] * upOffset + latDir[2] * latOffset
+    };
+
+    const float treadThrow = 0.42f * rimSpeed + 1.15f * intensity + 0.75f * r3;
+    const float upwardLoft = 0.85f + 2.15f * intensity + 0.85f * r4;
+    const float latCone = (r1 - 0.5f) * (0.65f + 1.15f * intensity);
+
+    p.vel = {
+        wheel.wheel_world_velocity_mps[0] * 0.35f + ejectBack[0] * treadThrow + normalDir[0] * upwardLoft + latDir[0] * latCone,
+        wheel.wheel_world_velocity_mps[1] * 0.35f + ejectBack[1] * treadThrow + normalDir[1] * upwardLoft + latDir[1] * latCone,
+        wheel.wheel_world_velocity_mps[2] * 0.35f + ejectBack[2] * treadThrow + normalDir[2] * upwardLoft + latDir[2] * latCone
+    };
+
+    // Skewed clod size: many small grit grains + occasional larger mud clods
+    const float sizeSkew = r0 * r0;
+    p.size_m = 0.016f + 0.048f * sizeSkew + 0.012f * intensity * r4;
+    p.age_sec = 0.0f;
+    p.settled_age_sec = 0.0f;
+    p.max_lifetime_sec = config_.min_lifetime_sec +
+        (config_.max_lifetime_sec - config_.min_lifetime_sec) * (0.25f + 0.75f * r3);
+    p.rotation_rad = r2 * 6.2831853f;
+    p.angular_vel_rad_s = (r4 - 0.5f) * 18.0f;
+    p.shade = 0.30f + 0.65f * r1;
+    p.seed = r3;
+
+    resolveChassisCollision(p, obb);
+
+    if (!wasActive) {
+        ++active_count_;
+    }
+    ++total_emitted_count_;
+}
+
+void TireMudSystem::update(const TireMudInput& input, float deltaSeconds) noexcept {
+    if (input.paused || !std::isfinite(deltaSeconds) || deltaSeconds <= 0.0f) {
+        return;
+    }
+
+    const float dt = std::min(deltaSeconds, config_.max_delta_seconds);
+
+    // Build chassis OBB from column-major 4x4 matrix
+    ChassisOBB obb{};
+    obb.axis_x = normalizeOr(
+        {input.chassis_world_matrix[0], input.chassis_world_matrix[1], input.chassis_world_matrix[2]},
+        {1.0f, 0.0f, 0.0f}
+    );
+    obb.axis_y = normalizeOr(
+        {input.chassis_world_matrix[4], input.chassis_world_matrix[5], input.chassis_world_matrix[6]},
+        {0.0f, 1.0f, 0.0f}
+    );
+    obb.axis_z = normalizeOr(
+        {input.chassis_world_matrix[8], input.chassis_world_matrix[9], input.chassis_world_matrix[10]},
+        {0.0f, 0.0f, 1.0f}
+    );
+    const auto& off = config_.chassis_obb_offset_local;
+    obb.center = {
+        sanitizeFinite(input.chassis_world_matrix[12], 0.0f) + obb.axis_x[0] * off[0] + obb.axis_y[0] * off[1] + obb.axis_z[0] * off[2],
+        sanitizeFinite(input.chassis_world_matrix[13], 0.0f) + obb.axis_x[1] * off[0] + obb.axis_y[1] * off[1] + obb.axis_z[1] * off[2],
+        sanitizeFinite(input.chassis_world_matrix[14], 0.0f) + obb.axis_x[2] * off[0] + obb.axis_y[2] * off[1] + obb.axis_z[2] * off[2]
+    };
+    obb.half_extents = config_.chassis_half_extents;
+
+    // 1. Advance active ballistic clods
+    std::size_t liveCount = 0;
+    const float airDrag = std::exp(-config_.air_drag_per_sec * dt);
+    for (auto& p : particles_) {
+        if (!p.active) {
+            continue;
+        }
+        p.age_sec += dt;
+        if (p.settled) {
+            p.settled_age_sec += dt;
+            if (p.settled_age_sec >= config_.settled_fade_sec || p.age_sec >= p.max_lifetime_sec) {
+                p.active = false;
+                continue;
+            }
+            ++liveCount;
+            continue;
+        }
+
+        if (p.age_sec >= p.max_lifetime_sec) {
+            p.active = false;
+            continue;
+        }
+
+        p.vel[1] -= config_.gravity_mps2 * dt;
+        p.vel[0] *= airDrag;
+        p.vel[1] *= airDrag;
+        p.vel[2] *= airDrag;
+
+        p.pos[0] += p.vel[0] * dt;
+        p.pos[1] += p.vel[1] * dt;
+        p.pos[2] += p.vel[2] * dt;
+        p.rotation_rad += p.angular_vel_rad_s * dt;
+
+        resolveChassisCollision(p, obb);
+
+        if (input.terrain != nullptr) {
+            const float groundY = input.terrain->sampleHeight(p.pos[0], p.pos[2]);
+            const float halfSize = p.size_m * 0.45f;
+            if (std::isfinite(groundY) && p.pos[1] - halfSize <= groundY) {
+                p.pos[1] = groundY + halfSize;
+                if (p.vel[1] < -1.05f) {
+                    p.vel[1] = -p.vel[1] * config_.restitution;
+                    p.vel[0] *= 0.55f;
+                    p.vel[2] *= 0.55f;
+                    p.angular_vel_rad_s *= 0.5f;
+                } else {
+                    p.vel = {0.0f, 0.0f, 0.0f};
+                    p.angular_vel_rad_s = 0.0f;
+                    p.settled = true;
+                    p.settled_age_sec = 0.0f;
+                }
+            }
+        }
+        ++liveCount;
+    }
+    active_count_ = liveCount;
+
+    // 2. Emit new mud clods per wheel
+    if (!input.valid) {
+        wheel_emit_accum_.fill(0.0f);
+        return;
+    }
+
+    for (std::size_t wi = 0; wi < 4; ++wi) {
+        const auto& w = input.wheels[wi];
+        const float radius = std::max(0.0f, sanitizeFinite(w.radius_m, 0.0f));
+        const float angVel = sanitizeFinite(w.angular_velocity_rad_s, 0.0f);
+        const float rimSpeed = std::abs(angVel) * radius;
+
+        if (!w.has_contact || w.submerged_in_water || rimSpeed <= config_.min_rim_speed_mps) {
+            wheel_emit_accum_[wi] = 0.0f;
+            continue;
+        }
+
+        const float slipFactor = std::clamp(std::abs(sanitizeFinite(w.longitudinal_slip, 0.0f)), 0.0f, 3.0f);
+        const float intensity = std::clamp(
+            (rimSpeed - config_.min_rim_speed_mps) / 8.0f + slipFactor * 0.35f,
+            0.05f,
+            1.0f
+        );
+        const float rate = config_.idle_rate_per_sec +
+            (config_.max_rate_per_sec - config_.idle_rate_per_sec) * intensity;
+
+        wheel_emit_accum_[wi] += rate * dt;
+        while (wheel_emit_accum_[wi] >= 1.0f) {
+            wheel_emit_accum_[wi] -= 1.0f;
+            emitClod(w, obb, rimSpeed, intensity);
+        }
+    }
+}
+
+std::size_t TireMudSystem::activeCount() const noexcept { return active_count_; }
+const std::array<MudClodParticle, TireMudSystem::kMaxParticles>&
+TireMudSystem::particles() const noexcept { return particles_; }
+std::uint64_t TireMudSystem::totalEmittedCount() const noexcept { return total_emitted_count_; }
+const TireMudConfig& TireMudSystem::config() const noexcept { return config_; }
+
+} // namespace offroad::world

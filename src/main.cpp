@@ -23,6 +23,7 @@
 #include "renderer/VulkanOverlayPipeline.hpp"
 #include "renderer/VulkanShadowMap.hpp"
 #include "renderer/VulkanShadowPipeline.hpp"
+#include "renderer/VulkanMudPipeline.hpp"
 #include "renderer/VulkanSmokePipeline.hpp"
 #include "renderer/VulkanPhysicalDevices.hpp"
 #include "renderer/VulkanQueueSelector.hpp"
@@ -34,6 +35,7 @@
 #include "renderer/VulkanWaterSim.hpp"
 #include "vehicle/VehicleHierarchy.hpp"
 #include "world/ExhaustSmokeSystem.hpp"
+#include "world/TireMudSystem.hpp"
 #include "world/GrassSystem.hpp"
 #include "world/TerrainData.hpp"
 #include "world/TerrainGenerator.hpp"
@@ -54,6 +56,8 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <functional>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -243,6 +247,42 @@ struct FramePacingTracker {
     }
 };
 
+enum class VehicleLightRole {
+    None,
+    BodyPaint,
+    Glass,
+    ChromeRim,
+    TireRubber,
+    BrakeTail,
+    Reverse,
+    AmberTurn
+};
+
+VehicleLightRole classifyVehicleLightMaterial(std::string_view materialName) noexcept {
+    if (materialName == "Mat_Body_Olive") {
+        return VehicleLightRole::BodyPaint;
+    }
+    if (materialName == "Mat_Glass_Dark") {
+        return VehicleLightRole::Glass;
+    }
+    if (materialName == "Mat_Wheel_Rim") {
+        return VehicleLightRole::ChromeRim;
+    }
+    if (materialName == "Mat_Tire_Rubber") {
+        return VehicleLightRole::TireRubber;
+    }
+    if (materialName == "Mat_TailLights") {
+        return VehicleLightRole::BrakeTail;
+    }
+    if (materialName == "Mat_Reverse_Light") {
+        return VehicleLightRole::Reverse;
+    }
+    if (materialName == "Mat_Amber_Lights") {
+        return VehicleLightRole::AmberTurn;
+    }
+    return VehicleLightRole::None;
+}
+
 struct UploadedPrimitive {
     offroad::renderer::VulkanBuffer vertex_buffer;
     offroad::renderer::VulkanBuffer index_buffer;
@@ -256,6 +296,8 @@ struct UploadedPrimitive {
     std::uint64_t vertex_hash = 0;
     std::uint64_t index_hash = 0;
     bool is_terrain = false;
+    VehicleLightRole light_role = VehicleLightRole::None;
+    std::uint32_t wheel_axis_mode = 0;
 };
 
 std::string formatMemoryPropertyFlags(VkMemoryPropertyFlags flags) {
@@ -304,7 +346,9 @@ bool uploadIndexedMeshToGpu(
     std::optional<std::size_t> vehicleNodeIndex = std::nullopt,
     bool doubleSided = false,
     bool hostVisibleDirect = false,
-    bool allowReadback = false
+    bool allowReadback = false,
+    VehicleLightRole lightRole = VehicleLightRole::None,
+    std::uint32_t wheelAxisMode = 0
 ) {
     if (vertices.empty() || indices.empty()) {
         return true;
@@ -374,7 +418,10 @@ bool uploadIndexedMeshToGpu(
         hostVisibleDirect,
         false,
         fnv1a64(vertexBytes),
-        fnv1a64(indexBytes)
+        fnv1a64(indexBytes),
+        false,
+        lightRole,
+        wheelAxisMode
     });
     return true;
 }
@@ -398,10 +445,12 @@ bool uploadPrimitive(
 
     std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
     bool doubleSided = false;
+    VehicleLightRole lightRole = VehicleLightRole::None;
     if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
         const auto& mat = asset.materials[*primitive.material_index];
         std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), baseColor.begin());
         doubleSided = mat.double_sided;
+        lightRole = classifyVehicleLightMaterial(mat.name);
     }
 
     return uploadIndexedMeshToGpu(
@@ -416,7 +465,8 @@ bool uploadPrimitive(
         vehicleNodeIndex,
         doubleSided,
         hostVisibleDirect,
-        allowReadback
+        allowReadback,
+        lightRole
     );
 }
 
@@ -427,6 +477,8 @@ struct PendingMeshUpload {
     std::array<float, 16> model_matrix{};
     std::optional<std::size_t> vehicle_node_index;
     bool double_sided = false;
+    VehicleLightRole light_role = VehicleLightRole::None;
+    std::uint32_t wheel_axis_mode = 0;
 };
 
 bool uploadPendingMeshesBatched(
@@ -498,7 +550,10 @@ bool uploadPendingMeshesBatched(
             false,
             true,
             fnv1a64(vBytes),
-            fnv1a64(iBytes)
+            fnv1a64(iBytes),
+            false,
+            item.light_role,
+            item.wheel_axis_mode
         });
         ++bufPairIndex;
     }
@@ -535,6 +590,7 @@ void collectAssetPrimitivesRecursive(
                 const auto& mat = asset.materials[*primitive.material_index];
                 std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
                 item.double_sided = mat.double_sided;
+                item.light_role = classifyVehicleLightMaterial(mat.name);
             }
             outPending.push_back(item);
         }
@@ -595,6 +651,320 @@ bool uploadAssetToGpu(
     return uploadPendingMeshesBatched(device, commandPool, pending, outPrimitives, error, allowReadback);
 }
 
+std::optional<std::uint32_t> classifyWheelAxisMode(std::string_view nodeName) noexcept {
+    if (nodeName == "Wheel_FR" || nodeName == "Wheel_RR") {
+        return 0u; // +X outward
+    }
+    if (nodeName == "Wheel_FL" || nodeName == "Wheel_RL") {
+        return 1u; // -X outward
+    }
+    if (nodeName == "Spare_Wheel") {
+        return 2u; // +Z outward
+    }
+    return std::nullopt;
+}
+
+void buildRevolvedWheelPrimitive(
+    std::uint32_t axisMode,
+    std::span<const std::array<float, 4>> profile, // {axial, radius, nAxial, nRad}
+    offroad::assets::AssetPrimitive& outPrim
+) {
+    constexpr std::uint32_t kSegments = 32;
+    constexpr float kTwoPi = 6.28318530718f;
+    outPrim.topology = offroad::assets::PrimitiveTopology::Triangles;
+    outPrim.vertices.clear();
+    outPrim.indices.clear();
+
+    auto mapVec = [axisMode](float ax, float u, float v, float out[3]) {
+        if (axisMode == 0u) {
+            out[0] = ax; out[1] = u; out[2] = v;
+        } else if (axisMode == 1u) {
+            out[0] = -ax; out[1] = u; out[2] = v;
+        } else {
+            out[0] = u; out[1] = v; out[2] = ax;
+        }
+    };
+
+    const std::uint32_t pCount = static_cast<std::uint32_t>(profile.size());
+    outPrim.vertices.reserve(static_cast<std::size_t>(kSegments + 1) * pCount);
+    for (std::uint32_t s = 0; s <= kSegments; ++s) {
+        const float theta = kTwoPi * (static_cast<float>(s) / static_cast<float>(kSegments));
+        const float c = std::cos(theta);
+        const float sn = std::sin(theta);
+        for (std::uint32_t p = 0; p < pCount; ++p) {
+            const auto& pt = profile[p];
+            offroad::assets::AssetVertex v{};
+            mapVec(pt[0], pt[1] * c, pt[1] * sn, v.position);
+            mapVec(pt[2], pt[3] * c, pt[3] * sn, v.normal);
+            const float nLen = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
+            if (nLen > 1.0e-5f) {
+                v.normal[0] /= nLen; v.normal[1] /= nLen; v.normal[2] /= nLen;
+            }
+            v.texcoord0[0] = static_cast<float>(s) / static_cast<float>(kSegments);
+            v.texcoord0[1] = static_cast<float>(p) / static_cast<float>(std::max(1u, pCount - 1));
+            outPrim.vertices.push_back(v);
+        }
+    }
+
+    const bool flipWinding = (axisMode == 1u);
+    outPrim.indices.reserve(static_cast<std::size_t>(kSegments) * (pCount - 1) * 6);
+    for (std::uint32_t s = 0; s < kSegments; ++s) {
+        for (std::uint32_t p = 0; p + 1 < pCount; ++p) {
+            const std::uint32_t i0 = s * pCount + p;
+            const std::uint32_t i1 = (s + 1) * pCount + p;
+            const std::uint32_t i2 = (s + 1) * pCount + (p + 1);
+            const std::uint32_t i3 = s * pCount + (p + 1);
+            if (!flipWinding) {
+                outPrim.indices.push_back(i0); outPrim.indices.push_back(i1); outPrim.indices.push_back(i2);
+                outPrim.indices.push_back(i0); outPrim.indices.push_back(i2); outPrim.indices.push_back(i3);
+            } else {
+                outPrim.indices.push_back(i0); outPrim.indices.push_back(i2); outPrim.indices.push_back(i1);
+                outPrim.indices.push_back(i0); outPrim.indices.push_back(i3); outPrim.indices.push_back(i2);
+            }
+        }
+    }
+}
+
+void buildParametricWheelPrimitives(
+    std::uint32_t axisMode,
+    offroad::assets::AssetPrimitive& outTire,
+    offroad::assets::AssetPrimitive& outRim
+) {
+    // Watertight closed tire profile: rounded sidewall + shoulder + 0.389 m tread + inner bead seat
+    static constexpr std::array<std::array<float, 4>, 13> kTireProfile{{
+        {{-0.105f, 0.220f, -1.00f,  0.00f}},
+        {{-0.125f, 0.255f, -0.85f, -0.52f}},
+        {{-0.130f, 0.310f, -1.00f,  0.00f}},
+        {{-0.122f, 0.362f, -0.78f,  0.62f}},
+        {{-0.095f, 0.386f, -0.35f,  0.94f}},
+        {{ 0.000f, 0.389f,  0.00f,  1.00f}},
+        {{ 0.095f, 0.386f,  0.35f,  0.94f}},
+        {{ 0.122f, 0.362f,  0.78f,  0.62f}},
+        {{ 0.130f, 0.310f,  1.00f,  0.00f}},
+        {{ 0.125f, 0.255f,  0.85f, -0.52f}},
+        {{ 0.105f, 0.220f,  1.00f,  0.00f}},
+        {{ 0.105f, 0.220f,  0.00f, -1.00f}},
+        {{-0.105f, 0.220f,  0.00f, -1.00f}}
+    }};
+    buildRevolvedWheelPrimitive(axisMode, kTireProfile, outTire);
+
+    // Closed manifold Wolf/Modular steel rim: rear brake drum + inner barrel + deep dish + bolt flange + protruding axle hub
+    static constexpr std::array<std::array<float, 4>, 16> kRimProfile{{
+        {{-0.055f, 0.000f, -1.00f,  0.00f}}, // rear hub/brake drum center
+        {{-0.055f, 0.192f, -1.00f,  0.00f}}, // rear hub/brake drum outer wall
+        {{-0.105f, 0.192f,  0.00f, -1.00f}}, // inner barrel wall
+        {{-0.105f, 0.222f, -1.00f,  0.00f}}, // inner rim lip
+        {{ 0.118f, 0.222f,  0.00f,  1.00f}}, // outer rim barrel (meets tire bead)
+        {{ 0.122f, 0.218f,  0.71f,  0.71f}}, // outer beadlock bevel
+        {{ 0.122f, 0.195f,  1.00f,  0.00f}}, // outer rim lip face
+        {{ 0.064f, 0.175f,  0.37f, -0.93f}}, // deep dish bevel
+        {{ 0.070f, 0.095f,  1.00f,  0.00f}}, // modular dish face (16 holes live here)
+        {{ 0.078f, 0.044f,  0.98f,  0.20f}}, // 5-lug bolt circle flange
+        {{ 0.118f, 0.042f,  0.00f,  1.00f}}, // protruding axle hub cylinder
+        {{ 0.124f, 0.036f,  0.71f,  0.71f}}, // axle hub cap bevel
+        {{ 0.125f, 0.000f,  1.00f,  0.00f}}, // axle hub cap front face
+        {{ 0.125f, 0.000f,  1.00f,  0.00f}},
+        {{ 0.125f, 0.000f,  1.00f,  0.00f}},
+        {{ 0.125f, 0.000f,  1.00f,  0.00f}}
+    }};
+    buildRevolvedWheelPrimitive(axisMode, kRimProfile, outRim);
+}
+
+bool transitionImagesToShaderReadOneTime(
+    VkDevice device,
+    VkCommandPool commandPool,
+    VkQueue graphicsQueue,
+    std::span<const VkImageMemoryBarrier> barriers
+) {
+    if (barriers.empty()) {
+        return true;
+    }
+    if (device == VK_NULL_HANDLE || commandPool == VK_NULL_HANDLE || graphicsQueue == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkCommandBufferAllocateInfo cbAi{};
+    cbAi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbAi.commandPool = commandPool;
+    cbAi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbAi.commandBufferCount = 1;
+    VkCommandBuffer oneTimeCmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device, &cbAi, &oneTimeCmd) != VK_SUCCESS) {
+        return false;
+    }
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bool ok = (vkBeginCommandBuffer(oneTimeCmd, &bi) == VK_SUCCESS);
+    if (ok) {
+        vkCmdPipelineBarrier(
+            oneTimeCmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0, 0, nullptr, 0, nullptr,
+            static_cast<std::uint32_t>(barriers.size()), barriers.data()
+        );
+        ok = (vkEndCommandBuffer(oneTimeCmd) == VK_SUCCESS);
+    }
+    if (ok) {
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &oneTimeCmd;
+        ok = (vkQueueSubmit(graphicsQueue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) &&
+             (vkQueueWaitIdle(graphicsQueue) == VK_SUCCESS);
+    }
+    vkFreeCommandBuffers(device, commandPool, 1, &oneTimeCmd);
+    return ok;
+}
+
+void expandGlassWindowPrimitive(
+    std::string_view nodeName,
+    const offroad::assets::AssetPrimitive& src,
+    offroad::assets::AssetPrimitive& outDst
+) {
+    outDst = src;
+    if (outDst.vertices.empty() || outDst.indices.size() < 3) {
+        return;
+    }
+
+    const std::size_t triCount = outDst.indices.size() / 3;
+    auto quantizePos = [](const float p[3]) -> std::array<int, 3> {
+        return {
+            static_cast<int>(std::lround(p[0] * 10000.0f)),
+            static_cast<int>(std::lround(p[1] * 10000.0f)),
+            static_cast<int>(std::lround(p[2] * 10000.0f))
+        };
+    };
+
+    std::map<std::array<int, 3>, std::vector<std::size_t>> posToTris;
+    for (std::size_t ti = 0; ti < triCount; ++ti) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            const std::uint32_t vi = outDst.indices[ti * 3 + k];
+            if (vi < outDst.vertices.size()) {
+                posToTris[quantizePos(outDst.vertices[vi].position)].push_back(ti);
+            }
+        }
+    }
+
+    std::vector<bool> triVisited(triCount, false);
+    std::vector<bool> vertVisited(outDst.vertices.size(), false);
+    for (std::size_t ti = 0; ti < triCount; ++ti) {
+        if (triVisited[ti]) {
+            continue;
+        }
+        std::vector<std::size_t> queue{ti};
+        triVisited[ti] = true;
+        std::vector<std::uint32_t> islandVerts;
+
+        for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+            const std::size_t curTri = queue[qi];
+            for (std::size_t k = 0; k < 3; ++k) {
+                const std::uint32_t vi = outDst.indices[curTri * 3 + k];
+                if (vi >= outDst.vertices.size()) {
+                    continue;
+                }
+                if (!vertVisited[vi]) {
+                    vertVisited[vi] = true;
+                    islandVerts.push_back(vi);
+                }
+                const auto it = posToTris.find(quantizePos(outDst.vertices[vi].position));
+                if (it != posToTris.end()) {
+                    for (std::size_t nbTri : it->second) {
+                        if (!triVisited[nbTri]) {
+                            triVisited[nbTri] = true;
+                            queue.push_back(nbTri);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (islandVerts.empty()) {
+            continue;
+        }
+
+        const auto& p0 = outDst.vertices[islandVerts[0]].position;
+        std::array<float, 3> pMin{p0[0], p0[1], p0[2]};
+        std::array<float, 3> pMax = pMin;
+        for (std::uint32_t vi : islandVerts) {
+            const auto& p = outDst.vertices[vi].position;
+            for (int a = 0; a < 3; ++a) {
+                pMin[a] = std::min(pMin[a], p[a]);
+                pMax[a] = std::max(pMax[a], p[a]);
+            }
+        }
+        const std::array<float, 3> center{
+            0.5f * (pMin[0] + pMax[0]),
+            0.5f * (pMin[1] + pMax[1]),
+            0.5f * (pMin[2] + pMax[2])
+        };
+        const std::array<float, 3> span{
+            pMax[0] - pMin[0],
+            pMax[1] - pMin[1],
+            pMax[2] - pMin[2]
+        };
+
+        if ((nodeName == "Windshield" || center[2] < -0.10f) &&
+            span[0] > 0.80f && span[2] < 0.25f && span[1] > 0.30f) {
+            const float scaleX = (span[0] > 1.0e-3f) ? ((span[0] + 0.070f) / span[0]) : 1.0f;
+            const float scaleYZ = (span[1] > 1.0e-3f) ? ((span[1] + 0.110f) / span[1]) : 1.0f;
+            for (std::uint32_t vi : islandVerts) {
+                auto& p = outDst.vertices[vi].position;
+                p[0] = center[0] + (p[0] - center[0]) * scaleX;
+                p[1] = center[1] + (p[1] - center[1]) * scaleYZ;
+                p[2] = center[2] + (p[2] - center[2]) * scaleYZ;
+            }
+        } else if (span[0] < 0.03f && span[1] > 0.25f && span[2] > 0.25f) {
+            // Left / right front door and rear side windows
+            const float scaleY = (span[1] + 0.130f) / span[1];
+            const float scaleZ = (span[2] + 0.050f) / span[2];
+            for (std::uint32_t vi : islandVerts) {
+                auto& p = outDst.vertices[vi].position;
+                p[1] = center[1] + (p[1] - center[1]) * scaleY;
+                p[2] = center[2] + (p[2] - center[2]) * scaleZ;
+            }
+        } else if (span[2] < 0.03f && span[0] > 0.25f && span[1] > 0.25f && center[2] > 0.50f) {
+            // Rear door window (rear-facing normal): expand X to [-0.70, +0.70] and Y to [1.165, 1.855]
+            const float targetHalfX = 0.70f;
+            const float scaleX = (span[0] > 1.0e-3f) ? ((2.0f * targetHalfX) / span[0]) : 1.0f;
+            const float scaleY = (span[1] + 0.190f) / span[1];
+            for (std::uint32_t vi : islandVerts) {
+                auto& p = outDst.vertices[vi].position;
+                p[0] = center[0] + (p[0] - center[0]) * scaleX;
+                p[1] = center[1] + (p[1] - center[1]) * scaleY;
+            }
+        } else if (span[2] > 0.50f && span[0] > 0.03f && span[1] > 0.02f) {
+            // Alpine roof corner windows
+            const float scaleXY = 1.25f;
+            const float scaleZ = (span[2] + 0.040f) / span[2];
+            for (std::uint32_t vi : islandVerts) {
+                auto& p = outDst.vertices[vi].position;
+                p[0] = center[0] + (p[0] - center[0]) * scaleXY;
+                p[1] = center[1] + (p[1] - center[1]) * scaleXY;
+                p[2] = center[2] + (p[2] - center[2]) * scaleZ;
+            }
+        }
+    }
+}
+
+void fixChassisTrimZFighting(
+    const offroad::assets::AssetPrimitive& src,
+    offroad::assets::AssetPrimitive& outDst
+) {
+    outDst = src;
+    // Offset the beltline trim strip's rear/front end caps (Z = 1.80 / Z = -0.50) by 5 mm
+    // so they are not coplanar with Chassis_Body Mat_Body_Olive rear/front walls.
+    for (auto& v : outDst.vertices) {
+        if (v.position[1] >= 1.15f && v.position[1] <= 1.21f && std::abs(v.position[0]) > 0.75f) {
+            if (std::abs(v.position[2] - 1.80f) < 0.002f) {
+                v.position[2] += 0.005f;
+            } else if (std::abs(v.position[2] + 0.50f) < 0.002f) {
+                v.position[2] -= 0.005f;
+            }
+        }
+    }
+}
+
 bool uploadVehicleNodeRecursive(
     offroad::renderer::VulkanDevice& device,
     offroad::renderer::VulkanCommandPool& commandPool,
@@ -613,22 +983,70 @@ bool uploadVehicleNodeRecursive(
     const auto& node = asset.nodes[nodeIndex];
     if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
         const auto& mesh = asset.meshes[*node.mesh_index];
-        for (const auto& primitive : mesh.primitives) {
-            const std::size_t beforeCount = outPrimitives.size();
-            if (!uploadPrimitive(
-                    device,
-                    commandPool,
-                    asset,
-                    primitive,
-                    vehicle.nodeWorldMatrix(nodeIndex),
-                    outPrimitives,
-                    error,
-                    nodeIndex,
-                    hostVisibleDirect,
-                    allowReadback)) {
+        const auto wheelAxisOpt = classifyWheelAxisMode(node.name);
+        if (wheelAxisOpt.has_value()) {
+            offroad::assets::AssetPrimitive tirePrim;
+            offroad::assets::AssetPrimitive rimPrim;
+            buildParametricWheelPrimitives(*wheelAxisOpt, tirePrim, rimPrim);
+            const std::array<float, 4> tireColor{0.038f, 0.038f, 0.040f, 1.0f};
+            const std::array<float, 4> rimColor{0.84f, 0.82f, 0.76f, 1.0f};
+            const auto worldMat = vehicle.nodeWorldMatrix(nodeIndex);
+            if (!uploadIndexedMeshToGpu(device, commandPool, tirePrim.vertices, tirePrim.indices, tireColor, worldMat, outPrimitives, error, nodeIndex, false, hostVisibleDirect, allowReadback, VehicleLightRole::TireRubber, *wheelAxisOpt) ||
+                !uploadIndexedMeshToGpu(device, commandPool, rimPrim.vertices, rimPrim.indices, rimColor, worldMat, outPrimitives, error, nodeIndex, false, hostVisibleDirect, allowReadback, VehicleLightRole::ChromeRim, *wheelAxisOpt)) {
                 return false;
             }
-            outUploadedCount += (outPrimitives.size() - beforeCount);
+            outUploadedCount += 2;
+        } else {
+            for (const auto& primitive : mesh.primitives) {
+                const std::size_t beforeCount = outPrimitives.size();
+                VehicleLightRole matRole = VehicleLightRole::None;
+                std::string_view matName;
+                if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
+                    matName = asset.materials[*primitive.material_index].name;
+                    matRole = classifyVehicleLightMaterial(matName);
+                }
+                if (matRole == VehicleLightRole::Glass) {
+                    offroad::assets::AssetPrimitive expandedGlass;
+                    expandGlassWindowPrimitive(node.name, primitive, expandedGlass);
+                    std::array<float, 4> baseColor{0.02f, 0.03f, 0.035f, 1.0f};
+                    const bool ds = (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size())
+                        ? asset.materials[*primitive.material_index].double_sided
+                        : false;
+                    if (!uploadIndexedMeshToGpu(
+                            device, commandPool, expandedGlass.vertices, expandedGlass.indices,
+                            baseColor, vehicle.nodeWorldMatrix(nodeIndex), outPrimitives, error,
+                            nodeIndex, ds, hostVisibleDirect, allowReadback, VehicleLightRole::Glass, 0)) {
+                        return false;
+                    }
+                } else if (node.name == "Chassis_Body" && matName == "Mat_Trim_Accent") {
+                    offroad::assets::AssetPrimitive fixedTrim;
+                    fixChassisTrimZFighting(primitive, fixedTrim);
+                    const auto& mat = asset.materials[*primitive.material_index];
+                    const std::array<float, 4> baseColor{
+                        mat.base_color_factor[0], mat.base_color_factor[1],
+                        mat.base_color_factor[2], mat.base_color_factor[3]
+                    };
+                    if (!uploadIndexedMeshToGpu(
+                            device, commandPool, fixedTrim.vertices, fixedTrim.indices,
+                            baseColor, vehicle.nodeWorldMatrix(nodeIndex), outPrimitives, error,
+                            nodeIndex, mat.double_sided, hostVisibleDirect, allowReadback, matRole, 0)) {
+                        return false;
+                    }
+                } else if (!uploadPrimitive(
+                        device,
+                        commandPool,
+                        asset,
+                        primitive,
+                        vehicle.nodeWorldMatrix(nodeIndex),
+                        outPrimitives,
+                        error,
+                        nodeIndex,
+                        hostVisibleDirect,
+                        allowReadback)) {
+                    return false;
+                }
+                outUploadedCount += (outPrimitives.size() - beforeCount);
+            }
         }
     }
     for (std::size_t childIdx : node.children) {
@@ -645,12 +1063,15 @@ struct PendingVehiclePrimitive {
     std::array<float, 16> model_matrix{};
     std::size_t node_index = 0;
     bool double_sided = false;
+    VehicleLightRole light_role = VehicleLightRole::None;
+    std::uint32_t wheel_axis_mode = 0;
 };
 
 void collectVehiclePrimitivesRecursive(
     const offroad::vehicle::VehicleHierarchy& vehicle,
     std::size_t nodeIndex,
-    std::vector<PendingVehiclePrimitive>& outPending
+    std::vector<PendingVehiclePrimitive>& outPending,
+    std::vector<offroad::assets::AssetPrimitive>& outGeneratedPrims
 ) {
     const auto& asset = vehicle.asset();
     if (nodeIndex >= asset.nodes.size()) {
@@ -659,25 +1080,65 @@ void collectVehiclePrimitivesRecursive(
     const auto& node = asset.nodes[nodeIndex];
     if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
         const auto& mesh = asset.meshes[*node.mesh_index];
-        for (const auto& primitive : mesh.primitives) {
-            if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
-                primitive.vertices.empty() || primitive.indices.empty()) {
-                continue;
+        const auto wheelAxisOpt = classifyWheelAxisMode(node.name);
+        if (wheelAxisOpt.has_value()) {
+            outGeneratedPrims.emplace_back();
+            auto& tirePrim = outGeneratedPrims.back();
+            outGeneratedPrims.emplace_back();
+            auto& rimPrim = outGeneratedPrims.back();
+            buildParametricWheelPrimitives(*wheelAxisOpt, tirePrim, rimPrim);
+
+            PendingVehiclePrimitive tireItem;
+            tireItem.primitive = &tirePrim;
+            tireItem.base_color = {0.038f, 0.038f, 0.040f, 1.0f};
+            tireItem.model_matrix = vehicle.nodeWorldMatrix(nodeIndex);
+            tireItem.node_index = nodeIndex;
+            tireItem.light_role = VehicleLightRole::TireRubber;
+            tireItem.wheel_axis_mode = *wheelAxisOpt;
+            outPending.push_back(tireItem);
+
+            PendingVehiclePrimitive rimItem;
+            rimItem.primitive = &rimPrim;
+            rimItem.base_color = {0.84f, 0.82f, 0.76f, 1.0f};
+            rimItem.model_matrix = vehicle.nodeWorldMatrix(nodeIndex);
+            rimItem.node_index = nodeIndex;
+            rimItem.light_role = VehicleLightRole::ChromeRim;
+            rimItem.wheel_axis_mode = *wheelAxisOpt;
+            outPending.push_back(rimItem);
+        } else {
+            for (const auto& primitive : mesh.primitives) {
+                if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
+                    primitive.vertices.empty() || primitive.indices.empty()) {
+                    continue;
+                }
+                PendingVehiclePrimitive item;
+                item.primitive = &primitive;
+                item.model_matrix = vehicle.nodeWorldMatrix(nodeIndex);
+                item.node_index = nodeIndex;
+                std::string_view matName;
+                if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
+                    const auto& mat = asset.materials[*primitive.material_index];
+                    matName = mat.name;
+                    std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
+                    item.double_sided = mat.double_sided;
+                    item.light_role = classifyVehicleLightMaterial(mat.name);
+                }
+                if (item.light_role == VehicleLightRole::Glass) {
+                    outGeneratedPrims.emplace_back();
+                    expandGlassWindowPrimitive(node.name, primitive, outGeneratedPrims.back());
+                    item.primitive = &outGeneratedPrims.back();
+                    item.base_color = {0.02f, 0.03f, 0.035f, 1.0f};
+                } else if (node.name == "Chassis_Body" && matName == "Mat_Trim_Accent") {
+                    outGeneratedPrims.emplace_back();
+                    fixChassisTrimZFighting(primitive, outGeneratedPrims.back());
+                    item.primitive = &outGeneratedPrims.back();
+                }
+                outPending.push_back(item);
             }
-            PendingVehiclePrimitive item;
-            item.primitive = &primitive;
-            item.model_matrix = vehicle.nodeWorldMatrix(nodeIndex);
-            item.node_index = nodeIndex;
-            if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
-                const auto& mat = asset.materials[*primitive.material_index];
-                std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
-                item.double_sided = mat.double_sided;
-            }
-            outPending.push_back(item);
         }
     }
     for (std::size_t childIdx : node.children) {
-        collectVehiclePrimitivesRecursive(vehicle, childIdx, outPending);
+        collectVehiclePrimitivesRecursive(vehicle, childIdx, outPending, outGeneratedPrims);
     }
 }
 
@@ -692,13 +1153,15 @@ bool uploadVehicleBatchedToGpu(
 ) {
     outUploadedCount = 0;
     std::vector<PendingVehiclePrimitive> pending;
+    std::vector<offroad::assets::AssetPrimitive> generatedWheelPrims;
+    generatedWheelPrims.reserve(16);
     const auto& asset = vehicle.asset();
     if (!asset.root_nodes.empty()) {
         for (std::size_t rootIdx : asset.root_nodes) {
-            collectVehiclePrimitivesRecursive(vehicle, rootIdx, pending);
+            collectVehiclePrimitivesRecursive(vehicle, rootIdx, pending, generatedWheelPrims);
         }
     } else if (!asset.nodes.empty()) {
-        collectVehiclePrimitivesRecursive(vehicle, 0, pending);
+        collectVehiclePrimitivesRecursive(vehicle, 0, pending, generatedWheelPrims);
     }
     if (pending.empty()) {
         error = "Vehicle asset contains no renderable triangle primitives.";
@@ -752,7 +1215,10 @@ bool uploadVehicleBatchedToGpu(
             false,
             true,
             fnv1a64(vBytes),
-            fnv1a64(iBytes)
+            fnv1a64(iBytes),
+            false,
+            item.light_role,
+            item.wheel_axis_mode
         });
     }
     outUploadedCount = pending.size();
@@ -1418,22 +1884,180 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanShadowPipeline> doubleSidedShadowPipeline;
     std::vector<offroad::renderer::VulkanBuffer> sceneUniformBuffers;
     std::vector<VkDescriptorSet> sceneDescriptorSets;
+    std::vector<offroad::renderer::VulkanBuffer> envCubemapUniformBuffers;
+    std::vector<VkDescriptorSet> envCubemapDescriptorSets;
     std::optional<offroad::renderer::VulkanMeshPipeline> meshPipeline;
     std::optional<offroad::renderer::VulkanMeshPipeline> doubleSidedMeshPipeline;
+    std::optional<offroad::renderer::VulkanMeshPipeline> cubemapMeshPipeline;
     std::optional<offroad::renderer::VulkanOverlayPipeline> overlayPipeline;
     std::vector<offroad::renderer::VulkanBuffer> overlayVertexBuffers;
     std::optional<offroad::renderer::VulkanSmokePipeline> smokePipeline;
     std::vector<offroad::renderer::VulkanBuffer> smokeVertexBuffers;
+    std::optional<offroad::renderer::VulkanMudPipeline> mudPipeline;
+    std::vector<offroad::renderer::VulkanBuffer> mudVertexBuffers;
     std::optional<offroad::renderer::VulkanGrassPipeline> grassPipeline;
     std::optional<offroad::renderer::VulkanGrassDeformMask> grassDeformMask;
     std::optional<offroad::renderer::VulkanWaterSim> waterSim;
     std::optional<offroad::renderer::VulkanWaterPipeline> waterPipeline;
     std::vector<VkDescriptorSet> waterDescriptorSets;
+    std::vector<VkDescriptorSet> envCubemapWaterDescriptorSets;
+    std::vector<offroad::renderer::VulkanBuffer> waterBubbleUniformBuffers;
+
+    struct ScopedSsrTargets {
+        VkDevice device = VK_NULL_HANDLE;
+        VkExtent2D extent{};
+        VkImage color_image = VK_NULL_HANDLE;
+        VkDeviceMemory color_memory = VK_NULL_HANDLE;
+        VkImageView color_view = VK_NULL_HANDLE;
+        VkSampler color_sampler = VK_NULL_HANDLE;
+        VkImage depth_image = VK_NULL_HANDLE;
+        VkDeviceMemory depth_memory = VK_NULL_HANDLE;
+        VkImageView depth_view = VK_NULL_HANDLE;
+        VkSampler depth_sampler = VK_NULL_HANDLE;
+
+        ScopedSsrTargets() = default;
+        ScopedSsrTargets(const ScopedSsrTargets&) = delete;
+        ScopedSsrTargets& operator=(const ScopedSsrTargets&) = delete;
+        ScopedSsrTargets(ScopedSsrTargets&&) = delete;
+        ScopedSsrTargets& operator=(ScopedSsrTargets&&) = delete;
+
+        void reset() noexcept {
+            if (device != VK_NULL_HANDLE) {
+                if (color_sampler != VK_NULL_HANDLE) vkDestroySampler(device, color_sampler, nullptr);
+                if (color_view != VK_NULL_HANDLE) vkDestroyImageView(device, color_view, nullptr);
+                if (color_image != VK_NULL_HANDLE) vkDestroyImage(device, color_image, nullptr);
+                if (color_memory != VK_NULL_HANDLE) vkFreeMemory(device, color_memory, nullptr);
+                if (depth_sampler != VK_NULL_HANDLE) vkDestroySampler(device, depth_sampler, nullptr);
+                if (depth_view != VK_NULL_HANDLE) vkDestroyImageView(device, depth_view, nullptr);
+                if (depth_image != VK_NULL_HANDLE) vkDestroyImage(device, depth_image, nullptr);
+                if (depth_memory != VK_NULL_HANDLE) vkFreeMemory(device, depth_memory, nullptr);
+            }
+            device = VK_NULL_HANDLE;
+            extent = {};
+            color_image = VK_NULL_HANDLE;
+            color_memory = VK_NULL_HANDLE;
+            color_view = VK_NULL_HANDLE;
+            color_sampler = VK_NULL_HANDLE;
+            depth_image = VK_NULL_HANDLE;
+            depth_memory = VK_NULL_HANDLE;
+            depth_view = VK_NULL_HANDLE;
+            depth_sampler = VK_NULL_HANDLE;
+        }
+        ~ScopedSsrTargets() { reset(); }
+    } ssrTargets;
+    std::function<bool()> recreateSsrTargets;
+
+    constexpr std::uint32_t kEnvCubemapSize = 128;
+    constexpr std::uint32_t kEnvCubemapMipLevels = 8; // log2(128) + 1
+    struct ScopedEnvCubemapTargets {
+        VkDevice device = VK_NULL_HANDLE;
+        VkImage color_image = VK_NULL_HANDLE;
+        VkDeviceMemory color_memory = VK_NULL_HANDLE;
+        VkImageView cube_view = VK_NULL_HANDLE;
+        std::array<VkImageView, 6> face_views{};
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkImage depth_image = VK_NULL_HANDLE;
+        VkDeviceMemory depth_memory = VK_NULL_HANDLE;
+        VkImageView depth_view = VK_NULL_HANDLE;
+        VkImage dummy_cube_image = VK_NULL_HANDLE;
+        VkDeviceMemory dummy_cube_memory = VK_NULL_HANDLE;
+        VkImageView dummy_cube_view = VK_NULL_HANDLE;
+        VkSampler dummy_cube_sampler = VK_NULL_HANDLE;
+
+        ScopedEnvCubemapTargets() = default;
+        ScopedEnvCubemapTargets(const ScopedEnvCubemapTargets&) = delete;
+        ScopedEnvCubemapTargets& operator=(const ScopedEnvCubemapTargets&) = delete;
+        ScopedEnvCubemapTargets(ScopedEnvCubemapTargets&&) = delete;
+        ScopedEnvCubemapTargets& operator=(ScopedEnvCubemapTargets&&) = delete;
+
+        void reset() noexcept {
+            if (device != VK_NULL_HANDLE) {
+                if (dummy_cube_sampler != VK_NULL_HANDLE) vkDestroySampler(device, dummy_cube_sampler, nullptr);
+                if (dummy_cube_view != VK_NULL_HANDLE) vkDestroyImageView(device, dummy_cube_view, nullptr);
+                if (dummy_cube_image != VK_NULL_HANDLE) vkDestroyImage(device, dummy_cube_image, nullptr);
+                if (dummy_cube_memory != VK_NULL_HANDLE) vkFreeMemory(device, dummy_cube_memory, nullptr);
+                if (sampler != VK_NULL_HANDLE) vkDestroySampler(device, sampler, nullptr);
+                if (cube_view != VK_NULL_HANDLE) vkDestroyImageView(device, cube_view, nullptr);
+                for (auto& fv : face_views) {
+                    if (fv != VK_NULL_HANDLE) vkDestroyImageView(device, fv, nullptr);
+                    fv = VK_NULL_HANDLE;
+                }
+                if (color_image != VK_NULL_HANDLE) vkDestroyImage(device, color_image, nullptr);
+                if (color_memory != VK_NULL_HANDLE) vkFreeMemory(device, color_memory, nullptr);
+                if (depth_view != VK_NULL_HANDLE) vkDestroyImageView(device, depth_view, nullptr);
+                if (depth_image != VK_NULL_HANDLE) vkDestroyImage(device, depth_image, nullptr);
+                if (depth_memory != VK_NULL_HANDLE) vkFreeMemory(device, depth_memory, nullptr);
+            }
+            device = VK_NULL_HANDLE;
+            color_image = VK_NULL_HANDLE;
+            color_memory = VK_NULL_HANDLE;
+            cube_view = VK_NULL_HANDLE;
+            sampler = VK_NULL_HANDLE;
+            depth_image = VK_NULL_HANDLE;
+            depth_memory = VK_NULL_HANDLE;
+            depth_view = VK_NULL_HANDLE;
+            dummy_cube_image = VK_NULL_HANDLE;
+            dummy_cube_memory = VK_NULL_HANDLE;
+            dummy_cube_view = VK_NULL_HANDLE;
+            dummy_cube_sampler = VK_NULL_HANDLE;
+        }
+        ~ScopedEnvCubemapTargets() { reset(); }
+    } envCubemapTargets;
+    std::function<bool()> recreateEnvCubemapTargets;
+    bool envCubemapInitialized = false;
+    std::uint64_t envCubemapFaceCounter = 0;
+
+    constexpr std::uint32_t kVehicleWetnessW = 12;
+    constexpr std::uint32_t kVehicleWetnessH = 40;
+    constexpr std::uint32_t kVehicleWetnessD = 24;
+    constexpr std::array<float, 3> kVehicleWetnessMin{-0.96f, -0.03f, -2.05f};
+    constexpr std::array<float, 3> kVehicleWetnessMax{ 0.96f,  2.02f,  2.12f};
+    struct ScopedVehicleWetness {
+        VkDevice device = VK_NULL_HANDLE;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView image_view = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+        std::vector<offroad::renderer::VulkanBuffer> staging_buffers;
+        std::vector<float> grid;
+        std::vector<float> mud_grid;
+        std::vector<std::uint8_t> upload_bytes;
+        std::array<float, 4> wheel_inner_mud{};
+        std::array<float, 4> wheel_outer_mud{};
+        std::array<float, 4> wheel_wetness{};
+        std::array<float, 4> wheel_clean_inner_r{1.0f, 1.0f, 1.0f, 1.0f};
+        bool has_active = false;
+        bool mud_has_active = false;
+        bool gpu_initialized = false;
+
+        ScopedVehicleWetness() = default;
+        ScopedVehicleWetness(const ScopedVehicleWetness&) = delete;
+        ScopedVehicleWetness& operator=(const ScopedVehicleWetness&) = delete;
+        ScopedVehicleWetness(ScopedVehicleWetness&&) = delete;
+        ScopedVehicleWetness& operator=(ScopedVehicleWetness&&) = delete;
+
+        void reset() noexcept {
+            staging_buffers.clear();
+            if (device != VK_NULL_HANDLE) {
+                if (sampler != VK_NULL_HANDLE) vkDestroySampler(device, sampler, nullptr);
+                if (image_view != VK_NULL_HANDLE) vkDestroyImageView(device, image_view, nullptr);
+                if (image != VK_NULL_HANDLE) vkDestroyImage(device, image, nullptr);
+                if (memory != VK_NULL_HANDLE) vkFreeMemory(device, memory, nullptr);
+            }
+            device = VK_NULL_HANDLE;
+            image = VK_NULL_HANDLE;
+            memory = VK_NULL_HANDLE;
+            image_view = VK_NULL_HANDLE;
+            sampler = VK_NULL_HANDLE;
+        }
+        ~ScopedVehicleWetness() { reset(); }
+    } vehicleWetness;
     std::optional<offroad::renderer::VulkanBuffer> waterVertexBuffer;
     std::optional<offroad::renderer::VulkanBuffer> waterIndexBuffer;
     std::uint32_t waterIndexCount = 0;
     offroad::world::WaterLagoonConfig waterLagoonConfig{};
     double waterVisualTimeSec = 0.0;
+    std::optional<offroad::world::TerrainData> loadedTerrainData;
     std::optional<offroad::renderer::VulkanBuffer> grassVertexBuffer;
     std::optional<offroad::renderer::VulkanBuffer> grassIndexBuffer;
     std::optional<offroad::renderer::VulkanBuffer> grassInstanceBuffer;
@@ -1444,12 +2068,14 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanTrackMask> trackMask;
     offroad::world::TireTrackSystem tireTrackSystem;
     offroad::world::ExhaustSmokeSystem exhaustSmokeSystem;
+    offroad::world::TireMudSystem tireMudSystem;
     offroad::world::WindSystem windSystem;
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::optional<offroad::vehicle::VehicleHierarchy> vehicle;
     std::optional<offroad::physics::PhysicsWorld> physicsWorld;
     std::optional<offroad::audio::AudioSystem> audioSystem;
     std::array<std::optional<std::size_t>, 4> vehicleWheelNodeIndices{};
+    std::array<std::array<float, 3>, 4> vehicleWheelLocalBboxCenter{};
     std::string selectedGpuName;
     const auto vertShaderPath = resolveShaderPath("static_mesh.vert.spv");
     const auto fragShaderPath = resolveShaderPath("static_mesh.frag.spv");
@@ -1458,6 +2084,8 @@ int main(int argc, char** argv) {
     const auto overlayFragShaderPath = resolveShaderPath("overlay.frag.spv");
     const auto smokeVertShaderPath = resolveShaderPath("smoke.vert.spv");
     const auto smokeFragShaderPath = resolveShaderPath("smoke.frag.spv");
+    const auto mudVertShaderPath = resolveShaderPath("mud.vert.spv");
+    const auto mudFragShaderPath = resolveShaderPath("mud.frag.spv");
     const auto grassVertShaderPath = resolveShaderPath("grass.vert.spv");
     const auto grassFragShaderPath = resolveShaderPath("grass.frag.spv");
     const auto grassWheelVertShaderPath = resolveShaderPath("grass_wheel_dir.vert.spv");
@@ -1723,7 +2351,7 @@ int main(int argc, char** argv) {
         }
 
         sceneDescriptors.device = logicalDevice->handle();
-        std::array<VkDescriptorSetLayoutBinding, 5> bindings{};
+        std::array<VkDescriptorSetLayoutBinding, 9> bindings{};
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[0].descriptorCount = 1;
@@ -1732,7 +2360,7 @@ int main(int argc, char** argv) {
         bindings[1].binding = 1;
         bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         bindings[1].descriptorCount = 1;
-        bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
         bindings[2].binding = 2;
         bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1749,6 +2377,26 @@ int main(int argc, char** argv) {
         bindings[4].descriptorCount = 1;
         bindings[4].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
+        bindings[5].binding = 5;
+        bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[5].descriptorCount = 1;
+        bindings[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        bindings[6].binding = 6;
+        bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[6].descriptorCount = 1;
+        bindings[6].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        bindings[7].binding = 7;
+        bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[7].descriptorCount = 1;
+        bindings[7].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        bindings[8].binding = 8;
+        bindings[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[8].descriptorCount = 1;
+        bindings[8].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
         VkDescriptorSetLayoutCreateInfo dslInfo{};
         dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dslInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
@@ -1759,13 +2407,14 @@ int main(int argc, char** argv) {
         }
 
         const std::uint32_t framesInFlight = frameSync->framesInFlight();
+        const std::uint32_t totalSceneSets = framesInFlight * 7u;
         std::array<VkDescriptorPoolSize, 2> poolSizes{};
-        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight * 4};
-        poolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight};
+        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalSceneSets * 8u};
+        poolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, totalSceneSets};
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        poolInfo.maxSets = framesInFlight;
+        poolInfo.maxSets = totalSceneSets;
         poolInfo.poolSizeCount = static_cast<std::uint32_t>(poolSizes.size());
         poolInfo.pPoolSizes = poolSizes.data();
         if (vkCreateDescriptorPool(logicalDevice->handle(), &poolInfo, nullptr, &sceneDescriptors.pool) != VK_SUCCESS) {
@@ -1782,6 +2431,18 @@ int main(int argc, char** argv) {
         sceneDescriptorSets.resize(framesInFlight, VK_NULL_HANDLE);
         if (vkAllocateDescriptorSets(logicalDevice->handle(), &allocSetInfo, sceneDescriptorSets.data()) != VK_SUCCESS) {
             std::cerr << "Error: vkAllocateDescriptorSets failed.\n";
+            return 1;
+        }
+
+        std::vector<VkDescriptorSetLayout> cubeSetLayouts(framesInFlight * 6u, sceneDescriptors.layout);
+        VkDescriptorSetAllocateInfo allocCubeSetInfo{};
+        allocCubeSetInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocCubeSetInfo.descriptorPool = sceneDescriptors.pool;
+        allocCubeSetInfo.descriptorSetCount = framesInFlight * 6u;
+        allocCubeSetInfo.pSetLayouts = cubeSetLayouts.data();
+        envCubemapDescriptorSets.resize(framesInFlight * 6u, VK_NULL_HANDLE);
+        if (vkAllocateDescriptorSets(logicalDevice->handle(), &allocCubeSetInfo, envCubemapDescriptorSets.data()) != VK_SUCCESS) {
+            std::cerr << "Error: vkAllocateDescriptorSets failed for cubemap.\n";
             return 1;
         }
 
@@ -1871,6 +2532,488 @@ int main(int argc, char** argv) {
             );
         }
 
+        envCubemapUniformBuffers.reserve(framesInFlight * 6u);
+        for (std::uint32_t i = 0; i < framesInFlight * 6u; ++i) {
+            std::string cubeUboErr;
+            auto cubeUbo = offroad::renderer::VulkanBuffer::create(
+                *logicalDevice,
+                sizeof(offroad::renderer::SceneUniforms),
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                cubeUboErr
+            );
+            if (!cubeUbo) {
+                std::cerr << "Error creating env cubemap uniform buffer: " << cubeUboErr << '\n';
+                return 1;
+            }
+            envCubemapUniformBuffers.push_back(std::move(*cubeUbo));
+
+            VkDescriptorImageInfo shadowImgInfo{shadowMap->sampler(), shadowMap->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo trackMaskImgInfo{trackMask->sampler(), trackMask->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo wheelDirImgInfo{grassDeformMask->wheelDirSampler(), grassDeformMask->wheelDirImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo bodyDeformImgInfo{grassDeformMask->bodySampler(), grassDeformMask->bodyImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorBufferInfo cubeUboInfo{envCubemapUniformBuffers.back().handle(), 0, sizeof(offroad::renderer::SceneUniforms)};
+
+            std::array<VkWriteDescriptorSet, 5> cWrites{};
+            cWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shadowImgInfo, nullptr, nullptr};
+            cWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &cubeUboInfo, nullptr};
+            cWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &trackMaskImgInfo, nullptr, nullptr};
+            cWrites[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wheelDirImgInfo, nullptr, nullptr};
+            cWrites[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bodyDeformImgInfo, nullptr, nullptr};
+            vkUpdateDescriptorSets(logicalDevice->handle(), static_cast<std::uint32_t>(cWrites.size()), cWrites.data(), 0, nullptr);
+        }
+
+        recreateSsrTargets = [&ssrTargets, &logicalDevice, &commandPool, &swapchain, &depthImage, &sceneDescriptorSets, &envCubemapDescriptorSets]() -> bool {
+            ssrTargets.reset();
+            ssrTargets.device = logicalDevice->handle();
+            ssrTargets.extent = swapchain->extent();
+
+            VkPhysicalDeviceMemoryProperties memProps{};
+            vkGetPhysicalDeviceMemoryProperties(logicalDevice->physicalDevice(), &memProps);
+            auto findMem = [&](std::uint32_t typeBits, VkMemoryPropertyFlags req) -> std::optional<std::uint32_t> {
+                for (std::uint32_t mi = 0; mi < memProps.memoryTypeCount; ++mi) {
+                    if ((typeBits & (1u << mi)) != 0u &&
+                        (memProps.memoryTypes[mi].propertyFlags & req) == req) {
+                        return mi;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            auto createSsrImg = [&](VkFormat fmt, VkImageAspectFlags aspect,
+                                    VkImage& outImg, VkDeviceMemory& outMem,
+                                    VkImageView& outView, VkSampler& outSampler,
+                                    VkFilter filter) -> bool {
+                VkImageCreateInfo ii{};
+                ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                ii.imageType = VK_IMAGE_TYPE_2D;
+                ii.format = fmt;
+                ii.extent = {ssrTargets.extent.width, ssrTargets.extent.height, 1};
+                ii.mipLevels = 1;
+                ii.arrayLayers = 1;
+                ii.samples = VK_SAMPLE_COUNT_1_BIT;
+                ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                if (vkCreateImage(ssrTargets.device, &ii, nullptr, &outImg) != VK_SUCCESS) {
+                    return false;
+                }
+                VkMemoryRequirements mr{};
+                vkGetImageMemoryRequirements(ssrTargets.device, outImg, &mr);
+                const auto memIdx = findMem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (!memIdx) {
+                    return false;
+                }
+                VkMemoryAllocateInfo ai{};
+                ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                ai.allocationSize = mr.size;
+                ai.memoryTypeIndex = *memIdx;
+                if (vkAllocateMemory(ssrTargets.device, &ai, nullptr, &outMem) != VK_SUCCESS ||
+                    vkBindImageMemory(ssrTargets.device, outImg, outMem, 0) != VK_SUCCESS) {
+                    return false;
+                }
+                VkImageViewCreateInfo vi{};
+                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                vi.image = outImg;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = fmt;
+                vi.subresourceRange = {aspect, 0, 1, 0, 1};
+                if (vkCreateImageView(ssrTargets.device, &vi, nullptr, &outView) != VK_SUCCESS) {
+                    return false;
+                }
+                VkSamplerCreateInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                si.magFilter = filter;
+                si.minFilter = filter;
+                si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                return vkCreateSampler(ssrTargets.device, &si, nullptr, &outSampler) == VK_SUCCESS;
+            };
+
+            if (!createSsrImg(swapchain->imageFormat(), VK_IMAGE_ASPECT_COLOR_BIT,
+                              ssrTargets.color_image, ssrTargets.color_memory,
+                              ssrTargets.color_view, ssrTargets.color_sampler, VK_FILTER_LINEAR) ||
+                !createSsrImg(depthImage->format(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                              ssrTargets.depth_image, ssrTargets.depth_memory,
+                              ssrTargets.depth_view, ssrTargets.depth_sampler, VK_FILTER_NEAREST)) {
+                return false;
+            }
+
+            std::array<VkImageMemoryBarrier, 2> ssrInitBarriers{};
+            ssrInitBarriers[0] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                0, VK_ACCESS_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                ssrTargets.color_image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+            };
+            ssrInitBarriers[1] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                0, VK_ACCESS_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                ssrTargets.depth_image, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}
+            };
+            if (!logicalDevice.has_value() || !commandPool.has_value() ||
+                !transitionImagesToShaderReadOneTime(
+                    logicalDevice->handle(),
+                    commandPool->handle(),
+                    logicalDevice->graphicsQueue(),
+                    ssrInitBarriers)) {
+                return false;
+            }
+
+            for (std::size_t i = 0; i < sceneDescriptorSets.size(); ++i) {
+                if (sceneDescriptorSets[i] == VK_NULL_HANDLE) {
+                    continue;
+                }
+                VkDescriptorImageInfo cInfo{ssrTargets.color_sampler, ssrTargets.color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                VkDescriptorImageInfo dInfo{ssrTargets.depth_sampler, ssrTargets.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                std::array<VkWriteDescriptorSet, 2> ssrWrites{};
+                ssrWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sceneDescriptorSets[i], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cInfo, nullptr, nullptr};
+                ssrWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sceneDescriptorSets[i], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(ssrTargets.device, static_cast<std::uint32_t>(ssrWrites.size()), ssrWrites.data(), 0, nullptr);
+            }
+            for (std::size_t i = 0; i < envCubemapDescriptorSets.size(); ++i) {
+                if (envCubemapDescriptorSets[i] == VK_NULL_HANDLE) {
+                    continue;
+                }
+                VkDescriptorImageInfo cInfo{ssrTargets.color_sampler, ssrTargets.color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                VkDescriptorImageInfo dInfo{ssrTargets.depth_sampler, ssrTargets.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                std::array<VkWriteDescriptorSet, 2> ssrWrites{};
+                ssrWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cInfo, nullptr, nullptr};
+                ssrWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(ssrTargets.device, static_cast<std::uint32_t>(ssrWrites.size()), ssrWrites.data(), 0, nullptr);
+            }
+            return true;
+        };
+
+        if (!recreateSsrTargets()) {
+            std::cerr << "Error: failed to create SSR scene copy targets.\n";
+            return 1;
+        }
+
+        recreateEnvCubemapTargets = [&envCubemapTargets, &envCubemapInitialized, &logicalDevice, &commandPool, &swapchain, &depthImage, &sceneDescriptorSets, &envCubemapDescriptorSets]() -> bool {
+            envCubemapTargets.reset();
+            envCubemapInitialized = false;
+            envCubemapTargets.device = logicalDevice->handle();
+
+            VkPhysicalDeviceMemoryProperties memProps{};
+            vkGetPhysicalDeviceMemoryProperties(logicalDevice->physicalDevice(), &memProps);
+            auto findMem = [&](std::uint32_t typeBits, VkMemoryPropertyFlags req) -> std::optional<std::uint32_t> {
+                for (std::uint32_t mi = 0; mi < memProps.memoryTypeCount; ++mi) {
+                    if ((typeBits & (1u << mi)) != 0u &&
+                        (memProps.memoryTypes[mi].propertyFlags & req) == req) {
+                        return mi;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            constexpr std::uint32_t kSize = kEnvCubemapSize;
+            constexpr std::uint32_t kMips = kEnvCubemapMipLevels;
+
+            VkImageCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = swapchain->imageFormat();
+            ci.extent = {kSize, kSize, 1};
+            ci.mipLevels = kMips;
+            ci.arrayLayers = 6;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT;
+            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(envCubemapTargets.device, &ci, nullptr, &envCubemapTargets.color_image) != VK_SUCCESS) {
+                return false;
+            }
+            VkMemoryRequirements cmr{};
+            vkGetImageMemoryRequirements(envCubemapTargets.device, envCubemapTargets.color_image, &cmr);
+            const auto cMemIdx = findMem(cmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (!cMemIdx) {
+                return false;
+            }
+            VkMemoryAllocateInfo cai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cmr.size, *cMemIdx};
+            if (vkAllocateMemory(envCubemapTargets.device, &cai, nullptr, &envCubemapTargets.color_memory) != VK_SUCCESS ||
+                vkBindImageMemory(envCubemapTargets.device, envCubemapTargets.color_image, envCubemapTargets.color_memory, 0) != VK_SUCCESS) {
+                return false;
+            }
+
+            VkImageViewCreateInfo cvi{};
+            cvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            cvi.image = envCubemapTargets.color_image;
+            cvi.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+            cvi.format = swapchain->imageFormat();
+            cvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 6};
+            if (vkCreateImageView(envCubemapTargets.device, &cvi, nullptr, &envCubemapTargets.cube_view) != VK_SUCCESS) {
+                return false;
+            }
+
+            for (std::uint32_t face = 0; face < 6; ++face) {
+                VkImageViewCreateInfo fvi{};
+                fvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                fvi.image = envCubemapTargets.color_image;
+                fvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                fvi.format = swapchain->imageFormat();
+                fvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, face, 1};
+                if (vkCreateImageView(envCubemapTargets.device, &fvi, nullptr, &envCubemapTargets.face_views[face]) != VK_SUCCESS) {
+                    return false;
+                }
+            }
+
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = VK_FILTER_LINEAR;
+            si.minFilter = VK_FILTER_LINEAR;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.minLod = 0.0f;
+            si.maxLod = static_cast<float>(kMips - 1u);
+            if (vkCreateSampler(envCubemapTargets.device, &si, nullptr, &envCubemapTargets.sampler) != VK_SUCCESS) {
+                return false;
+            }
+
+            VkImageCreateInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            di.imageType = VK_IMAGE_TYPE_2D;
+            di.format = depthImage->format();
+            di.extent = {kSize, kSize, 1};
+            di.mipLevels = 1;
+            di.arrayLayers = 1;
+            di.samples = VK_SAMPLE_COUNT_1_BIT;
+            di.tiling = VK_IMAGE_TILING_OPTIMAL;
+            di.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            di.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            di.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(envCubemapTargets.device, &di, nullptr, &envCubemapTargets.depth_image) != VK_SUCCESS) {
+                return false;
+            }
+            VkMemoryRequirements dmr{};
+            vkGetImageMemoryRequirements(envCubemapTargets.device, envCubemapTargets.depth_image, &dmr);
+            const auto dMemIdx = findMem(dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (!dMemIdx) {
+                return false;
+            }
+            VkMemoryAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dmr.size, *dMemIdx};
+            if (vkAllocateMemory(envCubemapTargets.device, &dai, nullptr, &envCubemapTargets.depth_memory) != VK_SUCCESS ||
+                vkBindImageMemory(envCubemapTargets.device, envCubemapTargets.depth_image, envCubemapTargets.depth_memory, 0) != VK_SUCCESS) {
+                return false;
+            }
+            VkImageViewCreateInfo dvi{};
+            dvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            dvi.image = envCubemapTargets.depth_image;
+            dvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            dvi.format = depthImage->format();
+            dvi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(envCubemapTargets.device, &dvi, nullptr, &envCubemapTargets.depth_view) != VK_SUCCESS) {
+                return false;
+            }
+
+            // 1x1 dummy cubemap bound during the cubemap render pass to avoid reading the render target itself
+            VkImageCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            dci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            dci.imageType = VK_IMAGE_TYPE_2D;
+            dci.format = swapchain->imageFormat();
+            dci.extent = {1, 1, 1};
+            dci.mipLevels = 1;
+            dci.arrayLayers = 6;
+            dci.samples = VK_SAMPLE_COUNT_1_BIT;
+            dci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            dci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            dci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            dci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(envCubemapTargets.device, &dci, nullptr, &envCubemapTargets.dummy_cube_image) != VK_SUCCESS) {
+                return false;
+            }
+            VkMemoryRequirements dcmr{};
+            vkGetImageMemoryRequirements(envCubemapTargets.device, envCubemapTargets.dummy_cube_image, &dcmr);
+            const auto dcMemIdx = findMem(dcmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (!dcMemIdx) {
+                return false;
+            }
+            VkMemoryAllocateInfo dcai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dcmr.size, *dcMemIdx};
+            if (vkAllocateMemory(envCubemapTargets.device, &dcai, nullptr, &envCubemapTargets.dummy_cube_memory) != VK_SUCCESS ||
+                vkBindImageMemory(envCubemapTargets.device, envCubemapTargets.dummy_cube_image, envCubemapTargets.dummy_cube_memory, 0) != VK_SUCCESS) {
+                return false;
+            }
+            VkImageViewCreateInfo dcvi{};
+            dcvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            dcvi.image = envCubemapTargets.dummy_cube_image;
+            dcvi.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+            dcvi.format = swapchain->imageFormat();
+            dcvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
+            if (vkCreateImageView(envCubemapTargets.device, &dcvi, nullptr, &envCubemapTargets.dummy_cube_view) != VK_SUCCESS) {
+                return false;
+            }
+            VkSamplerCreateInfo dcsi{};
+            dcsi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            dcsi.magFilter = VK_FILTER_LINEAR;
+            dcsi.minFilter = VK_FILTER_LINEAR;
+            dcsi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            dcsi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            dcsi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            dcsi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            if (vkCreateSampler(envCubemapTargets.device, &dcsi, nullptr, &envCubemapTargets.dummy_cube_sampler) != VK_SUCCESS) {
+                return false;
+            }
+
+            std::array<VkImageMemoryBarrier, 2> cubeInitBarriers{};
+            cubeInitBarriers[0] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                0, VK_ACCESS_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                envCubemapTargets.color_image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 6}
+            };
+            cubeInitBarriers[1] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                0, VK_ACCESS_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                envCubemapTargets.dummy_cube_image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6}
+            };
+            if (!logicalDevice.has_value() || !commandPool.has_value() ||
+                !transitionImagesToShaderReadOneTime(
+                    logicalDevice->handle(),
+                    commandPool->handle(),
+                    logicalDevice->graphicsQueue(),
+                    cubeInitBarriers)) {
+                return false;
+            }
+
+            VkDescriptorImageInfo cubeImgInfo{envCubemapTargets.sampler, envCubemapTargets.cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            for (VkDescriptorSet ds : sceneDescriptorSets) {
+                if (ds == VK_NULL_HANDLE) continue;
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cubeImgInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(envCubemapTargets.device, 1, &w, 0, nullptr);
+            }
+            VkDescriptorImageInfo dummyCubeImgInfo{envCubemapTargets.dummy_cube_sampler, envCubemapTargets.dummy_cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            for (VkDescriptorSet ds : envCubemapDescriptorSets) {
+                if (ds == VK_NULL_HANDLE) continue;
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dummyCubeImgInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(envCubemapTargets.device, 1, &w, 0, nullptr);
+            }
+            return true;
+        };
+
+        if (!recreateEnvCubemapTargets()) {
+            std::cerr << "Error: failed to create dynamic environment cubemap targets.\n";
+            return 1;
+        }
+
+        {
+            vehicleWetness.device = logicalDevice->handle();
+            constexpr std::size_t kVoxelCount =
+                static_cast<std::size_t>(kVehicleWetnessW) * kVehicleWetnessH * kVehicleWetnessD;
+            vehicleWetness.grid.assign(kVoxelCount, 0.0f);
+            vehicleWetness.mud_grid.assign(kVoxelCount, 0.0f);
+            vehicleWetness.upload_bytes.assign(kVoxelCount * 2u, 0u);
+
+            VkImageCreateInfo wi{};
+            wi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            wi.imageType = VK_IMAGE_TYPE_3D;
+            wi.format = VK_FORMAT_R8G8_UNORM;
+            wi.extent = {kVehicleWetnessW, kVehicleWetnessH, kVehicleWetnessD};
+            wi.mipLevels = 1;
+            wi.arrayLayers = 1;
+            wi.samples = VK_SAMPLE_COUNT_1_BIT;
+            wi.tiling = VK_IMAGE_TILING_OPTIMAL;
+            wi.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            wi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            wi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(vehicleWetness.device, &wi, nullptr, &vehicleWetness.image) != VK_SUCCESS) {
+                std::cerr << "Error: failed to create 3D vehicle wetness image.\n";
+                return 1;
+            }
+
+            VkMemoryRequirements wmr{};
+            vkGetImageMemoryRequirements(vehicleWetness.device, vehicleWetness.image, &wmr);
+            VkPhysicalDeviceMemoryProperties wMemProps{};
+            vkGetPhysicalDeviceMemoryProperties(logicalDevice->physicalDevice(), &wMemProps);
+            std::optional<std::uint32_t> wMemIdx;
+            for (std::uint32_t mi = 0; mi < wMemProps.memoryTypeCount; ++mi) {
+                if ((wmr.memoryTypeBits & (1u << mi)) != 0u &&
+                    (wMemProps.memoryTypes[mi].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                    wMemIdx = mi;
+                    break;
+                }
+            }
+            if (!wMemIdx) {
+                std::cerr << "Error: no device-local memory for 3D wetness image.\n";
+                return 1;
+            }
+            VkMemoryAllocateInfo wai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, wmr.size, *wMemIdx};
+            if (vkAllocateMemory(vehicleWetness.device, &wai, nullptr, &vehicleWetness.memory) != VK_SUCCESS ||
+                vkBindImageMemory(vehicleWetness.device, vehicleWetness.image, vehicleWetness.memory, 0) != VK_SUCCESS) {
+                std::cerr << "Error: failed to bind 3D wetness image memory.\n";
+                return 1;
+            }
+
+            VkImageViewCreateInfo wvi{};
+            wvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            wvi.image = vehicleWetness.image;
+            wvi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+            wvi.format = VK_FORMAT_R8G8_UNORM;
+            wvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(vehicleWetness.device, &wvi, nullptr, &vehicleWetness.image_view) != VK_SUCCESS) {
+                std::cerr << "Error: failed to create 3D wetness image view.\n";
+                return 1;
+            }
+
+            VkSamplerCreateInfo wsi{};
+            wsi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            wsi.magFilter = VK_FILTER_LINEAR;
+            wsi.minFilter = VK_FILTER_LINEAR;
+            wsi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            wsi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            wsi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            wsi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            if (vkCreateSampler(vehicleWetness.device, &wsi, nullptr, &vehicleWetness.sampler) != VK_SUCCESS) {
+                std::cerr << "Error: failed to create 3D wetness sampler.\n";
+                return 1;
+            }
+
+            vehicleWetness.staging_buffers.reserve(framesInFlight);
+            for (std::uint32_t i = 0; i < framesInFlight; ++i) {
+                std::string wetBufErr;
+                auto wb = offroad::renderer::VulkanBuffer::create(
+                    *logicalDevice,
+                    static_cast<VkDeviceSize>(kVoxelCount * 2u),
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    wetBufErr
+                );
+                if (!wb) {
+                    std::cerr << "Error creating 3D wetness staging buffer: " << wetBufErr << '\n';
+                    return 1;
+                }
+                vehicleWetness.staging_buffers.push_back(std::move(*wb));
+            }
+
+            VkDescriptorImageInfo wetImgInfo{vehicleWetness.sampler, vehicleWetness.image_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            for (VkDescriptorSet ds : sceneDescriptorSets) {
+                if (ds == VK_NULL_HANDLE) continue;
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 8, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wetImgInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(vehicleWetness.device, 1, &w, 0, nullptr);
+            }
+            for (VkDescriptorSet ds : envCubemapDescriptorSets) {
+                if (ds == VK_NULL_HANDLE) continue;
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 8, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wetImgInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(vehicleWetness.device, 1, &w, 0, nullptr);
+            }
+        }
+
         offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
         pipelineConfig.color_format = swapchain->imageFormat();
         pipelineConfig.depth_format = depthImage->format();
@@ -1899,6 +3042,19 @@ int main(int argc, char** argv) {
             pipelineError
         );
         if (!doubleSidedMeshPipeline) {
+            std::cerr << "Error: " << pipelineError << '\n';
+            return 1;
+        }
+
+        pipelineConfig.cull_mode = VK_CULL_MODE_FRONT_BIT;
+        cubemapMeshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+            logicalDevice->handle(),
+            vertShaderPath,
+            fragShaderPath,
+            pipelineConfig,
+            pipelineError
+        );
+        if (!cubemapMeshPipeline) {
             std::cerr << "Error: " << pipelineError << '\n';
             return 1;
         }
@@ -1953,6 +3109,21 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        offroad::renderer::MudPipelineConfig mudConfig;
+        mudConfig.color_format = swapchain->imageFormat();
+        mudConfig.depth_format = depthImage->format();
+        mudPipeline = offroad::renderer::VulkanMudPipeline::createFromFiles(
+            logicalDevice->handle(),
+            mudVertShaderPath,
+            mudFragShaderPath,
+            mudConfig,
+            pipelineError
+        );
+        if (!mudPipeline) {
+            std::cerr << "Error creating mud pipeline: " << pipelineError << '\n';
+            return 1;
+        }
+
         offroad::renderer::GrassPipelineConfig grassConfig;
         grassConfig.color_format = swapchain->imageFormat();
         grassConfig.depth_format = depthImage->format();
@@ -1983,7 +3154,7 @@ int main(int argc, char** argv) {
         }
 
         waterDescriptors.device = logicalDevice->handle();
-        std::array<VkDescriptorSetLayoutBinding, 3> waterBindings{};
+        std::array<VkDescriptorSetLayoutBinding, 4> waterBindings{};
         waterBindings[0].binding = 0;
         waterBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         waterBindings[0].descriptorCount = 1;
@@ -1999,6 +3170,11 @@ int main(int argc, char** argv) {
         waterBindings[2].descriptorCount = 1;
         waterBindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
+        waterBindings[3].binding = 3;
+        waterBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        waterBindings[3].descriptorCount = 1;
+        waterBindings[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
         VkDescriptorSetLayoutCreateInfo waterDslInfo{};
         waterDslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         waterDslInfo.bindingCount = static_cast<std::uint32_t>(waterBindings.size());
@@ -2008,13 +3184,14 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        const std::uint32_t totalWaterSets = framesInFlight * 7u;
         std::array<VkDescriptorPoolSize, 2> waterPoolSizes{};
-        waterPoolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight * 2};
-        waterPoolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight};
+        waterPoolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalWaterSets * 2u};
+        waterPoolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, totalWaterSets * 2u};
 
         VkDescriptorPoolCreateInfo waterPoolInfo{};
         waterPoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        waterPoolInfo.maxSets = framesInFlight;
+        waterPoolInfo.maxSets = totalWaterSets;
         waterPoolInfo.poolSizeCount = static_cast<std::uint32_t>(waterPoolSizes.size());
         waterPoolInfo.pPoolSizes = waterPoolSizes.data();
         if (vkCreateDescriptorPool(logicalDevice->handle(), &waterPoolInfo, nullptr, &waterDescriptors.pool) != VK_SUCCESS) {
@@ -2034,16 +3211,64 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        std::vector<VkDescriptorSetLayout> cubeWaterSetLayouts(framesInFlight * 6u, waterDescriptors.layout);
+        VkDescriptorSetAllocateInfo cubeWaterAllocInfo{};
+        cubeWaterAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        cubeWaterAllocInfo.descriptorPool = waterDescriptors.pool;
+        cubeWaterAllocInfo.descriptorSetCount = framesInFlight * 6u;
+        cubeWaterAllocInfo.pSetLayouts = cubeWaterSetLayouts.data();
+        envCubemapWaterDescriptorSets.resize(framesInFlight * 6u, VK_NULL_HANDLE);
+        if (vkAllocateDescriptorSets(logicalDevice->handle(), &cubeWaterAllocInfo, envCubemapWaterDescriptorSets.data()) != VK_SUCCESS) {
+            std::cerr << "Error: vkAllocateDescriptorSets failed for cubemap water.\n";
+            return 1;
+        }
+
+        waterBubbleUniformBuffers.reserve(framesInFlight);
         for (std::uint32_t i = 0; i < framesInFlight; ++i) {
+            std::string bUboErr;
+            auto bUbo = offroad::renderer::VulkanBuffer::create(
+                *logicalDevice,
+                sizeof(offroad::renderer::WaterBubbleRingUniforms),
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                bUboErr
+            );
+            if (!bUbo) {
+                std::cerr << "Error creating water bubble uniform buffer: " << bUboErr << '\n';
+                return 1;
+            }
+            offroad::renderer::WaterBubbleRingUniforms emptyRings{};
+            (void)bUbo->uploadHostData(
+                std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(&emptyRings),
+                    sizeof(emptyRings)
+                ),
+                bUboErr
+            );
+            waterBubbleUniformBuffers.push_back(std::move(*bUbo));
+
             VkDescriptorImageInfo shadowImgInfo{shadowMap->sampler(), shadowMap->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorBufferInfo uboInfo{sceneUniformBuffers[i].handle(), 0, sizeof(offroad::renderer::SceneUniforms)};
             VkDescriptorImageInfo waveImgInfo{waterSim->waveSampler(), waterSim->waveImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorBufferInfo bubbleUboInfo{waterBubbleUniformBuffers.back().handle(), 0, sizeof(offroad::renderer::WaterBubbleRingUniforms)};
 
-            std::array<VkWriteDescriptorSet, 3> wWrites{};
+            std::array<VkWriteDescriptorSet, 4> wWrites{};
             wWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, waterDescriptorSets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shadowImgInfo, nullptr, nullptr};
             wWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, waterDescriptorSets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
             wWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, waterDescriptorSets[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr};
+            wWrites[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, waterDescriptorSets[i], 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bubbleUboInfo, nullptr};
             vkUpdateDescriptorSets(logicalDevice->handle(), static_cast<std::uint32_t>(wWrites.size()), wWrites.data(), 0, nullptr);
+
+            for (std::uint32_t f = 0; f < 6u; ++f) {
+                const std::size_t idx = static_cast<std::size_t>(i) * 6u + f;
+                VkDescriptorBufferInfo cubeUboInfo{envCubemapUniformBuffers[idx].handle(), 0, sizeof(offroad::renderer::SceneUniforms)};
+                std::array<VkWriteDescriptorSet, 4> cwWrites{};
+                cwWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapWaterDescriptorSets[idx], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shadowImgInfo, nullptr, nullptr};
+                cwWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapWaterDescriptorSets[idx], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &cubeUboInfo, nullptr};
+                cwWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapWaterDescriptorSets[idx], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr};
+                cwWrites[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapWaterDescriptorSets[idx], 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bubbleUboInfo, nullptr};
+                vkUpdateDescriptorSets(logicalDevice->handle(), static_cast<std::uint32_t>(cwWrites.size()), cwWrites.data(), 0, nullptr);
+            }
         }
 
         offroad::renderer::WaterPipelineConfig waterConfig;
@@ -2083,6 +3308,27 @@ int main(int argc, char** argv) {
             smokeVertexBuffers.push_back(std::move(*vb));
         }
 
+        const VkDeviceSize mudBufferBytes = static_cast<VkDeviceSize>(
+            offroad::renderer::VulkanMudPipeline::kMaxMudVertices *
+            sizeof(offroad::renderer::MudVertex)
+        );
+        mudVertexBuffers.reserve(frameSync->framesInFlight());
+        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+            std::string mudBufError;
+            auto vb = offroad::renderer::VulkanBuffer::create(
+                *logicalDevice,
+                mudBufferBytes,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                mudBufError
+            );
+            if (!vb) {
+                std::cerr << "Error creating mud vertex buffer: " << mudBufError << '\n';
+                return 1;
+            }
+            mudVertexBuffers.push_back(std::move(*vb));
+        }
+
         const auto assetPath = cli.asset_path.has_value()
             ? *cli.asset_path
             : resolveDefaultAssetPath();
@@ -2115,6 +3361,13 @@ int main(int argc, char** argv) {
         if (!terrainData) {
             std::cerr << "Error generating procedural terrain: " << terrainError << '\n';
             return 1;
+        }
+        loadedTerrainData = terrainData;
+        if (waterSim) {
+            std::string depthMapError;
+            if (!waterSim->uploadTerrainDepthMap(*logicalDevice, *commandPool, *terrainData, depthMapError)) {
+                std::cerr << "Warning: Water depth map upload failed: " << depthMapError << '\n';
+            }
         }
 
         std::string terrainMeshError;
@@ -2293,6 +3546,34 @@ int main(int argc, char** argv) {
                     localMat[13] + 0.29f,
                     localMat[14]
                 };
+                if (node.mesh_index.has_value() && *node.mesh_index < vehicle->asset().meshes.size()) {
+                    const auto& mesh = vehicle->asset().meshes[*node.mesh_index];
+                    bool hasBounds = false;
+                    float mn[3]{0.0f, 0.0f, 0.0f};
+                    float mx[3]{0.0f, 0.0f, 0.0f};
+                    for (const auto& prim : mesh.primitives) {
+                        if (!prim.bounds.valid) continue;
+                        if (!hasBounds) {
+                            for (int a = 0; a < 3; ++a) {
+                                mn[a] = prim.bounds.min[a];
+                                mx[a] = prim.bounds.max[a];
+                            }
+                            hasBounds = true;
+                        } else {
+                            for (int a = 0; a < 3; ++a) {
+                                mn[a] = std::min(mn[a], prim.bounds.min[a]);
+                                mx[a] = std::max(mx[a], prim.bounds.max[a]);
+                            }
+                        }
+                    }
+                    if (hasBounds) {
+                        vehicleWheelLocalBboxCenter[w] = {
+                            (mn[0] + mx[0]) * 0.5f,
+                            (mn[1] + mx[1]) * 0.5f,
+                            (mn[2] + mx[2]) * 0.5f
+                        };
+                    }
+                }
             }
         }
 
@@ -2434,12 +3715,14 @@ int main(int argc, char** argv) {
             );
 
             std::vector<PendingVehiclePrimitive> expectedVehiclePrims;
+            std::vector<offroad::assets::AssetPrimitive> expectedGeneratedWheelPrims;
+            expectedGeneratedWheelPrims.reserve(16);
             if (!vehicle->asset().root_nodes.empty()) {
                 for (std::size_t rootIdx : vehicle->asset().root_nodes) {
-                    collectVehiclePrimitivesRecursive(*vehicle, rootIdx, expectedVehiclePrims);
+                    collectVehiclePrimitivesRecursive(*vehicle, rootIdx, expectedVehiclePrims, expectedGeneratedWheelPrims);
                 }
             } else if (!vehicle->asset().nodes.empty()) {
-                collectVehiclePrimitivesRecursive(*vehicle, 0, expectedVehiclePrims);
+                collectVehiclePrimitivesRecursive(*vehicle, 0, expectedVehiclePrims, expectedGeneratedWheelPrims);
             }
 
             std::size_t smallIdx = 0;
@@ -2581,10 +3864,19 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << depthError << '\n';
             return false;
         }
+        if (!recreateSsrTargets()) {
+            std::cerr << "Error: failed to recreate SSR scene copy targets.\n";
+            return false;
+        }
 
         if (swapchain->imageFormat() != oldColorFormat || depthImage->format() != oldDepthFormat) {
+            if (!recreateEnvCubemapTargets()) {
+                std::cerr << "Error: failed to recreate env cubemap targets.\n";
+                return false;
+            }
             meshPipeline.reset();
             doubleSidedMeshPipeline.reset();
+            cubemapMeshPipeline.reset();
             overlayPipeline.reset();
             grassPipeline.reset();
             waterPipeline.reset();
@@ -2617,6 +3909,19 @@ int main(int argc, char** argv) {
                 pipelineError
             );
             if (!doubleSidedMeshPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            pipelineConfig.cull_mode = VK_CULL_MODE_FRONT_BIT;
+            cubemapMeshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+                logicalDevice->handle(),
+                vertShaderPath,
+                fragShaderPath,
+                pipelineConfig,
+                pipelineError
+            );
+            if (!cubemapMeshPipeline) {
                 std::cerr << "Error: " << pipelineError << '\n';
                 return false;
             }
@@ -2915,6 +4220,7 @@ int main(int argc, char** argv) {
         std::cout << "[FramePacing] diagnostics ENABLED (press F8 to toggle)\n";
     }
     std::vector<offroad::renderer::StaticMeshDrawCommand> drawCommands;
+    std::vector<offroad::renderer::StaticMeshDrawCommand> vehicleDrawCommands;
     drawCommands.reserve(uploadedPrimitives.size());
 
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
@@ -2978,6 +4284,17 @@ int main(int argc, char** argv) {
             }
             waterVisualTimeSec = 0.0;
             exhaustSmokeSystem.reset();
+            tireMudSystem.reset();
+            std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
+            std::fill(vehicleWetness.mud_grid.begin(), vehicleWetness.mud_grid.end(), 0.0f);
+            std::fill(vehicleWetness.upload_bytes.begin(), vehicleWetness.upload_bytes.end(), std::uint8_t{0});
+            vehicleWetness.wheel_inner_mud.fill(0.0f);
+            vehicleWetness.wheel_outer_mud.fill(0.0f);
+            vehicleWetness.wheel_wetness.fill(0.0f);
+            vehicleWetness.wheel_clean_inner_r.fill(1.0f);
+            vehicleWetness.has_active = false;
+            vehicleWetness.mud_has_active = false;
+            vehicleWetness.gpu_initialized = false;
             camera.reset();
             showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
             if (vehicle && physicsWorld->hasChassisBody()) {
@@ -3160,7 +4477,42 @@ int main(int argc, char** argv) {
             smokeIn.chassis_world_matrix = physicsWorld->interpolatedChassisWorldMatrix();
             smokeIn.vehicle_velocity_mps = physicsWorld->chassisLinearVelocity();
             smokeIn.wind = windSystem.state();
+            smokeIn.water_enabled = waterLagoonConfig.enabled;
+            smokeIn.water_level_y = waterLagoonConfig.water_level_y;
+            smokeIn.water_min_x = waterLagoonConfig.world_min_x;
+            smokeIn.water_min_z = waterLagoonConfig.world_min_z;
+            smokeIn.water_size_x = waterLagoonConfig.world_size_x;
+            smokeIn.water_size_z = waterLagoonConfig.world_size_z;
             exhaustSmokeSystem.update(smokeIn, deltaSeconds);
+
+            offroad::world::TireMudInput mudIn{};
+            mudIn.valid = vt.valid;
+            mudIn.paused = physicsWorld->isPaused();
+            mudIn.chassis_world_matrix = smokeIn.chassis_world_matrix;
+            mudIn.terrain = loadedTerrainData ? &*loadedTerrainData : nullptr;
+            const auto waterSample = physicsWorld->waterInteractionSample();
+            for (std::size_t wi = 0; wi < 4; ++wi) {
+                const auto& wt = vt.wheels[wi];
+                auto& mw = mudIn.wheels[wi];
+                mw.has_contact = wt.has_contact;
+                const bool inLagoon = waterLagoonConfig.enabled &&
+                    wt.contact_point_world[0] >= waterLagoonConfig.world_min_x &&
+                    wt.contact_point_world[0] <= waterLagoonConfig.world_min_x + waterLagoonConfig.world_size_x &&
+                    wt.contact_point_world[2] >= waterLagoonConfig.world_min_z &&
+                    wt.contact_point_world[2] <= waterLagoonConfig.world_min_z + waterLagoonConfig.world_size_z;
+                mw.submerged_in_water = (waterSample.valid && waterSample.wheels[wi].submersion > 0.0f) ||
+                    (inLagoon && wt.contact_point_world[1] < waterLagoonConfig.water_level_y);
+                mw.radius_m = 0.389f;
+                mw.width_m = 0.275f;
+                mw.angular_velocity_rad_s = wt.angular_velocity_rad_s;
+                mw.longitudinal_slip = wt.longitudinal_slip;
+                mw.contact_point_world = wt.contact_point_world;
+                mw.contact_normal_world = wt.contact_normal_world;
+                mw.contact_longitudinal_world = wt.contact_longitudinal_world;
+                mw.contact_lateral_world = wt.contact_lateral_world;
+                mw.wheel_world_velocity_mps = smokeIn.vehicle_velocity_mps;
+            }
+            tireMudSystem.update(mudIn, deltaSeconds);
         }
 
         if ((placementMoved || (physicsWorld && !physicsWorld->isPaused())) &&
@@ -3211,10 +4563,16 @@ int main(int argc, char** argv) {
             : std::array<float, 3>{3.0f, 0.0f, 2.0f};
         const auto lightViewProj = offroad::renderer::computeDirectionalShadowViewProj(
             shadowTarget,
-            sunDir
+            sunDir,
+            28.0f,
+            100.0f,
+            1.0f,
+            240.0f,
+            offroad::renderer::VulkanShadowMap::kDefaultResolution
         );
 
         const std::uint32_t frameIdx = frameSync->currentFrameIndex();
+        bool wetnessUploadNeeded = !vehicleWetness.gpu_initialized;
         {
             std::string waitError;
             if (frameSync->waitForFrame(frameIdx, waitError) != offroad::renderer::FenceWaitStatus::Signaled) {
@@ -3224,6 +4582,446 @@ int main(int argc, char** argv) {
             offroad::renderer::SceneUniforms sceneUniforms{};
             std::memcpy(sceneUniforms.view_proj, viewProj.data(), sizeof(sceneUniforms.view_proj));
             std::memcpy(sceneUniforms.light_view_proj, lightViewProj.data(), sizeof(sceneUniforms.light_view_proj));
+            const auto sceneCamPos = camera.position();
+            sceneUniforms.camera_pos[0] = sceneCamPos[0];
+            sceneUniforms.camera_pos[1] = sceneCamPos[1];
+            sceneUniforms.camera_pos[2] = sceneCamPos[2];
+            sceneUniforms.camera_pos[3] = 1.0f;
+            std::memcpy(sceneUniforms.view, view.data(), sizeof(sceneUniforms.view));
+            std::memcpy(sceneUniforms.proj, proj.data(), sizeof(sceneUniforms.proj));
+            // Analytical inverse of Vulkan perspective matrix (column-major):
+            // proj = [ p00 0 0 0; 0 p11 0 0; 0 0 p22 -1; 0 0 p32 0 ]
+            std::array<float, 16> invProj{};
+            const float p00 = proj[0];
+            const float p11 = proj[5];
+            const float p22 = proj[10];
+            const float p23 = proj[11];
+            const float p32 = proj[14];
+            invProj[0] = (std::abs(p00) > 1.0e-6f) ? (1.0f / p00) : 0.0f;
+            invProj[5] = (std::abs(p11) > 1.0e-6f) ? (1.0f / p11) : 0.0f;
+            invProj[11] = (std::abs(p32) > 1.0e-6f) ? (1.0f / p32) : 0.0f;
+            invProj[14] = (std::abs(p23) > 1.0e-6f) ? (1.0f / p23) : 0.0f;
+            invProj[15] = (std::abs(p23 * p32) > 1.0e-6f) ? (-p22 / (p23 * p32)) : 0.0f;
+            std::memcpy(sceneUniforms.inv_proj, invProj.data(), sizeof(sceneUniforms.inv_proj));
+
+            const std::array<float, 16> chassisWorld = vehicle
+                ? vehicle->nodeWorldMatrix(0)
+                : std::array<float, 16>{
+                    1.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 1.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 1.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 1.0f
+                };
+            std::array<float, 16> chassisInvWorld{};
+            // Rigid-body inverse of column-major 4x4 matrix
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    chassisInvWorld[static_cast<std::size_t>(c * 4 + r)] =
+                        chassisWorld[static_cast<std::size_t>(r * 4 + c)];
+                }
+            }
+            const float tx = chassisWorld[12];
+            const float ty = chassisWorld[13];
+            const float tz = chassisWorld[14];
+            chassisInvWorld[12] = -(chassisInvWorld[0] * tx + chassisInvWorld[4] * ty + chassisInvWorld[8]  * tz);
+            chassisInvWorld[13] = -(chassisInvWorld[1] * tx + chassisInvWorld[5] * ty + chassisInvWorld[9]  * tz);
+            chassisInvWorld[14] = -(chassisInvWorld[2] * tx + chassisInvWorld[6] * ty + chassisInvWorld[10] * tz);
+            chassisInvWorld[15] = 1.0f;
+
+            std::memcpy(sceneUniforms.vehicle_inv_world, chassisInvWorld.data(), sizeof(sceneUniforms.vehicle_inv_world));
+            sceneUniforms.vehicle_bounds_min[0] = kVehicleWetnessMin[0];
+            sceneUniforms.vehicle_bounds_min[1] = kVehicleWetnessMin[1];
+            sceneUniforms.vehicle_bounds_min[2] = kVehicleWetnessMin[2];
+            sceneUniforms.vehicle_bounds_min[3] = 0.0f;
+            sceneUniforms.vehicle_bounds_max[0] = kVehicleWetnessMax[0];
+            sceneUniforms.vehicle_bounds_max[1] = kVehicleWetnessMax[1];
+            sceneUniforms.vehicle_bounds_max[2] = kVehicleWetnessMax[2];
+            sceneUniforms.vehicle_bounds_max[3] = (vehicle && vehicleWetness.image != VK_NULL_HANDLE) ? 1.0f : 0.0f;
+
+            if (vehicle && !vehicleWetness.grid.empty() &&
+                frameIdx < vehicleWetness.staging_buffers.size()) {
+                const float dryRate = 0.04f;  // ~25 seconds to fully dry
+                const float washRate = 0.65f; // ~1.5 seconds submerged to wash mud off
+                const bool wetSimPaused = !physicsWorld || physicsWorld->isPaused();
+                const float clampedDt = wetSimPaused ? 0.0f : std::clamp(deltaSeconds, 0.0f, 0.10f);
+                const float dryStep = dryRate * clampedDt;
+                const float washStep = washRate * clampedDt;
+                const float splashWashStep = 0.35f * clampedDt;
+
+                const auto vtWet = physicsWorld ? physicsWorld->vehicleTelemetry() : offroad::physics::VehicleTelemetry{};
+                const auto waterIntWet = physicsWorld ? physicsWorld->waterInteractionSample() : offroad::physics::WaterInteractionSample{};
+                bool anyWheelInWater = false;
+                if (waterIntWet.valid) {
+                    for (std::size_t w = 0; w < 4; ++w) {
+                        if (waterIntWet.wheels[w].submersion > 0.02f) {
+                            anyWheelInWater = true;
+                            break;
+                        }
+                    }
+                }
+                const float vehSpeedMps = vtWet.valid ? std::abs(vtWet.chassis_speed_mps) : 0.0f;
+                const float waveSplashOffset = 0.02f + std::clamp(vehSpeedMps * 0.004f, 0.0f, 0.03f);
+                const float waterY = waterLagoonConfig.water_level_y + waveSplashOffset;
+                const float splashZone = 0.05f;
+                const bool waterActive = waterLagoonConfig.enabled && loadedTerrainData.has_value();
+                constexpr float kVehicleBoundRadius = 2.5f;
+                const bool vehicleNearLagoon = waterActive &&
+                    (tx + kVehicleBoundRadius >= waterLagoonConfig.world_min_x) &&
+                    (tx - kVehicleBoundRadius <= waterLagoonConfig.world_min_x + waterLagoonConfig.world_size_x) &&
+                    (tz + kVehicleBoundRadius >= waterLagoonConfig.world_min_z) &&
+                    (tz - kVehicleBoundRadius <= waterLagoonConfig.world_min_z + waterLagoonConfig.world_size_z);
+
+                bool mudUpdated = false;
+                if (clampedDt > 0.0f) {
+                    const float spanX = kVehicleWetnessMax[0] - kVehicleWetnessMin[0];
+                    const float spanY = kVehicleWetnessMax[1] - kVehicleWetnessMin[1];
+                    const float spanZ = kVehicleWetnessMax[2] - kVehicleWetnessMin[2];
+                    const float invSpanX = 1.0f / spanX;
+                    const float invSpanY = 1.0f / spanY;
+                    const float invSpanZ = 1.0f / spanZ;
+
+                    // Source 1: Mud clod particle impacts against vehicle OBB / sides (disabled while in water)
+                    if (!anyWheelInWater) {
+                        for (const auto& mp : tireMudSystem.particles()) {
+                        if (!mp.active || mp.settled) {
+                            continue;
+                        }
+                        const float lx = chassisInvWorld[0] * mp.pos[0] + chassisInvWorld[4] * mp.pos[1] + chassisInvWorld[8]  * mp.pos[2] + chassisInvWorld[12];
+                        const float ly = chassisInvWorld[1] * mp.pos[0] + chassisInvWorld[5] * mp.pos[1] + chassisInvWorld[9]  * mp.pos[2] + chassisInvWorld[13];
+                        const float lz = chassisInvWorld[2] * mp.pos[0] + chassisInvWorld[6] * mp.pos[1] + chassisInvWorld[10] * mp.pos[2] + chassisInvWorld[14];
+                        if (lx < kVehicleWetnessMin[0] - 0.08f || lx > kVehicleWetnessMax[0] + 0.08f ||
+                            ly < kVehicleWetnessMin[1] || ly > 1.98f ||
+                            lz < kVehicleWetnessMin[2] - 0.08f || lz > kVehicleWetnessMax[2] + 0.08f) {
+                            continue;
+                        }
+                        if (std::abs(lx) < 0.55f && ly > 0.72f && ly < 1.82f && lz > -1.65f && lz < 1.70f) {
+                            continue;
+                        }
+                        const float lyFade = std::max(0.12f, 1.0f - std::max(0.0f, ly - 0.50f) * 0.60f);
+                        const int cx = std::clamp(static_cast<int>(((lx - kVehicleWetnessMin[0]) * invSpanX) * static_cast<float>(kVehicleWetnessW)), 0, static_cast<int>(kVehicleWetnessW) - 1);
+                        const int cy = std::clamp(static_cast<int>(((ly - kVehicleWetnessMin[1]) * invSpanY) * static_cast<float>(kVehicleWetnessH)), 0, static_cast<int>(kVehicleWetnessH) - 1);
+                        const int cz = std::clamp(static_cast<int>(((lz - kVehicleWetnessMin[2]) * invSpanZ) * static_cast<float>(kVehicleWetnessD)), 0, static_cast<int>(kVehicleWetnessD) - 1);
+                        for (int dzOff = -1; dzOff <= 1; ++dzOff) {
+                            const int nz = cz + dzOff;
+                            if (nz < 0 || nz >= static_cast<int>(kVehicleWetnessD)) continue;
+                            for (int dyOff = -1; dyOff <= 1; ++dyOff) {
+                                const int ny = cy + dyOff;
+                                if (ny < 0 || ny >= static_cast<int>(kVehicleWetnessH)) continue;
+                                for (int dxOff = -1; dxOff <= 1; ++dxOff) {
+                                    const int nx = cx + dxOff;
+                                    if (nx < 0 || nx >= static_cast<int>(kVehicleWetnessW)) continue;
+                                    const float addMud = ((dxOff == 0 && dyOff == 0 && dzOff == 0) ? 0.012f : 0.005f) * lyFade;
+                                    const std::size_t mIdx =
+                                        (static_cast<std::size_t>(nz) * kVehicleWetnessH + static_cast<std::size_t>(ny)) * kVehicleWetnessW +
+                                        static_cast<std::size_t>(nx);
+                                    vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + addMud);
+                                }
+                            }
+                        }
+                        mudUpdated = true;
+                        vehicleWetness.mud_has_active = true;
+                        }
+                    }
+
+                    // Source 2: Continuous wheel-arch / sill / lower-door / bumper spray + radial wheel washing
+                    if (vtWet.valid) {
+                        constexpr float kWheelRadius = 0.39f;
+                        constexpr float kWheelDiameter = 0.78f;
+                        for (std::size_t w = 0; w < 4; ++w) {
+                            const auto& wt = vtWet.wheels[w];
+                            const bool hasWaterSub = waterIntWet.valid && (waterIntWet.wheels[w].submersion > 0.0f);
+                            const float wheelBottomY = waterIntWet.wheels[w].world_pos[1] - kWheelRadius;
+                            const float waterDepth = hasWaterSub
+                                ? std::clamp(waterLagoonConfig.water_level_y - wheelBottomY, 0.0f, kWheelDiameter)
+                                : 0.0f;
+                            const float angSpeed = std::abs(wt.angular_velocity_rad_s);
+                            if (waterDepth > 0.005f) {
+                                if (angSpeed > 0.10f) {
+                                    const float speedFactor = std::clamp(angSpeed * 0.25f, 0.55f, 1.35f);
+                                    const float subRatio = std::clamp(waterDepth / kWheelDiameter, 0.0f, 1.0f);
+                                    const float submergedInnerR = std::clamp(1.0f - (waterDepth / kWheelRadius), 0.0f, 1.0f);
+                                    // Smoothly expand clean outer annulus down to submergedInnerR (~1.5-2 s)
+                                    if (submergedInnerR < vehicleWetness.wheel_clean_inner_r[w]) {
+                                        vehicleWetness.wheel_clean_inner_r[w] = std::max(
+                                            submergedInnerR,
+                                            vehicleWetness.wheel_clean_inner_r[w] - 0.55f * speedFactor * clampedDt
+                                        );
+                                    }
+                                    // Gradual wetting in the submerged annulus
+                                    vehicleWetness.wheel_wetness[w] = std::min(
+                                        1.0f,
+                                        vehicleWetness.wheel_wetness[w] + (0.45f + 1.80f * subRatio) * speedFactor * clampedDt
+                                    );
+                                    // Wash only the submerged outer annulus (wheel_outer_mud); inner unsubmerged zone (wheel_inner_mud) stays muddy unless water reaches deeply
+                                    vehicleWetness.wheel_outer_mud[w] = std::max(
+                                        0.0f,
+                                        vehicleWetness.wheel_outer_mud[w] - 0.85f * speedFactor * clampedDt
+                                    );
+                                    if (submergedInnerR < 0.45f) {
+                                        const float hubSub = (0.45f - submergedInnerR) / 0.45f;
+                                        vehicleWetness.wheel_inner_mud[w] = std::max(
+                                            0.0f,
+                                            vehicleWetness.wheel_inner_mud[w] - 0.85f * hubSub * speedFactor * clampedDt
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            const float rollingDry = (!anyWheelInWater && wt.has_contact && angSpeed > 0.10f)
+                                ? (angSpeed * 0.12f * clampedDt)
+                                : 0.0f;
+                            vehicleWetness.wheel_wetness[w] = std::max(0.0f, vehicleWetness.wheel_wetness[w] - dryStep - rollingDry);
+                            if (anyWheelInWater || !wt.has_contact) {
+                                continue;
+                            }
+                            const float rimSpeed = angSpeed * kWheelRadius;
+                            const float slip = std::abs(wt.longitudinal_slip);
+                            if (rimSpeed <= 0.6f && slip <= 0.12f) {
+                                continue;
+                            }
+                            const float surfaceGripFactor = vehicleWetness.has_active ? 1.0f : 0.70f;
+                            const float sprayAmount = std::clamp((rimSpeed * 0.010f + slip * 0.055f) * surfaceGripFactor * clampedDt, 0.0f, 0.035f);
+                            const float outerMudAdd = sprayAmount * 1.5f;
+                            vehicleWetness.wheel_outer_mud[w] = std::min(1.0f, vehicleWetness.wheel_outer_mud[w] + outerMudAdd);
+                            if (vehicleWetness.wheel_outer_mud[w] > 0.45f) {
+                                vehicleWetness.wheel_inner_mud[w] = std::min(
+                                    vehicleWetness.wheel_outer_mud[w],
+                                    vehicleWetness.wheel_inner_mud[w] + outerMudAdd * 0.30f
+                                );
+                            }
+                            if (vehicleWetness.wheel_outer_mud[w] > vehicleWetness.wheel_inner_mud[w] &&
+                                vehicleWetness.wheel_wetness[w] < 0.05f) {
+                                vehicleWetness.wheel_clean_inner_r[w] = std::min(1.0f, vehicleWetness.wheel_clean_inner_r[w] + sprayAmount * 1.6f);
+                            }
+                            const bool isLeft = (w == 0 || w == 2);
+                            const bool isFront = (w == 0 || w == 1);
+                            const int xMin = isLeft ? 0 : 9;
+                            const int xMax = isLeft ? 2 : 11;
+                            const int zMin = isFront ? 1 : 11;
+                            const int zMax = isFront ? 15 : 23;
+                            const int yMax = static_cast<int>(kVehicleWetnessH) - 1;
+                            const float wheelCenterZ = isFront ? 5.0f : 18.5f;
+                            for (int iz = zMin; iz <= zMax; ++iz) {
+                                const float zDist = std::abs(static_cast<float>(iz) - wheelCenterZ) / 9.5f;
+                                const float zFade = std::max(0.18f, 1.0f - zDist * 0.72f);
+                                for (int iy = 0; iy <= yMax; ++iy) {
+                                    // Smooth continuous bottom-to-top curve (no horizontal step at beltline)
+                                    const float yNorm = static_cast<float>(iy) / static_cast<float>(yMax);
+                                    const float yFade = std::pow(1.0f - yNorm, 2.2f);
+                                    const float addMud = sprayAmount * yFade * zFade;
+                                    if (addMud <= 1.0e-5f) {
+                                        continue;
+                                    }
+                                    for (int ix = xMin; ix <= xMax; ++ix) {
+                                        const std::size_t mIdx =
+                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
+                                            static_cast<std::size_t>(ix);
+                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + addMud);
+                                    }
+                                    const float dustAdd = addMud * 0.25f;
+                                    for (int ix = 3; ix <= 8; ++ix) {
+                                        const std::size_t mIdx =
+                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
+                                            static_cast<std::size_t>(ix);
+                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + dustAdd);
+                                    }
+                                }
+                            }
+                            // Front or rear bumper lower edge spatter
+                            const int bzMin = isFront ? 0 : 21;
+                            const int bzMax = isFront ? 2 : 23;
+                            for (int iz = bzMin; iz <= bzMax; ++iz) {
+                                for (int iy = 5; iy <= 11; ++iy) {
+                                    const float bAdd = sprayAmount * 0.45f * (1.0f - static_cast<float>(iy - 5) / 7.0f);
+                                    for (int ix = 1; ix <= 10; ++ix) {
+                                        const std::size_t mIdx =
+                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
+                                            static_cast<std::size_t>(ix);
+                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + bAdd);
+                                    }
+                                }
+                            }
+                            mudUpdated = true;
+                            vehicleWetness.mud_has_active = true;
+                        }
+                    }
+                }
+
+                if (!vehicleNearLagoon && !vehicleWetness.has_active && !mudUpdated) {
+                    // Completely dry, outside lagoon, and no new mud: skip 3D loop and GPU upload
+                    if (wetnessUploadNeeded) {
+                        std::string wetUploadErr;
+                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostData(
+                            vehicleWetness.upload_bytes,
+                            wetUploadErr
+                        );
+                        vehicleWetness.gpu_initialized = true;
+                    }
+                } else if (!vehicleNearLagoon) {
+                    // Outside lagoon while drying or accumulating mud: fast 1D linear pass
+                    bool anyWet = false;
+                    bool anyMud = false;
+                    const std::size_t n = vehicleWetness.grid.size();
+                    for (std::size_t idx = 0; idx < n; ++idx) {
+                        float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
+                        const float m = vehicleWetness.mud_grid[idx];
+                        vehicleWetness.grid[idx] = w;
+                        vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
+                        vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
+                        if (w > 0.0f) anyWet = true;
+                        if (m > 0.0f) anyMud = true;
+                    }
+                    vehicleWetness.has_active = anyWet;
+                    vehicleWetness.mud_has_active = anyMud;
+                    wetnessUploadNeeded = true;
+                    std::string wetUploadErr;
+                    (void)vehicleWetness.staging_buffers[frameIdx].uploadHostData(
+                        vehicleWetness.upload_bytes,
+                        wetUploadErr
+                    );
+                    vehicleWetness.gpu_initialized = true;
+                } else {
+                    // Inside lagoon bounds: incremental world-space vector addition (no matrix multiplies in loop)
+                    const float forwardSpeed = (vtWet.valid && !vtWet.reverse_lights_on && vtWet.current_gear >= 0)
+                        ? std::max(0.0f, vtWet.chassis_speed_mps)
+                        : 0.0f;
+                    // Front bumper / lower grille world height (-Z is vehicle forward)
+                    const float frontRefY =
+                        chassisWorld[1] * 0.0f + chassisWorld[5] * 0.28f + chassisWorld[9] * (-1.92f) + ty;
+                    const float frontSubmersion = std::max(0.0f, waterLagoonConfig.water_level_y - frontRefY);
+                    const float bowWaveBase = (frontSubmersion > 0.02f && forwardSpeed > 0.15f)
+                        ? std::clamp(forwardSpeed * 0.14f * std::clamp(frontSubmersion * 3.0f, 0.25f, 1.2f), 0.0f, 0.55f)
+                        : 0.0f;
+
+                    const float dx = (kVehicleWetnessMax[0] - kVehicleWetnessMin[0]) / static_cast<float>(kVehicleWetnessW);
+                    const float dy = (kVehicleWetnessMax[1] - kVehicleWetnessMin[1]) / static_cast<float>(kVehicleWetnessH);
+                    const float dz = (kVehicleWetnessMax[2] - kVehicleWetnessMin[2]) / static_cast<float>(kVehicleWetnessD);
+
+                    const float waveTime = static_cast<float>(waterVisualTimeSec);
+                    std::array<float, kVehicleWetnessD> bowWaveZ{};
+                    std::array<float, kVehicleWetnessD> lagoonWaveZ{};
+                    for (std::uint32_t iz = 0; iz < kVehicleWetnessD; ++iz) {
+                        const float lz = kVehicleWetnessMin[2] + (static_cast<float>(iz) + 0.5f) * dz;
+                        const float frontMask = std::clamp((-0.35f - lz) / (-0.35f - kVehicleWetnessMin[2]), 0.0f, 1.0f);
+                        const float frontCurve = frontMask * frontMask * (3.0f - 2.0f * frontMask);
+                        bowWaveZ[iz] = bowWaveBase * frontCurve;
+                        lagoonWaveZ[iz] = 0.015f * std::sin(waveTime * 2.8f + lz * 1.6f);
+                    }
+                    std::array<float, kVehicleWetnessW> bowWaveXFactor{};
+                    for (std::uint32_t ix = 0; ix < kVehicleWetnessW; ++ix) {
+                        const float lx = kVehicleWetnessMin[0] + (static_cast<float>(ix) + 0.5f) * dx;
+                        const float normX = lx / 0.96f;
+                        const float arch = 1.0f - 0.28f * normX * normX;
+                        const float asym = 1.0f + 0.14f * std::sin(waveTime * 4.2f + lx * 3.6f);
+                        bowWaveXFactor[ix] = arch * asym;
+                    }
+
+                    const float lx0 = kVehicleWetnessMin[0] + 0.5f * dx;
+                    const float ly0 = kVehicleWetnessMin[1] + 0.5f * dy;
+                    const float lz0 = kVehicleWetnessMin[2] + 0.5f * dz;
+
+                    const float origX = chassisWorld[0] * lx0 + chassisWorld[4] * ly0 + chassisWorld[8]  * lz0 + tx;
+                    const float origY = chassisWorld[1] * lx0 + chassisWorld[5] * ly0 + chassisWorld[9]  * lz0 + ty;
+                    const float origZ = chassisWorld[2] * lx0 + chassisWorld[6] * ly0 + chassisWorld[10] * lz0 + tz;
+
+                    const float stepXx = chassisWorld[0] * dx, stepXy = chassisWorld[1] * dx, stepXz = chassisWorld[2] * dx;
+                    const float stepYx = chassisWorld[4] * dy, stepYy = chassisWorld[5] * dy, stepYz = chassisWorld[6] * dy;
+                    const float stepZx = chassisWorld[8] * dz, stepZy = chassisWorld[9] * dz, stepZz = chassisWorld[10] * dz;
+
+                    bool anyWet = false;
+                    bool anyMud = false;
+                    std::size_t idx = 0;
+                    float rowZx = origX, rowZy = origY, rowZz = origZ;
+                    for (std::uint32_t iz = 0; iz < kVehicleWetnessD; ++iz) {
+                        const float sliceBowZ = bowWaveZ[iz];
+                        const float sliceLagoonWave = lagoonWaveZ[iz];
+                        float rowYx = rowZx, rowYy = rowZy, rowYz = rowZz;
+                        for (std::uint32_t iy = 0; iy < kVehicleWetnessH; ++iy) {
+                            float wx = rowYx, wy = rowYy, wz = rowYz;
+                            for (std::uint32_t ix = 0; ix < kVehicleWetnessW; ++ix) {
+                                const float effectiveWaterY = waterY + sliceLagoonWave + sliceBowZ * bowWaveXFactor[ix];
+                                float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
+                                float m = vehicleWetness.mud_grid[idx];
+                                if (wy <= effectiveWaterY + 0.35f &&
+                                    wx >= waterLagoonConfig.world_min_x &&
+                                    wx <= waterLagoonConfig.world_min_x + waterLagoonConfig.world_size_x &&
+                                    wz >= waterLagoonConfig.world_min_z &&
+                                    wz <= waterLagoonConfig.world_min_z + waterLagoonConfig.world_size_z &&
+                                    loadedTerrainData->sampleHeight(wx, wz) <= waterY + 0.05f) {
+                                    if (wy <= effectiveWaterY) {
+                                        w = 1.0f;
+                                        m = std::max(0.0f, m - washStep);
+                                    } else {
+                                        if (wy <= effectiveWaterY + splashZone) {
+                                            const float splash = 1.0f - (wy - effectiveWaterY) / splashZone;
+                                            w = std::max(w, splash);
+                                        }
+                                        m = std::max(0.0f, m - splashWashStep);
+                                    }
+                                }
+                                w = std::clamp(w, 0.0f, 1.0f);
+                                m = std::clamp(m, 0.0f, 1.0f);
+                                vehicleWetness.grid[idx] = w;
+                                vehicleWetness.mud_grid[idx] = m;
+                                vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
+                                vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
+                                if (w > 0.0f) anyWet = true;
+                                if (m > 0.0f) anyMud = true;
+                                ++idx;
+                                wx += stepXx; wy += stepXy; wz += stepXz;
+                            }
+                            rowYx += stepYx; rowYy += stepYy; rowYz += stepYz;
+                        }
+                        rowZx += stepZx; rowZy += stepZy; rowZz += stepZz;
+                    }
+                    vehicleWetness.has_active = anyWet;
+                    vehicleWetness.mud_has_active = anyMud;
+                    if (anyWet || anyMud || mudUpdated || !vehicleWetness.gpu_initialized) {
+                        wetnessUploadNeeded = true;
+                        std::string wetUploadErr;
+                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostData(
+                            vehicleWetness.upload_bytes,
+                            wetUploadErr
+                        );
+                        vehicleWetness.gpu_initialized = true;
+                    }
+                }
+            }
+            int wheelSpinMask = 0;
+            bool anyWheelMud = false;
+            if (physicsWorld && physicsWorld->vehicleTelemetry().valid) {
+                const auto& vtSpin = physicsWorld->vehicleTelemetry();
+                for (std::size_t w = 0; w < 4; ++w) {
+                    if (std::abs(vtSpin.wheels[w].angular_velocity_rad_s) > 0.25f) {
+                        wheelSpinMask |= (1 << static_cast<int>(w));
+                    }
+                    if (vehicleWetness.wheel_inner_mud[w] > 0.001f ||
+                        vehicleWetness.wheel_outer_mud[w] > 0.001f ||
+                        vehicleWetness.wheel_wetness[w] > 0.001f) {
+                        anyWheelMud = true;
+                    }
+                    sceneUniforms.wheel_inner_mud[w] = vehicleWetness.wheel_inner_mud[w];
+                    sceneUniforms.wheel_outer_mud[w] = vehicleWetness.wheel_outer_mud[w];
+                    sceneUniforms.wheel_wetness[w] = vehicleWetness.wheel_wetness[w];
+                    sceneUniforms.wheel_clean_inner_r[w] = vehicleWetness.wheel_clean_inner_r[w];
+                    if (vehicle && vehicleWheelNodeIndices[w].has_value()) {
+                        const auto& wMat = vehicle->nodeWorldMatrix(*vehicleWheelNodeIndices[w]);
+                        const auto& lc = vehicleWheelLocalBboxCenter[w];
+                        const float wx = wMat[0] * lc[0] + wMat[4] * lc[1] + wMat[8]  * lc[2] + wMat[12];
+                        const float wy = wMat[1] * lc[0] + wMat[5] * lc[1] + wMat[9]  * lc[2] + wMat[13];
+                        const float wz = wMat[2] * lc[0] + wMat[6] * lc[1] + wMat[10] * lc[2] + wMat[14];
+                        sceneUniforms.wheel_center_local[w][0] = chassisInvWorld[0] * wx + chassisInvWorld[4] * wy + chassisInvWorld[8]  * wz + chassisInvWorld[12];
+                        sceneUniforms.wheel_center_local[w][1] = chassisInvWorld[1] * wx + chassisInvWorld[5] * wy + chassisInvWorld[9]  * wz + chassisInvWorld[13];
+                        sceneUniforms.wheel_center_local[w][2] = chassisInvWorld[2] * wx + chassisInvWorld[6] * wy + chassisInvWorld[10] * wz + chassisInvWorld[14];
+                        sceneUniforms.wheel_center_local[w][3] = 1.0f;
+                    }
+                }
+            }
+            sceneUniforms.vehicle_bounds_min[3] = static_cast<float>(wheelSpinMask);
+            sceneUniforms.vehicle_bounds_max[3] =
+                (vehicle && vehicleWetness.image != VK_NULL_HANDLE &&
+                 (vehicleWetness.has_active || vehicleWetness.mud_has_active || anyWheelMud)) ? 1.0f : 0.0f;
+
             const auto uboBytes = std::as_bytes(std::span<const offroad::renderer::SceneUniforms>(&sceneUniforms, 1));
             std::string uboErr;
             if (!sceneUniformBuffers[frameIdx].uploadHostData(
@@ -3235,6 +5033,18 @@ int main(int argc, char** argv) {
         }
 
         drawCommands.clear();
+        vehicleDrawCommands.clear();
+        static float brakeLightIntensity = 0.0f;
+        static float reverseLightIntensity = 0.0f;
+        {
+            const auto vtLights = physicsWorld ? physicsWorld->vehicleTelemetry() : offroad::physics::VehicleTelemetry{};
+            const float targetBrake = (vtLights.valid && vtLights.brake_lights_on) ? 1.0f : 0.0f;
+            const float targetReverse = (vtLights.valid && vtLights.reverse_lights_on) ? 1.0f : 0.0f;
+            const float lightAlpha = 1.0f - std::exp(-std::max(0.0f, deltaSeconds) / 0.05f);
+            brakeLightIntensity += (targetBrake - brakeLightIntensity) * lightAlpha;
+            reverseLightIntensity += (targetReverse - reverseLightIntensity) * lightAlpha;
+        }
+
         for (const auto& prim : uploadedPrimitives) {
             const auto& modelMatrix = (prim.vehicle_node_index.has_value() && vehicle)
                 ? vehicle->nodeWorldMatrix(*prim.vehicle_node_index)
@@ -3249,13 +5059,39 @@ int main(int argc, char** argv) {
                 : meshPipeline->handle();
             std::memcpy(cmd.push_constants.model, modelMatrix.data(), sizeof(cmd.push_constants.model));
             std::memcpy(cmd.push_constants.base_color, prim.base_color.data(), sizeof(cmd.push_constants.base_color));
+            if (prim.light_role == VehicleLightRole::BrakeTail) {
+                cmd.push_constants.base_color[0] *= 0.55f;
+                cmd.push_constants.base_color[1] *= 0.55f;
+                cmd.push_constants.base_color[2] *= 0.55f;
+                cmd.push_constants.emissive_color[0] = 2.4f * brakeLightIntensity;
+                cmd.push_constants.emissive_color[1] = 0.08f * brakeLightIntensity;
+                cmd.push_constants.emissive_color[2] = 0.05f * brakeLightIntensity;
+            } else if (prim.light_role == VehicleLightRole::Reverse) {
+                cmd.push_constants.base_color[0] *= 0.65f;
+                cmd.push_constants.base_color[1] *= 0.65f;
+                cmd.push_constants.base_color[2] *= 0.65f;
+                cmd.push_constants.emissive_color[0] = 2.1f * reverseLightIntensity;
+                cmd.push_constants.emissive_color[1] = 2.0f * reverseLightIntensity;
+                cmd.push_constants.emissive_color[2] = 1.85f * reverseLightIntensity;
+            }
             cmd.push_constants.flags[0] = prim.double_sided ? 1u : 0u;
             cmd.push_constants.flags[1] = prim.is_terrain ? 1u : 0u;
+            cmd.push_constants.flags[2] =
+                (prim.light_role == VehicleLightRole::BodyPaint) ? 1u :
+                ((prim.light_role == VehicleLightRole::Glass) ? 2u :
+                ((prim.light_role == VehicleLightRole::ChromeRim) ? 3u :
+                ((prim.light_role == VehicleLightRole::TireRubber) ? 4u : 0u)));
+            cmd.push_constants.flags[3] = prim.wheel_axis_mode;
+            cmd.push_constants.emissive_color[3] = prim.vehicle_node_index.has_value() ? 1.0f : 0.0f;
             std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
             cmd.shadow_pipeline = prim.double_sided
                 ? doubleSidedShadowPipeline->handle()
                 : shadowPipeline->handle();
-            drawCommands.push_back(cmd);
+            if (prim.vehicle_node_index.has_value()) {
+                vehicleDrawCommands.push_back(cmd);
+            } else {
+                drawCommands.push_back(cmd);
+            }
         }
 
         const offroad::renderer::StaticMeshDrawBatch drawBatch{
@@ -3263,6 +5099,20 @@ int main(int argc, char** argv) {
             meshPipeline->layout(),
             drawCommands,
             sceneDescriptorSets[frameIdx]
+        };
+
+        const offroad::renderer::StaticMeshDrawBatch vehicleDrawBatch{
+            meshPipeline->handle(),
+            meshPipeline->layout(),
+            vehicleDrawCommands,
+            sceneDescriptorSets[frameIdx]
+        };
+
+        const offroad::renderer::SsrSceneCopyData ssrCopyData{
+            ssrTargets.color_image,
+            ssrTargets.depth_image,
+            ssrTargets.extent,
+            &vehicleDrawBatch
         };
 
         const offroad::renderer::ShadowPassData shadowPassData{
@@ -3280,10 +5130,14 @@ int main(int argc, char** argv) {
             std::size_t drawOrdinal = 0;
             std::size_t currentNode = std::numeric_limits<std::size_t>::max();
             std::size_t primInNode = 0;
+            std::size_t vehCmdIdx = 0;
             for (std::size_t i = 0; i < uploadedPrimitives.size(); ++i) {
                 const auto& prim = uploadedPrimitives[i];
                 if (!prim.vehicle_node_index.has_value()) {
                     continue;
+                }
+                if (vehCmdIdx >= vehicleDrawCommands.size()) {
+                    break;
                 }
                 const std::size_t ni = *prim.vehicle_node_index;
                 if (ni != currentNode) {
@@ -3292,7 +5146,7 @@ int main(int argc, char** argv) {
                 } else {
                     ++primInNode;
                 }
-                const auto& cmd = drawCommands[i];
+                const auto& cmd = vehicleDrawCommands[vehCmdIdx++];
                 const auto& model = vehicle->nodeWorldMatrix(ni);
                 const std::string& nodeName = (ni < vehicle->asset().nodes.size())
                     ? vehicle->asset().nodes[ni].name
@@ -3443,6 +5297,26 @@ int main(int argc, char** argv) {
             smokePc
         };
 
+        static thread_local std::vector<offroad::renderer::MudVertex> mudVertices;
+        if (mudVertices.capacity() < offroad::renderer::VulkanMudPipeline::kMaxMudVertices) {
+            mudVertices.reserve(offroad::renderer::VulkanMudPipeline::kMaxMudVertices);
+        }
+        offroad::renderer::buildMudClodVertices(tireMudSystem.particles(), mudVertices);
+        offroad::renderer::MudPushConstants mudPc{};
+        std::copy(viewProj.begin(), viewProj.end(), mudPc.view_proj);
+        std::copy(std::begin(smokePc.camera_right), std::end(smokePc.camera_right), std::begin(mudPc.camera_right));
+        std::copy(std::begin(smokePc.camera_up), std::end(smokePc.camera_up), std::begin(mudPc.camera_up));
+        mudPc.sun_dir[0] = sunDir[0];
+        mudPc.sun_dir[1] = sunDir[1];
+        mudPc.sun_dir[2] = sunDir[2];
+        const offroad::renderer::MudDrawData mudDrawData{
+            mudPipeline->handle(),
+            mudPipeline->layout(),
+            mudVertexBuffers,
+            mudVertices,
+            mudPc
+        };
+
         offroad::renderer::GrassDrawData grassDrawData{};
         if (grassPipeline && grassVertexBuffer && grassIndexBuffer && grassInstanceBuffer &&
             !grassField.instances.empty()) {
@@ -3499,6 +5373,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            waterIn.bubble_surface_xz = exhaustSmokeSystem.bubbleSurfaceXZ();
+            waterIn.bubble_surface_intensity = exhaustSmokeSystem.bubbleSurfaceIntensity();
             waterSim->setInteractionInput(waterIn);
 
             VkDescriptorImageInfo waveImgInfo{
@@ -3512,6 +5388,18 @@ int main(int argc, char** argv) {
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr
             };
             vkUpdateDescriptorSets(logicalDevice->handle(), 1, &waveWrite, 0, nullptr);
+            for (std::uint32_t f = 0; f < 6u; ++f) {
+                const std::size_t cwIdx = static_cast<std::size_t>(frameIdx) * 6u + f;
+                if (cwIdx < envCubemapWaterDescriptorSets.size() &&
+                    envCubemapWaterDescriptorSets[cwIdx] != VK_NULL_HANDLE) {
+                    VkWriteDescriptorSet cwWrite{
+                        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                        envCubemapWaterDescriptorSets[cwIdx], 2, 0, 1,
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr
+                    };
+                    vkUpdateDescriptorSets(logicalDevice->handle(), 1, &cwWrite, 0, nullptr);
+                }
+            }
 
             waterDrawData.pipeline = waterPipeline->handle();
             waterDrawData.pipeline_layout = waterPipeline->layout();
@@ -3525,9 +5413,28 @@ int main(int argc, char** argv) {
             waterDrawData.push_constants.water_params[1] = waterLagoonConfig.world_min_x;
             waterDrawData.push_constants.water_params[2] = waterLagoonConfig.world_min_z;
             waterDrawData.push_constants.water_params[3] = 1.0f / std::max(1.0e-3f, waterLagoonConfig.world_size_x);
+            if (frameIdx < waterBubbleUniformBuffers.size()) {
+                offroad::renderer::WaterBubbleRingUniforms ringUbo{};
+                const auto& popEvents = exhaustSmokeSystem.bubblePopEvents();
+                for (std::size_t ri = 0; ri < offroad::renderer::WaterBubbleRingUniforms::kMaxRings && ri < popEvents.size(); ++ri) {
+                    ringUbo.rings[ri][0] = popEvents[ri].pos_x;
+                    ringUbo.rings[ri][1] = popEvents[ri].pos_z;
+                    ringUbo.rings[ri][2] = popEvents[ri].spawn_time_sec;
+                    ringUbo.rings[ri][3] = popEvents[ri].bubble_radius_m;
+                }
+                std::string bUploadErr;
+                (void)waterBubbleUniformBuffers[frameIdx].uploadHostData(
+                    std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(&ringUbo),
+                        sizeof(ringUbo)
+                    ),
+                    bUploadErr
+                );
+            }
             waterDrawData.push_constants.domain_and_time[0] = 1.0f / std::max(1.0e-3f, waterLagoonConfig.world_size_z);
             waterDrawData.push_constants.domain_and_time[1] = static_cast<float>(waterVisualTimeSec);
             waterDrawData.push_constants.domain_and_time[2] = 1.0f;
+            waterDrawData.push_constants.domain_and_time[3] = exhaustSmokeSystem.bubbleClockSec();
             const auto camPos = camera.position();
             waterDrawData.push_constants.camera_pos[0] = camPos[0];
             waterDrawData.push_constants.camera_pos[1] = camPos[1];
@@ -3535,7 +5442,110 @@ int main(int argc, char** argv) {
             waterDrawData.push_constants.sun_dir[0] = sunDir[0];
             waterDrawData.push_constants.sun_dir[1] = sunDir[1];
             waterDrawData.push_constants.sun_dir[2] = sunDir[2];
+            const auto& windSt = windSystem.state();
+            waterDrawData.push_constants.wind_params[0] = windSt.direction_xz[0];
+            waterDrawData.push_constants.wind_params[1] = windSt.direction_xz[1];
+            waterDrawData.push_constants.wind_params[2] = windSt.effective_speed_mps;
+            waterDrawData.push_constants.wind_params[3] = 0.0f;
+            waterDrawData.push_constants.wind_ripple_offset[0] = windSt.water_ripple_offset_xz[0];
+            waterDrawData.push_constants.wind_ripple_offset[1] = windSt.water_ripple_offset_xz[1];
         }
+
+        offroad::renderer::EnvCubemapPassData envCubemapPassData{};
+        if (envCubemapTargets.color_image != VK_NULL_HANDLE && cubemapMeshPipeline) {
+            const std::uint32_t faceCount = envCubemapInitialized ? 1u : 6u;
+            const std::uint32_t faceStart = envCubemapInitialized
+                ? static_cast<std::uint32_t>(envCubemapFaceCounter % 6u)
+                : 0u;
+            envCubemapInitialized = true;
+            ++envCubemapFaceCounter;
+
+            const std::array<float, 3> probePos{
+                shadowTarget[0],
+                shadowTarget[1] + 2.15f,
+                shadowTarget[2]
+            };
+            constexpr float kPiHalf = 1.57079632679f;
+            auto cubeProj = offroad::renderer::perspectiveVulkan(kPiHalf, 1.0f, 0.25f, 320.0f);
+            cubeProj[5] = -cubeProj[5]; // Positive Y scale for Vulkan cubemap face orientation (paired with FRONT_BIT cull)
+            const float cp00 = cubeProj[0];
+            const float cp11 = cubeProj[5];
+            const float cp22 = cubeProj[10];
+            const float cp23 = cubeProj[11];
+            const float cp32 = cubeProj[14];
+            std::array<float, 16> cubeInvProj{};
+            cubeInvProj[0] = (std::abs(cp00) > 1.0e-6f) ? (1.0f / cp00) : 0.0f;
+            cubeInvProj[5] = (std::abs(cp11) > 1.0e-6f) ? (1.0f / cp11) : 0.0f;
+            cubeInvProj[11] = (std::abs(cp32) > 1.0e-6f) ? (1.0f / cp32) : 0.0f;
+            cubeInvProj[14] = (std::abs(cp23) > 1.0e-6f) ? (1.0f / cp23) : 0.0f;
+            cubeInvProj[15] = (std::abs(cp23 * cp32) > 1.0e-6f) ? (-cp22 / (cp23 * cp32)) : 0.0f;
+
+            constexpr std::array<std::array<float, 3>, 6> kCubeDirs{{
+                { 1.0f,  0.0f,  0.0f}, // +X
+                {-1.0f,  0.0f,  0.0f}, // -X
+                { 0.0f,  1.0f,  0.0f}, // +Y
+                { 0.0f, -1.0f,  0.0f}, // -Y
+                { 0.0f,  0.0f,  1.0f}, // +Z
+                { 0.0f,  0.0f, -1.0f}  // -Z
+            }};
+            constexpr std::array<std::array<float, 3>, 6> kCubeUps{{
+                {0.0f, -1.0f,  0.0f}, // +X
+                {0.0f, -1.0f,  0.0f}, // -X
+                {0.0f,  0.0f,  1.0f}, // +Y
+                {0.0f,  0.0f, -1.0f}, // -Y
+                {0.0f, -1.0f,  0.0f}, // +Z
+                {0.0f, -1.0f,  0.0f}  // -Z
+            }};
+
+            envCubemapPassData.color_image = envCubemapTargets.color_image;
+            envCubemapPassData.face_views = envCubemapTargets.face_views;
+            envCubemapPassData.depth_image = envCubemapTargets.depth_image;
+            envCubemapPassData.depth_view = envCubemapTargets.depth_view;
+            envCubemapPassData.size = kEnvCubemapSize;
+            envCubemapPassData.mip_levels = kEnvCubemapMipLevels;
+            envCubemapPassData.face_start = faceStart;
+            envCubemapPassData.face_count = faceCount;
+            envCubemapPassData.front_cull_mesh_pipeline = cubemapMeshPipeline->handle();
+            envCubemapPassData.double_sided_mesh_pipeline = doubleSidedMeshPipeline->handle();
+
+            for (std::uint32_t fi = 0; fi < faceCount; ++fi) {
+                const std::uint32_t face = (faceStart + fi) % 6u;
+                const std::size_t idx = static_cast<std::size_t>(frameIdx) * 6u + face;
+                const std::array<float, 3> target{
+                    probePos[0] + kCubeDirs[face][0],
+                    probePos[1] + kCubeDirs[face][1],
+                    probePos[2] + kCubeDirs[face][2]
+                };
+                const auto cubeView = offroad::renderer::lookAt(probePos, target, kCubeUps[face]);
+                const auto cubeViewProj = offroad::renderer::mulMat4(cubeProj, cubeView);
+
+                offroad::renderer::SceneUniforms cubeUniforms{};
+                std::memcpy(cubeUniforms.view_proj, cubeViewProj.data(), sizeof(cubeUniforms.view_proj));
+                std::memcpy(cubeUniforms.light_view_proj, lightViewProj.data(), sizeof(cubeUniforms.light_view_proj));
+                cubeUniforms.camera_pos[0] = probePos[0];
+                cubeUniforms.camera_pos[1] = probePos[1];
+                cubeUniforms.camera_pos[2] = probePos[2];
+                cubeUniforms.camera_pos[3] = 1.0f;
+                std::memcpy(cubeUniforms.view, cubeView.data(), sizeof(cubeUniforms.view));
+                std::memcpy(cubeUniforms.proj, cubeProj.data(), sizeof(cubeUniforms.proj));
+                std::memcpy(cubeUniforms.inv_proj, cubeInvProj.data(), sizeof(cubeUniforms.inv_proj));
+
+                std::string cubeUboErr;
+                const auto cubeBytes = std::as_bytes(std::span<const offroad::renderer::SceneUniforms>(&cubeUniforms, 1));
+                (void)envCubemapUniformBuffers[idx].uploadHostData(
+                    std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(cubeBytes.data()), cubeBytes.size()),
+                    cubeUboErr
+                );
+                envCubemapPassData.scene_descriptor_sets[face] = envCubemapDescriptorSets[idx];
+                envCubemapPassData.water_descriptor_sets[face] = envCubemapWaterDescriptorSets[idx];
+            }
+        }
+
+        const offroad::renderer::VehicleWetnessUploadData vehicleWetnessUpload{
+            vehicleWetness.image,
+            vehicleWetness.staging_buffers,
+            VkExtent3D{kVehicleWetnessW, kVehicleWetnessH, kVehicleWetnessD}
+        };
 
         std::string frameError;
         const std::uint32_t frameIdxBefore = frameSync->currentFrameIndex();
@@ -3555,7 +5565,11 @@ int main(int argc, char** argv) {
             grassDrawData.pipeline != VK_NULL_HANDLE ? &grassDrawData : nullptr,
             grassDeformMask ? &*grassDeformMask : nullptr,
             waterDrawData.pipeline != VK_NULL_HANDLE ? &waterDrawData : nullptr,
-            waterSim ? &*waterSim : nullptr
+            waterSim ? &*waterSim : nullptr,
+            &mudDrawData,
+            !vehicleDrawCommands.empty() ? &ssrCopyData : nullptr,
+            envCubemapPassData.color_image != VK_NULL_HANDLE ? &envCubemapPassData : nullptr,
+            (vehicleWetness.image != VK_NULL_HANDLE && wetnessUploadNeeded) ? &vehicleWetnessUpload : nullptr
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore

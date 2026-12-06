@@ -51,10 +51,17 @@ struct ExhaustSmokeInput {
     };
     std::array<float, 3> vehicle_velocity_mps{0.0f, 0.0f, 0.0f};
     std::optional<WindState> wind;
+    bool water_enabled = false;
+    float water_level_y = -0.25f;
+    float water_min_x = 0.0f;
+    float water_min_z = 0.0f;
+    float water_size_x = 0.0f;
+    float water_size_z = 0.0f;
 };
 
 struct SmokeParticle {
     bool active = false;
+    bool is_bubble = false;
     std::array<float, 3> pos{0.0f, 0.0f, 0.0f};
     std::array<float, 3> vel{0.0f, 0.0f, 0.0f};
     float age_sec = 0.0f;
@@ -68,12 +75,21 @@ struct SmokeParticle {
     float rotation_rad = 0.0f;
     float angular_vel_rad_s = 0.0f;
     float seed = 0.0f;
+    float submerged_depth_m = 0.0f;
+};
+
+struct BubblePopEvent {
+    float pos_x = 0.0f;
+    float pos_z = 0.0f;
+    float spawn_time_sec = -100.0f;
+    float bubble_radius_m = 0.0f;
 };
 
 /// Deterministic, allocation-free CPU diesel exhaust smoke particle simulator.
 class ExhaustSmokeSystem {
 public:
     static constexpr std::size_t kMaxParticles = 512;
+    static constexpr std::size_t kMaxBubblePopEvents = 24;
 
     explicit ExhaustSmokeSystem(ExhaustSmokeConfig config = {}) noexcept;
 
@@ -86,13 +102,18 @@ public:
     [[nodiscard]] float currentEmissionRatePerSec() const noexcept;
     [[nodiscard]] float smoothedLoad() const noexcept;
     [[nodiscard]] const ExhaustSmokeConfig& config() const noexcept;
+    [[nodiscard]] const std::array<float, 2>& bubbleSurfaceXZ() const noexcept;
+    [[nodiscard]] float bubbleSurfaceIntensity() const noexcept;
+    [[nodiscard]] const std::array<BubblePopEvent, kMaxBubblePopEvents>& bubblePopEvents() const noexcept;
+    [[nodiscard]] float bubbleClockSec() const noexcept;
 
 private:
     void emitParticle(
         const std::array<float, 3>& worldPos,
         const std::array<float, 3>& worldDir,
         const std::array<float, 3>& vehicleVel,
-        float intensity
+        float intensity,
+        bool isBubble
     ) noexcept;
 
     std::size_t acquireSlot() noexcept;
@@ -106,6 +127,11 @@ private:
     float smoothed_rate_ = 0.0f;
     float prev_throttle_ = 0.0f;
     float surge_env_ = 0.0f;
+    std::array<float, 2> bubble_surface_xz_{0.0f, 0.0f};
+    float bubble_surface_intensity_ = 0.0f;
+    std::array<BubblePopEvent, kMaxBubblePopEvents> bubble_pop_events_{};
+    std::size_t bubble_pop_write_idx_ = 0;
+    float bubble_clock_sec_ = 0.0f;
     std::uint32_t prng_state_ = 0x9E3779B9u;
 };
 

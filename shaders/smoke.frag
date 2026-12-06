@@ -41,6 +41,33 @@ void main() {
         discard;
     }
 
+    if (fragSeed < 0.0) {
+        // Underwater exhaust bubble: organic oblate ellipsoid with wobble, soft edge & gentle refraction glint
+        float seedVal = abs(fragSeed) - 1.0;
+        vec2 ellipUV = vec2(fragCornerUV.x * 0.86, fragCornerUV.y * 1.24);
+        float wobble = (fbm3(fragCornerUV * 2.8 + vec2(seedVal * 19.3, seedVal * 41.7)) - 0.5) * 0.24;
+        float d = length(ellipUV) + wobble;
+        if (d >= 1.0) {
+            discard;
+        }
+        float softEdge = 1.0 - smoothstep(0.42, 0.98, d);
+        float fresnel = pow(smoothstep(0.15, 0.92, d), 1.8) * 0.48;
+        float spec = (1.0 - smoothstep(0.05, 0.45, length(ellipUV - vec2(0.24, 0.28)))) * 0.42;
+        float shallowBright = smoothstep(0.24, 0.85, dot(fragColorAlpha.rgb, vec3(0.30, 0.59, 0.11)));
+        float bubbleAlpha = clamp(
+            fragColorAlpha.a * softEdge * (0.28 + (fresnel + spec) * (0.22 + 0.78 * shallowBright)),
+            0.0,
+            1.0
+        );
+        if (bubbleAlpha <= 0.002) {
+            discard;
+        }
+        vec3 highlightCol = mix(fragColorAlpha.rgb * 1.25, vec3(0.92, 0.97, 1.0), shallowBright);
+        vec3 bubbleCol = mix(fragColorAlpha.rgb, highlightCol, clamp(fresnel * 0.40 + spec * 0.75, 0.0, 1.0));
+        outColor = vec4(bubbleCol, bubbleAlpha);
+        return;
+    }
+
     vec2 seedOffset = vec2(fragSeed * 37.1, fragSeed * 73.7);
     float coarse = fbm3(fragCornerUV * 2.25 + seedOffset);
     float detail = fbm3(fragCornerUV * 5.10 - seedOffset * 0.65);

@@ -14,6 +14,7 @@
 
 namespace offroad::renderer {
 
+class VulkanCommandPool;
 class VulkanDevice;
 
 struct WaterSimPushConstants {
@@ -21,9 +22,10 @@ struct WaterSimPushConstants {
     float sim_params[4]{};             // dt_sec, wave_c, damping, water_level_y
     float chassis_params[4]{};         // center_x, center_z, submersion, speed_mps
     float wheel_pos_sub_speed[4][4]{}; // 4x (x, z, submersion, speed_mps)
+    float bubble_params[4]{};          // bubble_surface_x, bubble_surface_z, intensity, unused
 };
 
-static_assert(sizeof(WaterSimPushConstants) == 112);
+static_assert(sizeof(WaterSimPushConstants) == 128);
 
 struct WaterSimConfig {
     std::uint32_t resolution = 512;
@@ -32,10 +34,10 @@ struct WaterSimConfig {
     float world_size_x = 64.0f;
     float world_size_z = 64.0f;
     float water_level_y = -0.25f;
-    float wave_speed_mps = 3.2f;
-    float damping = 0.75f;
-    float fixed_timestep_sec = 1.0f / 60.0f;
-    std::uint32_t max_substeps_per_frame = 4;
+    float wave_speed_mps = 1.95f;
+    float damping = 0.060f;
+    float fixed_timestep_sec = 1.0f / 120.0f;
+    std::uint32_t max_substeps_per_frame = 8;
 };
 
 [[nodiscard]]
@@ -61,6 +63,8 @@ struct WaterSimInput {
     float chassis_submersion = 0.0f;
     float chassis_speed_mps = 0.0f;
     std::array<WaterSimWheelInput, 4> wheels{};
+    std::array<float, 2> bubble_surface_xz{0.0f, 0.0f};
+    float bubble_surface_intensity = 0.0f;
 };
 
 class VulkanWaterSim {
@@ -96,6 +100,14 @@ public:
     void requestClear() noexcept;
 
     [[nodiscard]]
+    bool uploadTerrainDepthMap(
+        const VulkanDevice& device,
+        VulkanCommandPool& commandPool,
+        const offroad::world::TerrainData& terrain,
+        std::string& error
+    );
+
+    [[nodiscard]]
     bool recordUpdate(
         VkCommandBuffer cmd,
         float deltaSeconds,
@@ -121,6 +133,10 @@ private:
     std::array<VkImage, 2> wave_images_{VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::array<VkDeviceMemory, 2> wave_memories_{VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::array<VkImageView, 2> wave_views_{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkImage depth_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory depth_memory_ = VK_NULL_HANDLE;
+    VkImageView depth_view_ = VK_NULL_HANDLE;
+    VkSampler depth_sampler_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout desc_layout_ = VK_NULL_HANDLE;
@@ -130,6 +146,7 @@ private:
 
     std::size_t read_index_ = 0;
     bool initialized_ = false;
+    bool depth_initialized_ = false;
     bool pending_clear_ = true;
     float accumulator_sec_ = 0.0f;
     WaterSimInput input_{};

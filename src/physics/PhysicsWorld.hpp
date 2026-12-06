@@ -28,7 +28,7 @@ struct ChassisBodyConfig {
     float com_offset_y = 0.750f;
     float mass_kg = 1900.0f;
     float friction = 0.7f;
-    float restitution = 0.05f;
+    float restitution = 0.0f;
     std::array<float, 3> initial_position{0.0f, 0.0f, 0.0f};
 };
 
@@ -40,8 +40,8 @@ struct WheelConfig {
     float width = 0.260f;
     float suspension_min_length = 0.12f;
     float suspension_max_length = 0.45f;
-    float spring_frequency_hz = 1.25f;
-    float spring_damping_ratio = 0.65f;
+    float spring_frequency_hz = 1.50f;
+    float spring_damping_ratio = 0.78f;
     float max_steer_angle_deg = 0.0f;
     float max_brake_torque_nm = 1800.0f;
     float max_hand_brake_torque_nm = 0.0f;
@@ -50,10 +50,10 @@ struct WheelConfig {
 struct VehicleSuspensionConfig {
     ChassisBodyConfig chassis{};
     std::array<WheelConfig, 4> wheels{{
-        {{-0.760f, 0.670f, -1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 30.0f, 1800.0f, 0.0f},    // Front-Left
-        {{+0.760f, 0.670f, -1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 30.0f, 1800.0f, 0.0f},    // Front-Right
-        {{-0.760f, 0.670f, +1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 0.0f,  1800.0f, 3500.0f}, // Rear-Left
-        {{+0.760f, 0.670f, +1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.25f, 0.65f, 0.0f,  1800.0f, 3500.0f}  // Rear-Right
+        {{-0.760f, 0.670f, -1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.50f, 0.78f, 30.0f, 1800.0f, 0.0f},    // Front-Left
+        {{+0.760f, 0.670f, -1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.50f, 0.78f, 30.0f, 1800.0f, 0.0f},    // Front-Right
+        {{-0.760f, 0.670f, +1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.50f, 0.78f, 0.0f,  1800.0f, 3500.0f}, // Rear-Left
+        {{+0.760f, 0.670f, +1.180f}, 0.389f, 0.260f, 0.12f, 0.45f, 1.50f, 0.78f, 0.0f,  1800.0f, 3500.0f}  // Rear-Right
     }};
     /// Maximum rate at which normalized steering input [-1, +1] moves away from neutral per second.
     float steering_rise_rate_per_sec = 1.5f;
@@ -161,6 +161,8 @@ struct VehicleTelemetry {
     float throttle_input = 0.0f;
     float brake_input = 0.0f;
     float hand_brake_input = 0.0f;
+    bool brake_lights_on = false;
+    bool reverse_lights_on = false;
     int current_gear = 0;
     float engine_rpm = 0.0f;
     float chassis_speed_mps = 0.0f;

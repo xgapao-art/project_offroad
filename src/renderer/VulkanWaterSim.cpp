@@ -1,5 +1,7 @@
 #include "renderer/VulkanWaterSim.hpp"
 
+#include "renderer/VulkanBuffer.hpp"
+#include "renderer/VulkanCommandPool.hpp"
 #include "renderer/VulkanDevice.hpp"
 
 #include <algorithm>
@@ -54,8 +56,8 @@ std::optional<std::uint32_t> findDeviceLocalMemoryType(
 
 std::optional<VkFormat> selectWaveFormat(VkPhysicalDevice physicalDevice) noexcept {
     static constexpr std::array<VkFormat, 2> kCandidates = {
-        VK_FORMAT_R16G16_SFLOAT,
-        VK_FORMAT_R16G16B16A16_SFLOAT
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R32G32B32A32_SFLOAT
     };
     constexpr VkFormatFeatureFlags kReq =
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
@@ -232,22 +234,88 @@ std::optional<VulkanWaterSim> VulkanWaterSim::create(
         return std::nullopt;
     }
 
-    VkDescriptorSetLayoutBinding binding{};
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    // Static water depth map (R32_SFLOAT, rest_water_level - terrain_height) for shoreline BCs
+    {
+        VkImageCreateInfo dImgInfo{};
+        dImgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        dImgInfo.imageType = VK_IMAGE_TYPE_2D;
+        dImgInfo.format = VK_FORMAT_R32_SFLOAT;
+        dImgInfo.extent = VkExtent3D{config.resolution, config.resolution, 1};
+        dImgInfo.mipLevels = 1;
+        dImgInfo.arrayLayers = 1;
+        dImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+        dImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        dImgInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        dImgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        dImgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(device, &dImgInfo, nullptr, &sim.depth_image_) != VK_SUCCESS) {
+            error = "vkCreateImage failed for VulkanWaterSim depth map.";
+            return std::nullopt;
+        }
+
+        VkMemoryRequirements dMemReqs{};
+        vkGetImageMemoryRequirements(device, sim.depth_image_, &dMemReqs);
+        const auto dMemType = findDeviceLocalMemoryType(memProps, dMemReqs.memoryTypeBits);
+        if (!dMemType) {
+            error = "Failed to find device-local memory type for VulkanWaterSim depth map.";
+            return std::nullopt;
+        }
+
+        VkMemoryAllocateInfo dAllocInfo{};
+        dAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        dAllocInfo.allocationSize = dMemReqs.size;
+        dAllocInfo.memoryTypeIndex = *dMemType;
+        if (vkAllocateMemory(device, &dAllocInfo, nullptr, &sim.depth_memory_) != VK_SUCCESS ||
+            vkBindImageMemory(device, sim.depth_image_, sim.depth_memory_, 0) != VK_SUCCESS) {
+            error = "Memory allocation/bind failed for VulkanWaterSim depth map.";
+            return std::nullopt;
+        }
+
+        VkImageViewCreateInfo dViewInfo{};
+        dViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        dViewInfo.image = sim.depth_image_;
+        dViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        dViewInfo.format = VK_FORMAT_R32_SFLOAT;
+        dViewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(device, &dViewInfo, nullptr, &sim.depth_view_) != VK_SUCCESS) {
+            error = "vkCreateImageView failed for VulkanWaterSim depth map.";
+            return std::nullopt;
+        }
+
+        VkSamplerCreateInfo dSampInfo{};
+        dSampInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        dSampInfo.magFilter = VK_FILTER_NEAREST;
+        dSampInfo.minFilter = VK_FILTER_NEAREST;
+        dSampInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        dSampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        dSampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        dSampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (vkCreateSampler(device, &dSampInfo, nullptr, &sim.depth_sampler_) != VK_SUCCESS) {
+            error = "vkCreateSampler failed for VulkanWaterSim depth map.";
+            return std::nullopt;
+        }
+    }
+
+    std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     VkDescriptorSetLayoutCreateInfo dslInfo{};
     dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslInfo.bindingCount = 1;
-    dslInfo.pBindings = &binding;
+    dslInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
+    dslInfo.pBindings = bindings.data();
     if (vkCreateDescriptorSetLayout(device, &dslInfo, nullptr, &sim.desc_layout_) != VK_SUCCESS) {
         error = "vkCreateDescriptorSetLayout failed for VulkanWaterSim.";
         return std::nullopt;
     }
 
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.maxSets = 2;
@@ -271,14 +339,21 @@ std::optional<VulkanWaterSim> VulkanWaterSim::create(
 
     for (std::size_t i = 0; i < 2; ++i) {
         VkDescriptorImageInfo imgDesc{sim.sampler_, sim.wave_views_[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet write{};
-        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet = sim.desc_sets_[i];
-        write.dstBinding = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &imgDesc;
-        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+        VkDescriptorImageInfo depthDesc{sim.depth_sampler_, sim.depth_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        std::array<VkWriteDescriptorSet, 2> writes{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = sim.desc_sets_[i];
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &imgDesc;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = sim.desc_sets_[i];
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[1].pImageInfo = &depthDesc;
+        vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
 
     auto createMod = [&](std::span<const std::uint8_t> spv, VkShaderModule& outMod) -> bool {
@@ -322,31 +397,39 @@ std::optional<VulkanWaterSim> VulkanWaterSim::create(
     stages[1].module = fragMod;
     stages[1].pName = "main";
 
-    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vpState{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkPipelineViewportStateCreateInfo vpState{};
+    vpState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     vpState.viewportCount = 1;
     vpState.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rast{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo rast{};
+    rast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rast.polygonMode = VK_POLYGON_MODE_FILL;
     rast.cullMode = VK_CULL_MODE_NONE;
     rast.lineWidth = 1.0f;
-    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState cbAtt{};
     cbAtt.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkPipelineColorBlendStateCreateInfo cb{};
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     cb.attachmentCount = 1;
     cb.pAttachments = &cbAtt;
     static constexpr std::array<VkDynamicState, 2> kDyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    VkPipelineDynamicStateCreateInfo dyn{};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
     dyn.dynamicStateCount = 2;
     dyn.pDynamicStates = kDyn.data();
 
-    VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    VkPipelineRenderingCreateInfo rend{};
+    rend.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rend.colorAttachmentCount = 1;
     rend.pColorAttachmentFormats = &sim.format_;
 
@@ -382,6 +465,10 @@ VulkanWaterSim::VulkanWaterSim(VulkanWaterSim&& other) noexcept
     , wave_images_(std::exchange(other.wave_images_, {VK_NULL_HANDLE, VK_NULL_HANDLE}))
     , wave_memories_(std::exchange(other.wave_memories_, {VK_NULL_HANDLE, VK_NULL_HANDLE}))
     , wave_views_(std::exchange(other.wave_views_, {VK_NULL_HANDLE, VK_NULL_HANDLE}))
+    , depth_image_(std::exchange(other.depth_image_, VK_NULL_HANDLE))
+    , depth_memory_(std::exchange(other.depth_memory_, VK_NULL_HANDLE))
+    , depth_view_(std::exchange(other.depth_view_, VK_NULL_HANDLE))
+    , depth_sampler_(std::exchange(other.depth_sampler_, VK_NULL_HANDLE))
     , sampler_(std::exchange(other.sampler_, VK_NULL_HANDLE))
     , desc_pool_(std::exchange(other.desc_pool_, VK_NULL_HANDLE))
     , desc_layout_(std::exchange(other.desc_layout_, VK_NULL_HANDLE))
@@ -390,6 +477,7 @@ VulkanWaterSim::VulkanWaterSim(VulkanWaterSim&& other) noexcept
     , pipeline_(std::exchange(other.pipeline_, VK_NULL_HANDLE))
     , read_index_(std::exchange(other.read_index_, 0))
     , initialized_(std::exchange(other.initialized_, false))
+    , depth_initialized_(std::exchange(other.depth_initialized_, false))
     , pending_clear_(std::exchange(other.pending_clear_, true))
     , accumulator_sec_(std::exchange(other.accumulator_sec_, 0.0f))
     , input_(other.input_) {}
@@ -403,6 +491,10 @@ VulkanWaterSim& VulkanWaterSim::operator=(VulkanWaterSim&& other) noexcept {
         wave_images_ = std::exchange(other.wave_images_, {VK_NULL_HANDLE, VK_NULL_HANDLE});
         wave_memories_ = std::exchange(other.wave_memories_, {VK_NULL_HANDLE, VK_NULL_HANDLE});
         wave_views_ = std::exchange(other.wave_views_, {VK_NULL_HANDLE, VK_NULL_HANDLE});
+        depth_image_ = std::exchange(other.depth_image_, VK_NULL_HANDLE);
+        depth_memory_ = std::exchange(other.depth_memory_, VK_NULL_HANDLE);
+        depth_view_ = std::exchange(other.depth_view_, VK_NULL_HANDLE);
+        depth_sampler_ = std::exchange(other.depth_sampler_, VK_NULL_HANDLE);
         sampler_ = std::exchange(other.sampler_, VK_NULL_HANDLE);
         desc_pool_ = std::exchange(other.desc_pool_, VK_NULL_HANDLE);
         desc_layout_ = std::exchange(other.desc_layout_, VK_NULL_HANDLE);
@@ -411,6 +503,7 @@ VulkanWaterSim& VulkanWaterSim::operator=(VulkanWaterSim&& other) noexcept {
         pipeline_ = std::exchange(other.pipeline_, VK_NULL_HANDLE);
         read_index_ = std::exchange(other.read_index_, 0);
         initialized_ = std::exchange(other.initialized_, false);
+        depth_initialized_ = std::exchange(other.depth_initialized_, false);
         pending_clear_ = std::exchange(other.pending_clear_, true);
         accumulator_sec_ = std::exchange(other.accumulator_sec_, 0.0f);
         input_ = other.input_;
@@ -425,6 +518,10 @@ void VulkanWaterSim::release() noexcept {
         if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
         if (desc_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, desc_layout_, nullptr);
         if (sampler_ != VK_NULL_HANDLE) vkDestroySampler(device_, sampler_, nullptr);
+        if (depth_sampler_ != VK_NULL_HANDLE) vkDestroySampler(device_, depth_sampler_, nullptr);
+        if (depth_view_ != VK_NULL_HANDLE) vkDestroyImageView(device_, depth_view_, nullptr);
+        if (depth_memory_ != VK_NULL_HANDLE) vkFreeMemory(device_, depth_memory_, nullptr);
+        if (depth_image_ != VK_NULL_HANDLE) vkDestroyImage(device_, depth_image_, nullptr);
         for (std::size_t i = 0; i < 2; ++i) {
             if (wave_views_[i] != VK_NULL_HANDLE) vkDestroyImageView(device_, wave_views_[i], nullptr);
             if (wave_memories_[i] != VK_NULL_HANDLE) vkFreeMemory(device_, wave_memories_[i], nullptr);
@@ -433,6 +530,107 @@ void VulkanWaterSim::release() noexcept {
     }
     device_ = VK_NULL_HANDLE;
     initialized_ = false;
+    depth_initialized_ = false;
+}
+
+bool VulkanWaterSim::uploadTerrainDepthMap(
+    const VulkanDevice& device,
+    VulkanCommandPool& commandPool,
+    const offroad::world::TerrainData& terrain,
+    std::string& error
+) {
+    error.clear();
+    if (device_ == VK_NULL_HANDLE || depth_image_ == VK_NULL_HANDLE || !terrain.isValid()) {
+        error = "Cannot upload terrain depth map: invalid VulkanWaterSim or TerrainData.";
+        return false;
+    }
+
+    const std::uint32_t res = config_.resolution;
+    std::vector<float> depths(static_cast<std::size_t>(res) * static_cast<std::size_t>(res), 0.0f);
+    for (std::uint32_t iz = 0; iz < res; ++iz) {
+        const float v = (static_cast<float>(iz) + 0.5f) / static_cast<float>(res);
+        const float wz = config_.world_min_z + v * config_.world_size_z;
+        const std::size_t row = static_cast<std::size_t>(iz) * static_cast<std::size_t>(res);
+        for (std::uint32_t ix = 0; ix < res; ++ix) {
+            const float u = (static_cast<float>(ix) + 0.5f) / static_cast<float>(res);
+            const float wx = config_.world_min_x + u * config_.world_size_x;
+            const float d = config_.water_level_y - terrain.sampleHeight(wx, wz);
+            depths[row + static_cast<std::size_t>(ix)] = (d > 0.0f) ? d : 0.0f;
+        }
+    }
+
+    const auto byteSpan = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(depths.data()),
+        depths.size() * sizeof(float)
+    );
+    auto staging = VulkanBuffer::createHostVisibleWithData(
+        device,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        byteSpan
+    );
+    if (staging.status != BufferUploadStatus::Succeeded || !staging.buffer) {
+        error = "Failed to create staging buffer for water depth map: " + staging.error;
+        return false;
+    }
+
+    VkCommandBufferAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocInfo.commandPool = commandPool.handle();
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device_, &allocInfo, &cmd) != VK_SUCCESS) {
+        error = "vkAllocateCommandBuffers failed for water depth map upload.";
+        return false;
+    }
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &beginInfo);
+
+    transitionImage(
+        cmd,
+        depth_image_,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0,
+        VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    );
+
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = VkExtent3D{res, res, 1};
+    vkCmdCopyBufferToImage(cmd, staging.buffer->handle(), depth_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    transitionImage(
+        cmd,
+        depth_image_,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    );
+
+    vkEndCommandBuffer(cmd);
+
+    VkSubmitInfo submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd;
+    if (vkQueueSubmit(device.graphicsQueue(), 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS ||
+        vkQueueWaitIdle(device.graphicsQueue()) != VK_SUCCESS) {
+        vkFreeCommandBuffers(device_, commandPool.handle(), 1, &cmd);
+        error = "vkQueueSubmit/WaitIdle failed for water depth map upload.";
+        return false;
+    }
+    vkFreeCommandBuffers(device_, commandPool.handle(), 1, &cmd);
+    depth_initialized_ = true;
+    return true;
 }
 
 void VulkanWaterSim::setInteractionInput(const WaterSimInput& input) noexcept {
@@ -455,6 +653,33 @@ bool VulkanWaterSim::recordUpdate(
     if (cmd == VK_NULL_HANDLE) {
         error = "Invalid command buffer for VulkanWaterSim::recordUpdate.";
         return false;
+    }
+
+    if (!depth_initialized_ && depth_image_ != VK_NULL_HANDLE) {
+        transitionImage(
+            cmd,
+            depth_image_,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+        const VkClearColorValue defaultDepth{{1.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, depth_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &defaultDepth, 1, &range);
+        transitionImage(
+            cmd,
+            depth_image_,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        depth_initialized_ = true;
     }
 
     const bool needClear = !initialized_ || pending_clear_;
@@ -570,6 +795,10 @@ bool VulkanWaterSim::recordUpdate(
                 pc.wheel_pos_sub_speed[wi][2] = std::clamp(safeFinite(input_.wheels[wi].submersion), 0.0f, 1.0f);
                 pc.wheel_pos_sub_speed[wi][3] = std::max(0.0f, safeFinite(input_.wheels[wi].speed_mps));
             }
+            pc.bubble_params[0] = safeFinite(input_.bubble_surface_xz[0]);
+            pc.bubble_params[1] = safeFinite(input_.bubble_surface_xz[1]);
+            pc.bubble_params[2] = std::clamp(safeFinite(input_.bubble_surface_intensity), 0.0f, 1.0f);
+            pc.bubble_params[3] = 0.0f;
         }
         vkCmdPushConstants(cmd, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
         vkCmdDraw(cmd, 3, 1, 0, 0);

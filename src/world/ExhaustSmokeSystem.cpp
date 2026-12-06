@@ -61,6 +61,13 @@ void ExhaustSmokeSystem::reset() noexcept {
     smoothed_rate_ = 0.0f;
     prev_throttle_ = 0.0f;
     surge_env_ = 0.0f;
+    bubble_surface_xz_ = {0.0f, 0.0f};
+    bubble_surface_intensity_ = 0.0f;
+    for (auto& ev : bubble_pop_events_) {
+        ev = BubblePopEvent{};
+    }
+    bubble_pop_write_idx_ = 0;
+    bubble_clock_sec_ = 0.0f;
     prng_state_ = 0x9E3779B9u;
 }
 
@@ -84,7 +91,8 @@ void ExhaustSmokeSystem::emitParticle(
     const std::array<float, 3>& worldPos,
     const std::array<float, 3>& worldDir,
     const std::array<float, 3>& vehicleVel,
-    float intensity
+    float intensity,
+    bool isBubble
 ) noexcept {
     const std::size_t idx = acquireSlot();
     const bool wasActive = particles_[idx].active;
@@ -95,32 +103,57 @@ void ExhaustSmokeSystem::emitParticle(
     const float r3 = nextUnitFloat(prng_state_);
     const float r4 = nextUnitFloat(prng_state_);
 
-    const float ejectSpeed = 2.2f + 4.8f * intensity + 0.8f * r0;
-    const float spread = 0.35f + 0.45f * intensity;
-    const float jx = (r1 - 0.5f) * 2.0f * spread;
-    const float jy = (r2 - 0.5f) * 2.0f * spread * 0.7f;
-    const float jz = (r3 - 0.5f) * 2.0f * spread;
-
     SmokeParticle& p = particles_[idx];
     p.active = true;
+    p.is_bubble = isBubble;
     p.pos = worldPos;
-    p.vel = {
-        vehicleVel[0] * 0.65f + worldDir[0] * ejectSpeed + jx,
-        vehicleVel[1] * 0.65f + worldDir[1] * ejectSpeed + jy + 0.15f,
-        vehicleVel[2] * 0.65f + worldDir[2] * ejectSpeed + jz
-    };
     p.age_sec = 0.0f;
-    p.max_lifetime_sec = config_.min_lifetime_sec +
-        (config_.max_lifetime_sec - config_.min_lifetime_sec) * (0.30f + 0.70f * r4);
-    p.start_size_m = 0.16f + 0.12f * intensity;
-    p.end_size_m = 1.05f + 1.05f * intensity + 0.25f * r0;
-    p.current_size_m = p.start_size_m;
-    p.darkness = std::clamp(0.24f + 0.74f * intensity, 0.0f, 1.0f);
-    p.initial_alpha = std::clamp(0.16f + 0.66f * intensity, 0.08f, 0.86f);
-    p.current_alpha = p.initial_alpha;
     p.rotation_rad = r1 * 6.2831853f;
     p.angular_vel_rad_s = (r2 - 0.5f) * 1.8f;
     p.seed = r3;
+
+    if (isBubble) {
+        const float ejectSpeed = 1.2f + 3.4f * intensity + 0.5f * r0;
+        const float spread = 0.25f + 0.35f * intensity;
+        const float jx = (r1 - 0.5f) * 2.0f * spread;
+        const float jy = (r2 - 0.5f) * 2.0f * spread * 0.6f;
+        const float jz = (r3 - 0.5f) * 2.0f * spread;
+
+        p.vel = {
+            vehicleVel[0] * 0.45f + worldDir[0] * ejectSpeed + jx,
+            vehicleVel[1] * 0.45f + worldDir[1] * ejectSpeed + jy,
+            vehicleVel[2] * 0.45f + worldDir[2] * ejectSpeed + jz
+        };
+        p.max_lifetime_sec = 1.6f + 1.4f * r4;
+        const float sizeCurve = r0 * r0; // skewed toward many tiny bubbles + occasional larger clusters
+        p.start_size_m = 0.018f + 0.065f * sizeCurve + 0.018f * intensity * r4;
+        p.end_size_m = p.start_size_m * (1.25f + 0.35f * r4);
+        p.current_size_m = p.start_size_m;
+        p.darkness = 0.0f;
+        p.initial_alpha = 0.45f + 0.32f * r1;
+        p.current_alpha = p.initial_alpha;
+        p.submerged_depth_m = 0.0f;
+    } else {
+        const float ejectSpeed = 2.2f + 4.8f * intensity + 0.8f * r0;
+        const float spread = 0.35f + 0.45f * intensity;
+        const float jx = (r1 - 0.5f) * 2.0f * spread;
+        const float jy = (r2 - 0.5f) * 2.0f * spread * 0.7f;
+        const float jz = (r3 - 0.5f) * 2.0f * spread;
+
+        p.vel = {
+            vehicleVel[0] * 0.65f + worldDir[0] * ejectSpeed + jx,
+            vehicleVel[1] * 0.65f + worldDir[1] * ejectSpeed + jy + 0.15f,
+            vehicleVel[2] * 0.65f + worldDir[2] * ejectSpeed + jz
+        };
+        p.max_lifetime_sec = config_.min_lifetime_sec +
+            (config_.max_lifetime_sec - config_.min_lifetime_sec) * (0.30f + 0.70f * r4);
+        p.start_size_m = 0.16f + 0.12f * intensity;
+        p.end_size_m = 1.05f + 1.05f * intensity + 0.25f * r0;
+        p.current_size_m = p.start_size_m;
+        p.darkness = std::clamp(0.24f + 0.74f * intensity, 0.0f, 1.0f);
+        p.initial_alpha = std::clamp(0.16f + 0.66f * intensity, 0.08f, 0.86f);
+        p.current_alpha = p.initial_alpha;
+    }
 
     if (!wasActive) {
         ++active_count_;
@@ -149,6 +182,8 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
         : 0.0f;
 
     // 1. Advance existing particles independently of current vehicle transform
+    bubble_clock_sec_ += dt;
+    bubble_surface_intensity_ *= std::exp(-5.5f * dt);
     std::size_t liveCount = 0;
     const float dragFactor = std::exp(-config_.air_drag_per_sec * dt);
     for (auto& p : particles_) {
@@ -161,21 +196,62 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
             continue;
         }
 
-        // Per-particle turbulence dispersion when shared wind is active
-        const float turbPhase = windTime * 2.4f + p.age_sec * 3.1f + p.seed * 6.2831853f;
-        const float turbMag = windTurbulence * 0.75f;
-        const float targetVx = ambientWind[0] + std::sin(turbPhase) * turbMag;
-        const float targetVy = ambientWind[1];
-        const float targetVz = ambientWind[2] + std::cos(turbPhase * 1.17f) * turbMag;
+        if (p.is_bubble) {
+            // Underwater bubbles: strong water drag brakes horizontal ejection, buoyancy lifts with wobble
+            const float waterDrag = std::exp(-7.2f * dt);
+            const float sizeNorm = std::clamp((p.start_size_m - 0.018f) / 0.070f, 0.0f, 1.0f);
+            const float riseTarget = 0.38f + 0.55f * (0.40f * p.seed + 0.60f * sizeNorm);
+            const float wobblePhase = p.age_sec * (6.5f + 5.5f * p.seed) + p.seed * 6.2831853f;
+            const float wobbleAmp = 0.18f + 0.28f * (1.0f - p.seed);
+            const float wobbleVx = std::sin(wobblePhase) * wobbleAmp;
+            const float wobbleVz = std::cos(wobblePhase * 1.31f + 1.1f) * wobbleAmp;
 
-        // Pull toward ambient wind with air drag + add thermal buoyancy (+Y)
-        p.vel[0] = targetVx + (p.vel[0] - targetVx) * dragFactor;
-        p.vel[1] = targetVy + (p.vel[1] - targetVy) * dragFactor + config_.buoyancy_mps2 * dt;
-        p.vel[2] = targetVz + (p.vel[2] - targetVz) * dragFactor;
+            p.vel[0] = wobbleVx + (p.vel[0] - wobbleVx) * waterDrag;
+            p.vel[1] = riseTarget + (p.vel[1] - riseTarget) * std::exp(-4.5f * dt);
+            p.vel[2] = wobbleVz + (p.vel[2] - wobbleVz) * waterDrag;
 
-        p.pos[0] += p.vel[0] * dt;
-        p.pos[1] += p.vel[1] * dt;
-        p.pos[2] += p.vel[2] * dt;
+            p.pos[0] += p.vel[0] * dt;
+            p.pos[1] += p.vel[1] * dt;
+            p.pos[2] += p.vel[2] * dt;
+
+            if (input.water_enabled) {
+                if (p.pos[1] >= input.water_level_y) {
+                    const float jx = (nextUnitFloat(prng_state_) - 0.5f) * 0.28f;
+                    const float jz = (nextUnitFloat(prng_state_) - 0.5f) * 0.28f;
+                    bubble_surface_xz_ = {p.pos[0] + jx, p.pos[2] + jz};
+                    bubble_surface_intensity_ = std::min(1.0f, bubble_surface_intensity_ + 0.30f);
+
+                    BubblePopEvent& ev = bubble_pop_events_[bubble_pop_write_idx_];
+                    ev.pos_x = p.pos[0];
+                    ev.pos_z = p.pos[2];
+                    ev.spawn_time_sec = bubble_clock_sec_;
+                    ev.bubble_radius_m = std::clamp(p.current_size_m * 0.5f, 0.015f, 0.12f);
+                    bubble_pop_write_idx_ = (bubble_pop_write_idx_ + 1) % kMaxBubblePopEvents;
+
+                    p.active = false;
+                    continue;
+                }
+                p.submerged_depth_m = std::max(0.0f, input.water_level_y - p.pos[1]);
+            } else {
+                p.submerged_depth_m = 0.0f;
+            }
+        } else {
+            // Per-particle turbulence dispersion when shared wind is active
+            const float turbPhase = windTime * 2.4f + p.age_sec * 3.1f + p.seed * 6.2831853f;
+            const float turbMag = windTurbulence * 0.75f;
+            const float targetVx = ambientWind[0] + std::sin(turbPhase) * turbMag;
+            const float targetVy = ambientWind[1];
+            const float targetVz = ambientWind[2] + std::cos(turbPhase * 1.17f) * turbMag;
+
+            // Pull toward ambient wind with air drag + add thermal buoyancy (+Y)
+            p.vel[0] = targetVx + (p.vel[0] - targetVx) * dragFactor;
+            p.vel[1] = targetVy + (p.vel[1] - targetVy) * dragFactor + config_.buoyancy_mps2 * dt;
+            p.vel[2] = targetVz + (p.vel[2] - targetVz) * dragFactor;
+
+            p.pos[0] += p.vel[0] * dt;
+            p.pos[1] += p.vel[1] * dt;
+            p.pos[2] += p.vel[2] * dt;
+        }
         p.rotation_rad += p.angular_vel_rad_s * dt;
 
         const float lifeNorm = std::clamp(p.age_sec / std::max(0.05f, p.max_lifetime_sec), 0.0f, 1.0f);
@@ -183,7 +259,9 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
         p.current_size_m = p.start_size_m + (p.end_size_m - p.start_size_m) * expand;
 
         const float fadeIn = std::clamp(lifeNorm / 0.06f, 0.0f, 1.0f);
-        const float fadeOut = std::pow(1.0f - lifeNorm, 1.35f);
+        const float fadeOut = p.is_bubble
+            ? std::pow(1.0f - lifeNorm, 0.65f)
+            : std::pow(1.0f - lifeNorm, 1.35f);
         p.current_alpha = p.initial_alpha * fadeIn * fadeOut;
         ++liveCount;
     }
@@ -260,10 +338,18 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
         sanitizeFinite(input.vehicle_velocity_mps[2], 0.0f)
     };
 
-    emit_accumulator_ += smoothed_rate_ * dt;
+    const bool inWaterDomain = input.water_enabled &&
+        spawnWorldPos[0] >= input.water_min_x &&
+        spawnWorldPos[0] <= input.water_min_x + input.water_size_x &&
+        spawnWorldPos[2] >= input.water_min_z &&
+        spawnWorldPos[2] <= input.water_min_z + input.water_size_z;
+    const bool exhaustSubmerged = inWaterDomain && (spawnWorldPos[1] < input.water_level_y);
+    const float effectiveRate = exhaustSubmerged ? (smoothed_rate_ * 1.35f) : smoothed_rate_;
+
+    emit_accumulator_ += effectiveRate * dt;
     while (emit_accumulator_ >= 1.0f) {
         emit_accumulator_ -= 1.0f;
-        emitParticle(spawnWorldPos, worldDir, vehVel, emissionIntensity);
+        emitParticle(spawnWorldPos, worldDir, vehVel, emissionIntensity, exhaustSubmerged);
     }
 }
 
@@ -274,5 +360,10 @@ std::uint64_t ExhaustSmokeSystem::totalEmittedCount() const noexcept { return to
 float ExhaustSmokeSystem::currentEmissionRatePerSec() const noexcept { return smoothed_rate_; }
 float ExhaustSmokeSystem::smoothedLoad() const noexcept { return smoothed_load_; }
 const ExhaustSmokeConfig& ExhaustSmokeSystem::config() const noexcept { return config_; }
+const std::array<float, 2>& ExhaustSmokeSystem::bubbleSurfaceXZ() const noexcept { return bubble_surface_xz_; }
+float ExhaustSmokeSystem::bubbleSurfaceIntensity() const noexcept { return bubble_surface_intensity_; }
+const std::array<BubblePopEvent, ExhaustSmokeSystem::kMaxBubblePopEvents>&
+ExhaustSmokeSystem::bubblePopEvents() const noexcept { return bubble_pop_events_; }
+float ExhaustSmokeSystem::bubbleClockSec() const noexcept { return bubble_clock_sec_; }
 
 } // namespace offroad::world

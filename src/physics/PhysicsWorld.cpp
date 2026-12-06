@@ -524,6 +524,8 @@ bool PhysicsWorld::createChassisBody(
     );
     bodySettings.mFriction = config.friction;
     bodySettings.mRestitution = config.restitution;
+    bodySettings.mLinearDamping = 0.14f;
+    bodySettings.mAngularDamping = 0.25f;
     bodySettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
     bodySettings.mMassPropertiesOverride.mMass = config.mass_kg;
 
@@ -634,6 +636,7 @@ bool PhysicsWorld::createSuspendedVehicle(
         wheel->mMaxSteerAngle = JPH::DegreesToRadians(wc.max_steer_angle_deg);
         wheel->mMaxBrakeTorque = wc.max_brake_torque_nm;
         wheel->mMaxHandBrakeTorque = wc.max_hand_brake_torque_nm;
+        wheel->mAngularDamping = 1.0f;
 
         // Progressive off-road longitudinal friction curve (X = slip ratio, Y = friction).
         wheel->mLongitudinalFriction.Clear();
@@ -916,10 +919,21 @@ bool PhysicsWorld::stepFixed(float dt) {
 
         if (auto* controller = static_cast<JPH::WheeledVehicleController*>(
                 impl_->vehicle_constraint->GetController())) {
+            float effectiveBrake = impl_->current_brake_input;
+            if (std::abs(desiredForward) < 1.0e-3f &&
+                std::abs(impl_->current_forward_input) < 1.0e-3f &&
+                !impl_->chassis_body_id.IsInvalid()) {
+                const float chassisSpeed =
+                    impl_->physics_system->GetBodyInterface().GetLinearVelocity(impl_->chassis_body_id).Length();
+                if (chassisSpeed < 0.12f) {
+                    // Standstill hold prevents idle engine torque / buoyancy from spinning lightened wheels
+                    effectiveBrake = std::max(effectiveBrake, 0.35f);
+                }
+            }
             controller->SetDriverInput(
                 impl_->current_forward_input,
                 effectiveRightInput,
-                impl_->current_brake_input,
+                effectiveBrake,
                 impl_->current_hand_brake_input
             );
         }
@@ -1077,6 +1091,16 @@ bool PhysicsWorld::stepFixed(float dt) {
                             const float maxAntiRev = (0.85f * cellMass * ptSpeed) / dt;
                             const float clampedDrag = std::min(rawDrag * ptSpeed, maxAntiRev);
                             dragForce = ptVel * (-clampedDrag / ptSpeed);
+
+                            // Extra vertical hydrodynamic heave damping to quickly settle buoyancy bounce
+                            const float vy = ptVel.GetY();
+                            const float absVy = std::abs(vy);
+                            if (absVy > 1.0e-4f) {
+                                const float heaveDrag = sub * (wc.linear_drag / 18.0f) * 2.8f * absVy;
+                                const float maxHeaveAntiRev = (0.85f * cellMass * absVy) / dt;
+                                const float clampedHeave = std::min(heaveDrag, maxHeaveAntiRev);
+                                dragForce += JPH::Vec3(0.0f, (vy > 0.0f ? -clampedHeave : clampedHeave), 0.0f);
+                            }
                         }
 
                         const JPH::Vec3 totalCellForce = JPH::Vec3(0.0f, buoyMag, 0.0f) + dragForce;
@@ -1126,16 +1150,40 @@ bool PhysicsWorld::stepFixed(float dt) {
 
                     sample.wheels[wi].world_pos = {wx, wy, wz};
                     if (inWaterDomain(wx, wz) && radius > 0.0f) {
-                        const float subW = std::clamp(
-                            (wc.water_level_y - (wy - radius)) / (2.0f * radius),
+                        const float treadDepthM = wc.water_level_y - (wy - radius);
+                        const float subW = std::clamp(treadDepthM / (2.0f * radius), 0.0f, 1.0f);
+                        const float treadT = std::clamp(
+                            (treadDepthM - 0.005f) / std::max(0.05f, 0.30f * radius),
                             0.0f,
                             1.0f
                         );
-                        sample.wheels[wi].submersion = subW;
+                        const float treadSmooth = treadT * treadT * (3.0f - 2.0f * treadT);
+                        sample.wheels[wi].submersion = (subW > 0.0f) ? std::max(subW, 0.80f * treadSmooth) : 0.0f;
                         const JPH::Vec3 wVel = bodyInterface.GetPointVelocity(impl_->chassis_body_id, wPos);
                         const float wSpeed = wVel.Length();
+                        const float horizSpeed = std::hypot(wVel.GetX(), wVel.GetZ());
+                        const auto* wv = static_cast<const JPH::WheelWV*>(wheels[wi]);
+                        const float spinSpeed = std::abs(wheels[wi]->GetAngularVelocity()) * radius;
+                        const float slip = std::isfinite(wv->mLongitudinalSlip) ? std::abs(wv->mLongitudinalSlip) : 0.0f;
+                        const float curSuspLen = wheels[wi]->GetSuspensionLength();
+                        const float suspSpeed = impl_->has_prev_wheel_lengths
+                            ? std::abs((curSuspLen - impl_->prev_wheel_lengths[wi]) / dt)
+                            : 0.0f;
+                        const float rawSpinDiff = std::max(0.0f, spinSpeed - horizSpeed);
+                        const float spinDeadzone = (horizSpeed < 0.15f) ? 0.45f : 0.15f;
+                        const float filteredSpinDiff = std::max(0.0f, rawSpinDiff - spinDeadzone);
+                        const float filteredSlip = (horizSpeed < 0.15f && spinSpeed < spinDeadzone) ? 0.0f : slip;
+                        const float slipWaveSpeed = filteredSpinDiff + std::min(filteredSlip, 3.0f) * 1.5f;
+                        const float vertY = std::abs(wVel.GetY());
+                        const float filteredVertY = (vertY > 0.06f) ? vertY : 0.0f;
+                        const float filteredSusp = (suspSpeed > 0.06f) ? suspSpeed : 0.0f;
+                        const float splashWaveSpeed = filteredVertY * 1.4f + filteredSusp * 1.2f;
+                        const float filteredHoriz = (horizSpeed > 0.05f) ? horizSpeed : 0.0f;
+                        const float effectiveWaveSpeed = std::isfinite(filteredHoriz + slipWaveSpeed + splashWaveSpeed)
+                            ? (filteredHoriz + slipWaveSpeed * 0.85f + splashWaveSpeed)
+                            : 0.0f;
                         sample.wheels[wi].velocity_xz = {wVel.GetX(), wVel.GetZ()};
-                        sample.wheels[wi].speed_mps = std::hypot(wVel.GetX(), wVel.GetZ());
+                        sample.wheels[wi].speed_mps = (subW > 0.0f) ? effectiveWaveSpeed : horizSpeed;
                         if (subW > 0.0f) {
                             const float wheelBuoyMag = wheelMaxBuoyancyN * subW;
                             totalBuoyancyForceN += wheelBuoyMag;
@@ -1161,7 +1209,7 @@ bool PhysicsWorld::stepFixed(float dt) {
         }
     }
 
-    constexpr int cCollisionSteps = 1;
+    constexpr int cCollisionSteps = 2;
     const JPH::EPhysicsUpdateError err = impl_->physics_system->Update(
         dt,
         cCollisionSteps,
@@ -1607,6 +1655,8 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         out.current_gear = controller->GetTransmission().GetCurrentGear();
         out.engine_rpm = controller->GetEngine().GetCurrentRPM();
     }
+    out.brake_lights_on = (out.brake_input > 0.05f) || (out.hand_brake_input > 0.5f);
+    out.reverse_lights_on = (out.current_gear < 0);
     out.chassis_speed_mps = vel.Length();
     out.chassis_vertical_velocity_mps = vel.GetY();
     out.chassis_pitch_deg = std::asin(std::clamp(fwd.GetY(), -1.0f, 1.0f)) * kRadToDeg;

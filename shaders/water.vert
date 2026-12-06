@@ -14,7 +14,9 @@ layout(push_constant) uniform WaterPushConstants {
     vec4 waterParams;   // x = water_level_y, y = world_min_x, z = world_min_z, w = inv_world_size_x
     vec4 domainAndTime; // x = inv_world_size_z, y = time_sec, z = foam_scale, w = unused
     vec4 cameraPos;     // xyz = camera world pos
-    vec4 sunDir;        // xyz = normalized sun dir
+    vec4 sunDir;           // xyz = normalized sun dir
+    vec4 windParams;       // x = wind_dir_x, y = wind_dir_z, z = wind_speed_mps, w = unused
+    vec4 windRippleOffset; // xy = integrated 2D ripple phase offset, zw = unused
 } pc;
 
 layout(location = 0) out vec3 outWorldPos;

@@ -1,9 +1,10 @@
 # Build directories
 /build/
-/build-host/
-/build-audit/
+/build-*/
 /cmake-build-*/
 /out/
+.cache/
+Testing/
 
 # Compiled binaries and object files
 *.o
@@ -23,9 +24,15 @@ compile_commands.json
 Makefile
 
 # Local IDE and editor files
-.vscode/
+.vscode/*
+!.vscode/settings.json
 .idea/
 *.swp
 *.swo
 *~
 .DS_Store
+
+# Temporary logs and backups
+*.log
+*.bak
+*.tmp

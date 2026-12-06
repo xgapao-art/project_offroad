@@ -458,6 +458,7 @@ add_test(
     NAME "Renderer.VulkanTrackMask"
     COMMAND vulkan_track_mask_tests "${CMAKE_BINARY_DIR}/shaders"
 )
+set_tests_properties("Renderer.VulkanTrackMask" PROPERTIES RUN_SERIAL TRUE)
 
 add_executable(diesel_engine_synth_tests
     diesel_engine_synth_test.cpp
@@ -611,3 +612,27 @@ add_test(
     NAME "Renderer.VulkanWater"
     COMMAND vulkan_water_tests
 )
+
+add_executable(tire_mud_tests
+    tire_mud_test.cpp
+)
+
+target_link_libraries(tire_mud_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.TireMud"
+    COMMAND tire_mud_tests
+)
+
+get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
+foreach(_test_name IN LISTS _all_tests)
+    if(_test_name STREQUAL "Renderer.VulkanTrackMask")
+        set_tests_properties("${_test_name}" PROPERTIES LABELS "slow")
+    else()
+        set_tests_properties("${_test_name}" PROPERTIES LABELS "fast")
+    endif()
+endforeach()

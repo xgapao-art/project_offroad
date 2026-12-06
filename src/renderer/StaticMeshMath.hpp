@@ -45,11 +45,11 @@ std::array<float, 16> orthographicVulkan(
 std::array<float, 16> computeDirectionalShadowViewProj(
     const std::array<float, 3>& focusWorldPos,
     const std::array<float, 3>& sunDirectionNormalized,
-    float halfExtent = 72.0f,
+    float halfExtent = 28.0f,
     float sunDistance = 100.0f,
     float nearZ = 1.0f,
     float farZ = 240.0f,
-    std::uint32_t shadowMapResolution = 2048u
+    std::uint32_t shadowMapResolution = 4096u
 ) noexcept;
 
 } // namespace offroad::renderer

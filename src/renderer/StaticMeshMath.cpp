@@ -118,33 +118,33 @@ std::array<float, 16> computeDirectionalShadowViewProj(
     float farZ,
     std::uint32_t shadowMapResolution
 ) noexcept {
+    // Fixed-orientation light view anchored at origin so rotation/scale never changes with vehicle motion
     const std::array<float, 3> eye{
-        focusWorldPos[0] + sunDirectionNormalized[0] * sunDistance,
-        focusWorldPos[1] + sunDirectionNormalized[1] * sunDistance,
-        focusWorldPos[2] + sunDirectionNormalized[2] * sunDistance
+        sunDirectionNormalized[0] * sunDistance,
+        sunDirectionNormalized[1] * sunDistance,
+        sunDirectionNormalized[2] * sunDistance
     };
-    const auto lightView = lookAt(eye, focusWorldPos, {0.0f, 1.0f, 0.0f});
+    const auto lightView = lookAt(eye, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+
+    // Transform focus position into light-space and snap X/Y to exact texel grid
+    float centerX = lightView[0] * focusWorldPos[0] + lightView[4] * focusWorldPos[1] + lightView[8] * focusWorldPos[2] + lightView[12];
+    float centerY = lightView[1] * focusWorldPos[0] + lightView[5] * focusWorldPos[1] + lightView[9] * focusWorldPos[2] + lightView[13];
+
+    if (shadowMapResolution > 0u) {
+        const float texelSize = (2.0f * halfExtent) / static_cast<float>(shadowMapResolution);
+        centerX = std::floor(centerX / texelSize) * texelSize;
+        centerY = std::floor(centerY / texelSize) * texelSize;
+    }
+
     const auto lightProj = orthographicVulkan(
-        -halfExtent,
-        halfExtent,
-        -halfExtent,
-        halfExtent,
+        centerX - halfExtent,
+        centerX + halfExtent,
+        centerY - halfExtent,
+        centerY + halfExtent,
         nearZ,
         farZ
     );
-    auto lightViewProj = mulMat4(lightProj, lightView);
-
-    if (shadowMapResolution > 0u) {
-        const float halfRes = 0.5f * static_cast<float>(shadowMapResolution);
-        const float ndcX = lightViewProj[12];
-        const float ndcY = lightViewProj[13];
-        const float texelX = std::round(ndcX * halfRes) / halfRes;
-        const float texelY = std::round(ndcY * halfRes) / halfRes;
-        lightViewProj[12] += (texelX - ndcX);
-        lightViewProj[13] += (texelY - ndcY);
-    }
-
-    return lightViewProj;
+    return mulMat4(lightProj, lightView);
 }
 
 } // namespace offroad::renderer

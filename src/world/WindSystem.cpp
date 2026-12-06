@@ -75,6 +75,11 @@ void WindSystem::update(float deltaSeconds) noexcept {
         state_.plant_velocity_xz[0] * state_.plant_velocity_xz[0] +
         state_.plant_velocity_xz[1] * state_.plant_velocity_xz[1]
     );
+
+    // Incremental phase integration for water capillary ripples (smooth across direction/speed changes)
+    const float rippleScale = std::max(0.0f, sanitizeFinite(config_.water_ripple_speed_scale, 0.20f));
+    state_.water_ripple_offset_xz[0] += state_.direction_xz[0] * (state_.effective_speed_mps * rippleScale) * dt;
+    state_.water_ripple_offset_xz[1] += state_.direction_xz[1] * (state_.effective_speed_mps * rippleScale) * dt;
 }
 
 void WindSystem::evaluateAtTime(float timeSec) noexcept {
@@ -91,9 +96,9 @@ void WindSystem::evaluateAtTime(float timeSec) noexcept {
         return;
     }
 
-    // Gradual directional sway around prevailing direction
+    // Very slow, smooth directional drift around prevailing direction
     const float maxDevRad = std::max(0.0f, sanitizeFinite(config_.max_dir_deviation_deg, 0.0f)) * (kPi / 180.0f);
-    const float dirWave = 0.65f * std::sin(timeSec * 0.09f) + 0.35f * std::sin(timeSec * 0.21f + 1.3f);
+    const float dirWave = 0.68f * std::sin(timeSec * 0.025f) + 0.32f * std::sin(timeSec * 0.061f + 1.3f);
     const float angleOffset = dirWave * maxDevRad;
     const float c = std::cos(angleOffset);
     const float s = std::sin(angleOffset);
@@ -105,14 +110,14 @@ void WindSystem::evaluateAtTime(float timeSec) noexcept {
     // Slowly varying base wind speed
     const float minBase = std::max(0.0f, sanitizeFinite(config_.base_speed_min_mps, 0.0f));
     const float maxBase = std::max(minBase, sanitizeFinite(config_.base_speed_max_mps, minBase));
-    const float baseWave = 0.5f + 0.5f * (0.65f * std::sin(timeSec * 0.14f + 0.4f) +
-                                          0.35f * std::sin(timeSec * 0.31f + 2.1f));
+    const float baseWave = 0.5f + 0.5f * (0.65f * std::sin(timeSec * 0.06f + 0.4f) +
+                                          0.35f * std::sin(timeSec * 0.13f + 2.1f));
     state_.base_speed_mps = minBase + (maxBase - minBase) * baseWave;
 
-    // Naturally evolving gusts with smooth onset and decay
+    // Naturally evolving gusts with smooth, unhurried onset and decay
     const float gustPeak = std::max(0.0f, sanitizeFinite(config_.gust_peak_speed_mps, 0.0f));
-    const float gustRaw = 0.60f * std::sin(timeSec * 0.23f + 0.7f) +
-                          0.40f * std::sin(timeSec * 0.41f + 2.9f);
+    const float gustRaw = 0.62f * std::sin(timeSec * 0.21f + 0.3f) +
+                          0.38f * std::sin(timeSec * 0.37f + 0.8f);
     const float gustNorm = std::pow(smoothstepf(0.25f, 0.88f, gustRaw), 1.4f);
     state_.gust_strength_mps = gustPeak * gustNorm;
 

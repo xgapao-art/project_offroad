@@ -1020,6 +1020,8 @@ void testDrivingControlsAndTransmission() {
     CHECK(coastTel.throttle_input < 1e-3f);
     CHECK(coastTel.chassis_speed_mps < fastSteerTel.chassis_speed_mps);
     CHECK(coastTel.chassis_speed_mps > 1.5f);
+    CHECK(!coastTel.brake_lights_on);
+    CHECK(!coastTel.reverse_lights_on);
 
     // 3. Pressing S while moving forward brakes first instead of abruptly engaging reverse
     world->setDriveTarget(-1.0f);
@@ -1030,6 +1032,8 @@ void testDrivingControlsAndTransmission() {
     CHECK(brakeTel.brake_input > 0.3f);
     CHECK(brakeTel.throttle_input < 0.05f);
     CHECK(brakeTel.current_gear >= 0);
+    CHECK(brakeTel.brake_lights_on);
+    CHECK(!brakeTel.reverse_lights_on);
 
     // 4. Holding S after slowing down engages reverse (-1) and moves backward
     for (int i = 0; i < 180; ++i) {
@@ -1039,6 +1043,8 @@ void testDrivingControlsAndTransmission() {
     CHECK(revTel.current_gear == -1);
     CHECK(revTel.throttle_input > 0.4f);
     CHECK(revTel.chassis_speed_mps > 0.5f);
+    CHECK(revTel.reverse_lights_on);
+    CHECK(!revTel.brake_lights_on);
     const auto revVel = world->chassisLinearVelocity();
     CHECK(revVel[2] > 0.3f || revVel[0] > 0.3f); // moving backward relative to vehicle
 
@@ -1561,6 +1567,38 @@ void testWaterBuoyancyAndReset() {
     CHECK(!resetSample.valid);
     CHECK(resetSample.chassis_submersion == 0.0f);
     CHECK(resetSample.total_buoyancy_force_n == 0.0f);
+
+    // 4. Stationary vehicle in water with zero throttle does not spin wheels or generate false waves/foam
+    worldWet->setDriveTarget(0.0f);
+    for (int i = 0; i < 180; ++i) {
+        CHECK(worldWet->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    const auto idleWetTel = worldWet->vehicleTelemetry();
+    const auto idleWaterSample = worldWet->waterInteractionSample();
+    CHECK(idleWetTel.valid);
+    CHECK(idleWetTel.chassis_speed_mps < 0.08f);
+    for (std::size_t w = 0; w < 4; ++w) {
+        CHECK(std::abs(idleWetTel.wheels[w].angular_velocity_rad_s) < 0.25f);
+        CHECK(idleWaterSample.wheels[w].speed_mps < 0.01f);
+    }
+
+    // 5. Parked vehicle on both solid terrain and in water settles without periodic vertical bouncing
+    CHECK(worldDry->resetScene(error));
+    worldDry->setPaused(false);
+    worldDry->setDriveTarget(0.0f);
+    for (int i = 0; i < 120; ++i) {
+        CHECK(worldDry->stepFrame(1.0f / 60.0f).step_succeeded);
+    }
+    float maxDryVy = 0.0f;
+    float maxWetVy = 0.0f;
+    for (int i = 0; i < 180; ++i) {
+        CHECK(worldDry->stepFrame(1.0f / 60.0f).step_succeeded);
+        CHECK(worldWet->stepFrame(1.0f / 60.0f).step_succeeded);
+        maxDryVy = std::max(maxDryVy, std::abs(worldDry->vehicleTelemetry().chassis_vertical_velocity_mps));
+        maxWetVy = std::max(maxWetVy, std::abs(worldWet->vehicleTelemetry().chassis_vertical_velocity_mps));
+    }
+    CHECK(maxDryVy < 0.02f);
+    CHECK(maxWetVy < 0.02f);
 }
 
 } // namespace

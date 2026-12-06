@@ -7,16 +7,18 @@ namespace offroad::world {
 struct WindConfig {
     bool enabled = true;
     std::array<float, 2> prevailing_dir_xz{0.84f, -0.54f};
-    float max_dir_deviation_deg = 16.0f;
-    float base_speed_min_mps = 1.6f;
-    float base_speed_max_mps = 3.4f;
-    float gust_peak_speed_mps = 4.2f;
-    float base_turbulence = 0.25f;
-    float gust_turbulence_boost = 0.55f;
+    float max_dir_deviation_deg = 10.0f;
+    float base_speed_min_mps = 0.75f;
+    float base_speed_max_mps = 1.55f;
+    float gust_peak_speed_mps = 1.90f;
+    float base_turbulence = 0.15f;
+    float gust_turbulence_boost = 0.30f;
     float max_delta_seconds = 0.10f;
     /// Asymmetric plant response time constants (fast bend attack, slow damped recovery).
-    float plant_attack_tau_sec = 0.35f;
-    float plant_recovery_tau_sec = 2.20f;
+    float plant_attack_tau_sec = 0.45f;
+    float plant_recovery_tau_sec = 2.60f;
+    /// Surface capillary water ripples travel slower than air flow.
+    float water_ripple_speed_scale = 0.20f;
 };
 
 struct WindState {
@@ -28,6 +30,8 @@ struct WindState {
     /// Asymmetric fast-attack / slow-recovery wind velocity for vegetation bending.
     std::array<float, 2> plant_velocity_xz{0.0f, 0.0f};
     float plant_speed_mps = 0.0f;
+    /// Incrementally integrated 2D phase offset for water surface ripples (prevents jumps on wind changes).
+    std::array<float, 2> water_ripple_offset_xz{0.0f, 0.0f};
     float turbulence = 0.0f;
     float accumulated_time_sec = 0.0f;
 };

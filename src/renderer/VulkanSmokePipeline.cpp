@@ -87,13 +87,34 @@ void buildSortedSmokeBillboardVertices(
 
     for (const auto& entry : scratchSort) {
         const auto& p = particles[entry.second];
-        // Non-linear linear-RGB curve for sRGB swapchain:
-        // idle (d~0.24) -> ~0.15 light gray haze; hard accel (d~0.96) -> ~0.013 deep diesel soot
-        const float d = std::clamp(p.darkness, 0.0f, 1.0f);
-        const float shade = 0.24f * std::pow(1.0f - d, 1.85f) + 0.012f;
-        const float r = shade;
-        const float g = shade * 0.99f;
-        const float b = shade * 0.97f;
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        float alpha = p.current_alpha;
+        float encodedSeed = p.seed;
+        if (p.is_bubble) {
+            // Beer-Lambert depth attenuation & pond-water tinting:
+            // heavily muted & tinted olive-teal deep near exhaust, bright only near surface (< 0.06 m).
+            const float depth = std::max(0.0f, p.submerged_depth_m);
+            const float depthVisibility = std::exp(-depth * 8.0f);
+            const float ageFade = std::clamp(p.age_sec / 0.18f, 0.0f, 1.0f);
+            const float tintMix = std::clamp(1.0f - std::exp(-depth * 6.5f), 0.0f, 0.94f);
+            constexpr float kSurfR = 0.84f, kSurfG = 0.93f, kSurfB = 0.97f;
+            constexpr float kDeepR = 0.08f, kDeepG = 0.19f, kDeepB = 0.18f;
+            r = kSurfR + (kDeepR - kSurfR) * tintMix;
+            g = kSurfG + (kDeepG - kSurfG) * tintMix;
+            b = kSurfB + (kDeepB - kSurfB) * tintMix;
+            alpha = p.current_alpha * (0.08f + 0.92f * depthVisibility) * ageFade;
+            encodedSeed = -(1.0f + p.seed);
+        } else {
+            // Non-linear linear-RGB curve for sRGB swapchain:
+            // idle (d~0.24) -> ~0.15 light gray haze; hard accel (d~0.96) -> ~0.013 deep diesel soot
+            const float d = std::clamp(p.darkness, 0.0f, 1.0f);
+            const float shade = 0.24f * std::pow(1.0f - d, 1.85f) + 0.012f;
+            r = shade;
+            g = shade * 0.99f;
+            b = shade * 0.97f;
+        }
 
         for (const auto& corner : kQuadCorners) {
             outVertices.push_back(SmokeVertex{
@@ -105,10 +126,10 @@ void buildSortedSmokeBillboardVertices(
                 r,
                 g,
                 b,
-                p.current_alpha,
+                alpha,
                 p.current_size_m,
                 p.rotation_rad,
-                p.seed
+                encodedSeed
             });
         }
     }

@@ -284,6 +284,9 @@ bool selectSwapchainSettings(
 
     SwapchainSettings settings;
     settings.image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if ((request.capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0) {
+        settings.image_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
     settings.pre_transform = request.capabilities.currentTransform;
     settings.graphics_queue_family = request.graphics_queue_family;
     settings.present_queue_family = request.present_queue_family;

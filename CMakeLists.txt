@@ -2,6 +2,19 @@ cmake_minimum_required(VERSION 3.20)
 
 project(ProjectOffroad LANGUAGES CXX)
 
+find_program(CCACHE_PROGRAM ccache)
+if(CCACHE_PROGRAM)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+endif()
+
+find_program(MOLD_LINKER mold)
+find_program(LLD_LINKER ld.lld)
+if(MOLD_LINKER AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_link_options("-fuse-ld=mold")
+elseif(LLD_LINKER AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_link_options("-fuse-ld=lld")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -184,6 +197,8 @@ target_link_libraries(project_offroad_assets
 add_library(project_offroad_world STATIC
     src/world/ExhaustSmokeSystem.cpp
     src/world/ExhaustSmokeSystem.hpp
+    src/world/TireMudSystem.cpp
+    src/world/TireMudSystem.hpp
     src/world/GrassSystem.cpp
     src/world/GrassSystem.hpp
     src/world/TerrainData.cpp
@@ -309,6 +324,8 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanGrassPipeline.hpp
     src/renderer/VulkanSmokePipeline.cpp
     src/renderer/VulkanSmokePipeline.hpp
+    src/renderer/VulkanMudPipeline.cpp
+    src/renderer/VulkanMudPipeline.hpp
     src/renderer/VulkanSurface.cpp
     src/renderer/VulkanSurface.hpp
     src/renderer/VulkanSwapchain.cpp
@@ -366,6 +383,28 @@ target_link_libraries(project_offroad
         SDL3::SDL3
 )
 
+target_precompile_headers(project_offroad
+    PRIVATE
+        <algorithm>
+        <array>
+        <chrono>
+        <cmath>
+        <cstdint>
+        <filesystem>
+        <functional>
+        <iomanip>
+        <iostream>
+        <map>
+        <memory>
+        <optional>
+        <span>
+        <string>
+        <string_view>
+        <vector>
+        <SDL3/SDL.h>
+        <vulkan/vulkan.h>
+)
+
 set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/static_mesh.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/static_mesh.frag"
@@ -376,6 +415,8 @@ set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_mask.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smoke.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smoke.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mud.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mud.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_wheel_dir.vert"

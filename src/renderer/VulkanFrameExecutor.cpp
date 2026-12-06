@@ -142,7 +142,11 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const GrassDrawData* grass,
     VulkanGrassDeformMask* grassDeformMask,
     const WaterDrawData* water,
-    VulkanWaterSim* waterSim
+    VulkanWaterSim* waterSim,
+    const MudDrawData* mud,
+    const SsrSceneCopyData* ssr,
+    const EnvCubemapPassData* envCubemap,
+    const VehicleWetnessUploadData* vehicleWetness
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -164,7 +168,11 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         grass,
         grassDeformMask,
         water,
-        waterSim
+        waterSim,
+        mud,
+        ssr,
+        envCubemap,
+        vehicleWetness
     );
 }
 
@@ -214,7 +222,11 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const GrassDrawData* grass,
     VulkanGrassDeformMask* grassDeformMask,
     const WaterDrawData* water,
-    VulkanWaterSim* waterSim
+    VulkanWaterSim* waterSim,
+    const MudDrawData* mud,
+    const SsrSceneCopyData* ssr,
+    const EnvCubemapPassData* envCubemap,
+    const VehicleWetnessUploadData* vehicleWetness
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -290,6 +302,23 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
     }
 
+    const bool hasMudDraw = (mud != nullptr && !mud->vertices.empty());
+    if (hasMudDraw) {
+        if (mud->pipeline == VK_NULL_HANDLE ||
+            mud->pipeline_layout == VK_NULL_HANDLE ||
+            frameIndex >= mud->frame_vertex_buffers.size() ||
+            mud->frame_vertex_buffers[frameIndex].handle() == VK_NULL_HANDLE) {
+            error = "Cannot render frame: invalid mud pipeline or vertex buffer.";
+            return FrameStatus::Error;
+        }
+        const VkDeviceSize requiredBytes =
+            static_cast<VkDeviceSize>(mud->vertices.size() * sizeof(MudVertex));
+        if (requiredBytes > mud->frame_vertex_buffers[frameIndex].size()) {
+            error = "Cannot render frame: mud vertex data exceeds buffer capacity.";
+            return FrameStatus::Error;
+        }
+    }
+
     const bool hasSmokeDraw = (smoke != nullptr && !smoke->vertices.empty());
     if (hasSmokeDraw) {
         if (smoke->pipeline == VK_NULL_HANDLE ||
@@ -341,6 +370,17 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             vertexBytes.size()
         );
         if (!overlay->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
+            return FrameStatus::Error;
+        }
+    }
+
+    if (hasMudDraw) {
+        const auto vertexBytes = std::as_bytes(mud->vertices);
+        const std::span<const std::uint8_t> byteSpan(
+            reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
+            vertexBytes.size()
+        );
+        if (!mud->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
             return FrameStatus::Error;
         }
     }
@@ -494,7 +534,10 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
         ops_.cmd_begin_rendering(cmd, &shadowRenderingInfo);
 
-        if (drawBatch != nullptr && !drawBatch->commands.empty()) {
+        const bool hasEnvShadow = (drawBatch != nullptr && !drawBatch->commands.empty());
+        const bool hasVehShadow = (ssr != nullptr && ssr->vehicle_draw_batch != nullptr &&
+                                   !ssr->vehicle_draw_batch->commands.empty());
+        if (hasEnvShadow || hasVehShadow) {
             VkPipeline boundShadowPipeline = shadowPass->default_pipeline;
             ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boundShadowPipeline);
 
@@ -511,30 +554,40 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             ops_.cmd_set_scissor(cmd, 0, 1, &shadowScissor);
 
             const VkDeviceSize zeroOffset = 0;
-            for (const auto& draw : drawBatch->commands) {
-                if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
-                    draw.index_count == 0) {
-                    continue;
+            auto drawShadowBatch = [&](const StaticMeshDrawBatch* batch) {
+                if (batch == nullptr) {
+                    return;
                 }
-                const VkPipeline targetShadowPipeline =
-                    (draw.shadow_pipeline != VK_NULL_HANDLE)
-                        ? draw.shadow_pipeline
-                        : shadowPass->default_pipeline;
-                if (targetShadowPipeline != boundShadowPipeline) {
-                    ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetShadowPipeline);
-                    boundShadowPipeline = targetShadowPipeline;
+                for (const auto& draw : batch->commands) {
+                    if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
+                        draw.index_count == 0) {
+                        continue;
+                    }
+                    const VkPipeline targetShadowPipeline =
+                        (draw.shadow_pipeline != VK_NULL_HANDLE)
+                            ? draw.shadow_pipeline
+                            : shadowPass->default_pipeline;
+                    if (targetShadowPipeline != boundShadowPipeline) {
+                        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetShadowPipeline);
+                        boundShadowPipeline = targetShadowPipeline;
+                    }
+                    ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+                    ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                    ops_.cmd_push_constants(
+                        cmd,
+                        shadowPass->pipeline_layout,
+                        VK_SHADER_STAGE_VERTEX_BIT,
+                        0,
+                        sizeof(ShadowPushConstants),
+                        &draw.shadow_push_constants
+                    );
+                    ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
                 }
-                ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
-                ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
-                ops_.cmd_push_constants(
-                    cmd,
-                    shadowPass->pipeline_layout,
-                    VK_SHADER_STAGE_VERTEX_BIT,
-                    0,
-                    sizeof(ShadowPushConstants),
-                    &draw.shadow_push_constants
-                );
-                ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+            };
+
+            drawShadowBatch(drawBatch);
+            if (hasVehShadow) {
+                drawShadowBatch(ssr->vehicle_draw_batch);
             }
         }
 
@@ -565,6 +618,386 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             1, &toShadowSampleBarrier
         );
         shadow_initialized_ = true;
+    }
+
+    if (vehicleWetness != nullptr &&
+        vehicleWetness->image != VK_NULL_HANDLE &&
+        frameIndex < vehicleWetness->frame_staging_buffers.size() &&
+        vehicleWetness->frame_staging_buffers[frameIndex].handle() != VK_NULL_HANDLE &&
+        ops_.cmd_copy_buffer_to_image != nullptr) {
+        VkImageMemoryBarrier toTransferDst{};
+        toTransferDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toTransferDst.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toTransferDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toTransferDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransferDst.image = vehicleWetness->image;
+        toTransferDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &toTransferDst
+        );
+
+        VkBufferImageCopy region{};
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0;
+        region.bufferImageHeight = 0;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = {0, 0, 0};
+        region.imageExtent = vehicleWetness->extent;
+        ops_.cmd_copy_buffer_to_image(
+            cmd,
+            vehicleWetness->frame_staging_buffers[frameIndex].handle(),
+            vehicleWetness->image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1,
+            &region
+        );
+
+        VkImageMemoryBarrier toShaderRead{};
+        toShaderRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toShaderRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toShaderRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toShaderRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toShaderRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toShaderRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toShaderRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toShaderRead.image = vehicleWetness->image;
+        toShaderRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &toShaderRead
+        );
+    }
+
+    if (envCubemap != nullptr &&
+        envCubemap->color_image != VK_NULL_HANDLE &&
+        envCubemap->depth_image != VK_NULL_HANDLE &&
+        envCubemap->depth_view != VK_NULL_HANDLE &&
+        envCubemap->size > 0u &&
+        envCubemap->face_count > 0u &&
+        envCubemap->front_cull_mesh_pipeline != VK_NULL_HANDLE) {
+        const VkExtent2D cubeExtent{envCubemap->size, envCubemap->size};
+        const std::uint32_t clampedCount = std::min<std::uint32_t>(envCubemap->face_count, 6u);
+        for (std::uint32_t fi = 0; fi < clampedCount; ++fi) {
+            const std::uint32_t face = (envCubemap->face_start + fi) % 6u;
+            if (envCubemap->face_views[face] == VK_NULL_HANDLE ||
+                envCubemap->scene_descriptor_sets[face] == VK_NULL_HANDLE) {
+                continue;
+            }
+
+            VkImageMemoryBarrier cubeColorToAttach{};
+            cubeColorToAttach.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            cubeColorToAttach.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            cubeColorToAttach.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            cubeColorToAttach.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            cubeColorToAttach.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            cubeColorToAttach.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            cubeColorToAttach.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            cubeColorToAttach.image = envCubemap->color_image;
+            cubeColorToAttach.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, face, 1};
+
+            VkImageMemoryBarrier cubeDepthToAttach{};
+            cubeDepthToAttach.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            cubeDepthToAttach.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            cubeDepthToAttach.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            cubeDepthToAttach.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            cubeDepthToAttach.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            cubeDepthToAttach.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            cubeDepthToAttach.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            cubeDepthToAttach.image = envCubemap->depth_image;
+            cubeDepthToAttach.subresourceRange = {depthAspectMask, 0, 1, 0, 1};
+
+            std::array<VkImageMemoryBarrier, 2> preCubeBarriers{cubeColorToAttach, cubeDepthToAttach};
+            ops_.cmd_pipeline_barrier(
+                cmd,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                0, 0, nullptr, 0, nullptr,
+                static_cast<std::uint32_t>(preCubeBarriers.size()), preCubeBarriers.data()
+            );
+
+            VkRenderingAttachmentInfo cubeColorAtt{};
+            cubeColorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            cubeColorAtt.imageView = envCubemap->face_views[face];
+            cubeColorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            cubeColorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            cubeColorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            cubeColorAtt.clearValue.color = clearColor;
+
+            VkRenderingAttachmentInfo cubeDepthAtt{};
+            cubeDepthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            cubeDepthAtt.imageView = envCubemap->depth_view;
+            cubeDepthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            cubeDepthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            cubeDepthAtt.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            cubeDepthAtt.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
+
+            VkRenderingInfo cubeRenderInfo{};
+            cubeRenderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            cubeRenderInfo.renderArea = VkRect2D{{0, 0}, cubeExtent};
+            cubeRenderInfo.layerCount = 1;
+            cubeRenderInfo.colorAttachmentCount = 1;
+            cubeRenderInfo.pColorAttachments = &cubeColorAtt;
+            cubeRenderInfo.pDepthAttachment = &cubeDepthAtt;
+
+            ops_.cmd_begin_rendering(cmd, &cubeRenderInfo);
+
+            VkViewport cubeViewport{
+                0.0f, 0.0f,
+                static_cast<float>(envCubemap->size),
+                static_cast<float>(envCubemap->size),
+                0.0f, 1.0f
+            };
+            ops_.cmd_set_viewport(cmd, 0, 1, &cubeViewport);
+            VkRect2D cubeScissor{{0, 0}, cubeExtent};
+            ops_.cmd_set_scissor(cmd, 0, 1, &cubeScissor);
+
+            if (drawBatch != nullptr && !drawBatch->commands.empty()) {
+                VkPipeline boundCubePipeline = envCubemap->front_cull_mesh_pipeline;
+                ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boundCubePipeline);
+                ops_.cmd_bind_descriptor_sets(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    drawBatch->pipeline_layout,
+                    0,
+                    1,
+                    &envCubemap->scene_descriptor_sets[face],
+                    0,
+                    nullptr
+                );
+                const VkDeviceSize zeroOffset = 0;
+                for (const auto& draw : drawBatch->commands) {
+                    if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
+                        draw.index_count == 0) {
+                        continue;
+                    }
+                    const VkPipeline targetCubePipeline =
+                        (draw.pipeline == envCubemap->double_sided_mesh_pipeline &&
+                         envCubemap->double_sided_mesh_pipeline != VK_NULL_HANDLE)
+                            ? envCubemap->double_sided_mesh_pipeline
+                            : envCubemap->front_cull_mesh_pipeline;
+                    if (targetCubePipeline != boundCubePipeline) {
+                        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetCubePipeline);
+                        boundCubePipeline = targetCubePipeline;
+                    }
+                    ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+                    ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                    ops_.cmd_push_constants(
+                        cmd,
+                        drawBatch->pipeline_layout,
+                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                        0,
+                        sizeof(StaticMeshPushConstants),
+                        &draw.push_constants
+                    );
+                    ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+                }
+            }
+
+            if (grass != nullptr &&
+                grass->pipeline != VK_NULL_HANDLE &&
+                grass->pipeline_layout != VK_NULL_HANDLE &&
+                grass->vertex_buffer != VK_NULL_HANDLE &&
+                grass->index_buffer != VK_NULL_HANDLE &&
+                grass->instance_buffer != VK_NULL_HANDLE &&
+                !grass->chunk_draws.empty()) {
+                ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grass->pipeline);
+                ops_.cmd_bind_descriptor_sets(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    grass->pipeline_layout,
+                    0,
+                    1,
+                    &envCubemap->scene_descriptor_sets[face],
+                    0,
+                    nullptr
+                );
+                const std::array<VkBuffer, 2> grassVbs{grass->vertex_buffer, grass->instance_buffer};
+                const std::array<VkDeviceSize, 2> grassOffsets{0, 0};
+                ops_.cmd_bind_vertex_buffers(cmd, 0, 2, grassVbs.data(), grassOffsets.data());
+                ops_.cmd_bind_index_buffer(cmd, grass->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                ops_.cmd_push_constants(
+                    cmd,
+                    grass->pipeline_layout,
+                    VK_SHADER_STAGE_VERTEX_BIT,
+                    0,
+                    sizeof(GrassPushConstants),
+                    &grass->push_constants
+                );
+                for (const auto& chunkDraw : grass->chunk_draws) {
+                    if (chunkDraw.archetype >= grass->archetype_lods.size() ||
+                        chunkDraw.lod >= grass->archetype_lods[chunkDraw.archetype].size() ||
+                        chunkDraw.instance_count == 0u) {
+                        continue;
+                    }
+                    const auto& lodRange = grass->archetype_lods[chunkDraw.archetype][chunkDraw.lod];
+                    if (lodRange.index_count == 0u) {
+                        continue;
+                    }
+                    ops_.cmd_draw_indexed(
+                        cmd,
+                        lodRange.index_count,
+                        chunkDraw.instance_count,
+                        lodRange.first_index,
+                        0,
+                        chunkDraw.first_instance
+                    );
+                }
+            }
+
+            if (water != nullptr &&
+                water->pipeline != VK_NULL_HANDLE &&
+                water->pipeline_layout != VK_NULL_HANDLE &&
+                water->vertex_buffer != VK_NULL_HANDLE &&
+                water->index_buffer != VK_NULL_HANDLE &&
+                water->index_count > 0 &&
+                envCubemap->water_descriptor_sets[face] != VK_NULL_HANDLE) {
+                ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, water->pipeline);
+                ops_.cmd_bind_descriptor_sets(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    water->pipeline_layout,
+                    0,
+                    1,
+                    &envCubemap->water_descriptor_sets[face],
+                    0,
+                    nullptr
+                );
+                const VkDeviceSize zeroOffset = 0;
+                ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &water->vertex_buffer, &zeroOffset);
+                ops_.cmd_bind_index_buffer(cmd, water->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                ops_.cmd_push_constants(
+                    cmd,
+                    water->pipeline_layout,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    0,
+                    sizeof(WaterPushConstants),
+                    &water->push_constants
+                );
+                ops_.cmd_draw_indexed(cmd, water->index_count, 1, 0, 0, 0);
+            }
+
+            ops_.cmd_end_rendering(cmd);
+
+            if (envCubemap->mip_levels > 1u && ops_.cmd_blit_image != nullptr) {
+                VkImageMemoryBarrier mip0ToSrc{};
+                mip0ToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                mip0ToSrc.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                mip0ToSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                mip0ToSrc.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                mip0ToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                mip0ToSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                mip0ToSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                mip0ToSrc.image = envCubemap->color_image;
+                mip0ToSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, face, 1};
+                ops_.cmd_pipeline_barrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 0, nullptr, 1, &mip0ToSrc
+                );
+
+                std::int32_t mipWidth = static_cast<std::int32_t>(envCubemap->size);
+                std::int32_t mipHeight = static_cast<std::int32_t>(envCubemap->size);
+                for (std::uint32_t mip = 1; mip < envCubemap->mip_levels; ++mip) {
+                    const std::int32_t nextWidth = std::max(1, mipWidth / 2);
+                    const std::int32_t nextHeight = std::max(1, mipHeight / 2);
+
+                    VkImageMemoryBarrier dstToTransfer{};
+                    dstToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    dstToTransfer.srcAccessMask = 0;
+                    dstToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    dstToTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    dstToTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    dstToTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    dstToTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    dstToTransfer.image = envCubemap->color_image;
+                    dstToTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, face, 1};
+                    ops_.cmd_pipeline_barrier(
+                        cmd,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 0, nullptr, 0, nullptr, 1, &dstToTransfer
+                    );
+
+                    VkImageBlit blit{};
+                    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, face, 1};
+                    blit.srcOffsets[0] = {0, 0, 0};
+                    blit.srcOffsets[1] = {mipWidth, mipHeight, 1};
+                    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, face, 1};
+                    blit.dstOffsets[0] = {0, 0, 0};
+                    blit.dstOffsets[1] = {nextWidth, nextHeight, 1};
+                    ops_.cmd_blit_image(
+                        cmd,
+                        envCubemap->color_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        envCubemap->color_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1, &blit,
+                        VK_FILTER_LINEAR
+                    );
+
+                    VkImageMemoryBarrier prevToRead{};
+                    prevToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    prevToRead.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                    prevToRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    prevToRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    prevToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    prevToRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    prevToRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    prevToRead.image = envCubemap->color_image;
+                    prevToRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1, face, 1};
+
+                    const bool isLastMip = (mip + 1u == envCubemap->mip_levels);
+                    VkImageMemoryBarrier curToNext{};
+                    curToNext.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    curToNext.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    curToNext.dstAccessMask = isLastMip ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+                    curToNext.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    curToNext.newLayout = isLastMip ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    curToNext.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    curToNext.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    curToNext.image = envCubemap->color_image;
+                    curToNext.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, face, 1};
+
+                    std::array<VkImageMemoryBarrier, 2> mipStepBarriers{prevToRead, curToNext};
+                    ops_.cmd_pipeline_barrier(
+                        cmd,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        isLastMip
+                            ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                            : (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+                        0, 0, nullptr, 0, nullptr,
+                        static_cast<std::uint32_t>(mipStepBarriers.size()), mipStepBarriers.data()
+                    );
+
+                    mipWidth = nextWidth;
+                    mipHeight = nextHeight;
+                }
+            } else {
+                VkImageMemoryBarrier cubeToRead{};
+                cubeToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                cubeToRead.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                cubeToRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                cubeToRead.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                cubeToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                cubeToRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                cubeToRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                cubeToRead.image = envCubemap->color_image;
+                cubeToRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, face, 1};
+                ops_.cmd_pipeline_barrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    0, 0, nullptr, 0, nullptr, 1, &cubeToRead
+                );
+            }
+        }
     }
 
     VkImageMemoryBarrier toColorBarrier{};
@@ -636,7 +1069,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         depthAttachment.imageView = depthImageView;
         depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depthAttachment.storeOp = (ssr != nullptr) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         depthAttachment.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
     }
 
@@ -774,6 +1207,161 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
     }
 
+    if (ssr != nullptr &&
+        ssr->color_image != VK_NULL_HANDLE &&
+        ssr->depth_image != VK_NULL_HANDLE &&
+        ssr->vehicle_draw_batch != nullptr &&
+        !ssr->vehicle_draw_batch->commands.empty() &&
+        hasCompleteDepthArg &&
+        ops_.cmd_copy_image != nullptr) {
+        ops_.cmd_end_rendering(cmd);
+
+        auto makeBarrier = [](VkImage img, VkImageAspectFlags aspect,
+                              VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                              VkImageLayout oldLayout, VkImageLayout newLayout) {
+            VkImageMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.srcAccessMask = srcAccess;
+            b.dstAccessMask = dstAccess;
+            b.oldLayout = oldLayout;
+            b.newLayout = newLayout;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = {aspect, 0, 1, 0, 1};
+            return b;
+        };
+
+        std::array<VkImageMemoryBarrier, 4> preCopyBarriers{
+            makeBarrier(images[imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            makeBarrier(ssr->color_image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+            makeBarrier(depthImage, depthAspectMask,
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            makeBarrier(ssr->depth_image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        };
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr,
+            static_cast<std::uint32_t>(preCopyBarriers.size()), preCopyBarriers.data()
+        );
+
+        const VkExtent2D copyExt{
+            std::min(extent.width, ssr->extent.width),
+            std::min(extent.height, ssr->extent.height)
+        };
+        VkImageCopy colorCopy{};
+        colorCopy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        colorCopy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        colorCopy.extent = {copyExt.width, copyExt.height, 1};
+        ops_.cmd_copy_image(
+            cmd,
+            images[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            ssr->color_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1, &colorCopy
+        );
+
+        VkImageCopy depthCopy{};
+        depthCopy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        depthCopy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        depthCopy.extent = {copyExt.width, copyExt.height, 1};
+        ops_.cmd_copy_image(
+            cmd,
+            depthImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            ssr->depth_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1, &depthCopy
+        );
+
+        std::array<VkImageMemoryBarrier, 4> postCopyBarriers{
+            makeBarrier(images[imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+            makeBarrier(ssr->color_image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            makeBarrier(depthImage, depthAspectMask,
+                        VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            makeBarrier(ssr->depth_image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        };
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0, 0, nullptr, 0, nullptr,
+            static_cast<std::uint32_t>(postCopyBarriers.size()), postCopyBarriers.data()
+        );
+
+        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ops_.cmd_begin_rendering(cmd, &renderingInfo);
+
+        const auto* vehBatch = ssr->vehicle_draw_batch;
+        VkPipeline boundVehPipeline = vehBatch->pipeline;
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boundVehPipeline);
+        if (vehBatch->descriptor_set != VK_NULL_HANDLE) {
+            ops_.cmd_bind_descriptor_sets(
+                cmd,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                vehBatch->pipeline_layout,
+                0,
+                1,
+                &vehBatch->descriptor_set,
+                0,
+                nullptr
+            );
+        }
+        VkViewport viewport{};
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = static_cast<float>(extent.width);
+        viewport.height = static_cast<float>(extent.height);
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+        ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
+        VkRect2D scissor{{0, 0}, extent};
+        ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
+
+        const VkDeviceSize zeroOffset = 0;
+        for (const auto& draw : vehBatch->commands) {
+            if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
+                draw.index_count == 0) {
+                continue;
+            }
+            const VkPipeline targetPipeline =
+                (draw.pipeline != VK_NULL_HANDLE) ? draw.pipeline : vehBatch->pipeline;
+            if (targetPipeline != boundVehPipeline) {
+                ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
+                boundVehPipeline = targetPipeline;
+            }
+            ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+            ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+            ops_.cmd_push_constants(
+                cmd,
+                vehBatch->pipeline_layout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(StaticMeshPushConstants),
+                &draw.push_constants
+            );
+            ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+        }
+    }
+
     if (water != nullptr &&
         water->pipeline != VK_NULL_HANDLE &&
         water->pipeline_layout != VK_NULL_HANDLE &&
@@ -818,6 +1406,44 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             &water->push_constants
         );
         ops_.cmd_draw_indexed(cmd, water->index_count, 1, 0, 0, 0);
+    }
+
+    if (hasMudDraw) {
+        ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mud->pipeline);
+
+        if (drawBatch == nullptr || drawBatch->commands.empty()) {
+            VkViewport viewport{};
+            viewport.x = 0.0f;
+            viewport.y = 0.0f;
+            viewport.width = static_cast<float>(extent.width);
+            viewport.height = static_cast<float>(extent.height);
+            viewport.minDepth = 0.0f;
+            viewport.maxDepth = 1.0f;
+            ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
+
+            VkRect2D scissor{{0, 0}, extent};
+            ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
+        }
+
+        const VkBuffer mudVb = mud->frame_vertex_buffers[frameIndex].handle();
+        const VkDeviceSize zeroOffset = 0;
+        ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &mudVb, &zeroOffset);
+
+        ops_.cmd_push_constants(
+            cmd,
+            mud->pipeline_layout,
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            0,
+            sizeof(MudPushConstants),
+            &mud->push_constants
+        );
+        ops_.cmd_draw(
+            cmd,
+            static_cast<std::uint32_t>(mud->vertices.size()),
+            1,
+            0,
+            0
+        );
     }
 
     if (hasSmokeDraw) {

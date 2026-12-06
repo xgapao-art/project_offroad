@@ -19,17 +19,30 @@ struct StaticMeshVertexLayout {
 struct SceneUniforms {
     float view_proj[16]{};
     float light_view_proj[16]{};
+    float camera_pos[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    float view[16]{};
+    float proj[16]{};
+    float inv_proj[16]{};
+    float vehicle_inv_world[16]{};
+    float vehicle_bounds_min[4]{-1.05f, -0.05f, -2.15f, 0.0f};
+    float vehicle_bounds_max[4]{ 1.05f,  2.15f,  2.15f, 0.0f};
+    float wheel_inner_mud[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float wheel_outer_mud[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float wheel_wetness[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float wheel_clean_inner_r[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    float wheel_center_local[4][4]{};
 };
 
-static_assert(sizeof(SceneUniforms) == 128);
+static_assert(sizeof(SceneUniforms) == 560);
 
 struct StaticMeshPushConstants {
     float model[16]{};
     float base_color[4]{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t flags[4]{};
+    float emissive_color[4]{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
-static_assert(sizeof(StaticMeshPushConstants) == 96);
+static_assert(sizeof(StaticMeshPushConstants) == 112);
 
 struct StaticMeshPipelineConfig {
     VkFormat color_format = VK_FORMAT_UNDEFINED;
