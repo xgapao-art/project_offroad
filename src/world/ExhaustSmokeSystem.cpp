@@ -1,4 +1,5 @@
 #include "world/ExhaustSmokeSystem.hpp"
+#include "world/LagoonIceSystem.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +42,14 @@ std::array<float, 3> transformDirColMajor(
     }
     const float inv = 1.0f / len;
     return {x * inv, y * inv, z * inv};
+}
+
+bool isPointUnderIntactIce(const LagoonIceSystem* iceSystem, float x, float z) noexcept {
+    if (iceSystem == nullptr) {
+        return false;
+    }
+    const auto sample = iceSystem->sampleAt(x, z);
+    return sample.in_domain && sample.thickness_m > 0.015f && sample.intact_mask > 0.5f;
 }
 
 } // namespace
@@ -221,6 +230,10 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
             p.pos[2] += p.vel[2] * dt;
 
             if (input.water_enabled) {
+                if (isPointUnderIntactIce(input.ice_system, p.pos[0], p.pos[2])) {
+                    p.active = false;
+                    continue;
+                }
                 if (p.pos[1] >= input.water_level_y) {
                     const float jx = (nextUnitFloat(prng_state_) - 0.5f) * 0.28f;
                     const float jz = (nextUnitFloat(prng_state_) - 0.5f) * 0.28f;
@@ -356,6 +369,12 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
 
     const bool exhaustSubmerged = inWaterDomain &&
         (outletWorldPos[1] < input.water_level_y || spawnWorldPos[1] < input.water_level_y);
+    const bool outletUnderIce = exhaustSubmerged &&
+        isPointUnderIntactIce(input.ice_system, outletWorldPos[0], outletWorldPos[2]);
+    if (outletUnderIce) {
+        emit_accumulator_ = 0.0f;
+        return;
+    }
     float effectiveRate = exhaustSubmerged
         ? (smoothed_rate_ * 1.35f)
         : (smoothed_rate_ * (1.0f + 0.45f * coldFactor * (1.0f - 0.60f * emissionIntensity)));

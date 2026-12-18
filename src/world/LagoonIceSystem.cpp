@@ -136,10 +136,16 @@ void LagoonIceSystem::reset() noexcept {
     }
     chunk_write_idx_ = 0;
     active_chunk_count_ = 0;
+    for (auto& imp : wave_impulses_) {
+        imp = LagoonWaveImpulse{};
+    }
+    wave_write_idx_ = 0;
+    wave_clock_sec_ = 0.0f;
     diagnostics_ = LagoonIceDiagnostics{};
     breaking_this_step_ = false;
     break_indicator_timer_sec_ = 0.0f;
     rebuildGpuBytes();
+    gpu_dirty_ = true;
 }
 
 void LagoonIceSystem::setUniformThickness(float thicknessM) noexcept {
@@ -155,21 +161,139 @@ void LagoonIceSystem::setUniformThickness(float thicknessM) noexcept {
         }
     }
     rebuildGpuBytes();
+    gpu_dirty_ = true;
+}
+
+void LagoonIceSystem::recordWaveImpulse(
+    float worldX,
+    float worldZ,
+    float amplitudeM,
+    float speedMps,
+    float freqRadPerM
+) noexcept {
+    if (!std::isfinite(worldX) || !std::isfinite(worldZ)) {
+        return;
+    }
+    LagoonWaveImpulse& imp = wave_impulses_[wave_write_idx_];
+    wave_write_idx_ = (wave_write_idx_ + 1) % kMaxWaveImpulses;
+    imp.active = true;
+    imp.pos_x = worldX;
+    imp.pos_z = worldZ;
+    imp.spawn_time_sec = wave_clock_sec_;
+    imp.amplitude_m = std::clamp(sanitizeFinite(amplitudeM, 0.032f), 0.002f, 0.12f);
+    imp.speed_mps = std::clamp(sanitizeFinite(speedMps, 1.95f), 0.4f, 6.0f);
+    imp.freq_rad_per_m = std::clamp(sanitizeFinite(freqRadPerM, 3.2f), 0.5f, 10.0f);
+}
+
+float LagoonIceSystem::evalWaveHeightAt(
+    float worldX,
+    float worldZ,
+    float timeSec,
+    const WindState& wind
+) const noexcept {
+    const auto s = sampleAt(worldX, worldZ);
+    if (!s.in_domain || s.water_depth_m <= 0.01f) {
+        return 0.0f;
+    }
+    const float iceCover = std::clamp((s.thickness_m - 0.004f) / (0.025f - 0.004f), 0.0f, 1.0f) * s.intact_mask;
+    const float openWater = std::max(0.0f, 1.0f - iceCover);
+    if (openWater <= 1.0e-3f) {
+        return 0.0f;
+    }
+    const float shoreMask = std::clamp(s.water_depth_m / 0.15f, 0.0f, 1.0f);
+
+    const float wSpeed = std::max(0.0f, sanitizeFinite(wind.effective_speed_mps, 0.0f));
+    const float wAmp = (0.008f + 0.007f * std::min(wSpeed, 4.0f)) * openWater * shoreMask;
+    const float wx = sanitizeFinite(wind.direction_xz[0], 0.84f);
+    const float wz = sanitizeFinite(wind.direction_xz[1], -0.54f);
+    const float p1 = (worldX * wx + worldZ * wz) * 1.45f - timeSec * (2.2f + 0.35f * wSpeed);
+    const float p2 = (worldX * (wx * 0.86f - wz * 0.50f) + worldZ * (wx * 0.50f + wz * 0.86f)) * 2.35f -
+        timeSec * (2.9f + 0.45f * wSpeed);
+    float h = wAmp * (0.65f * std::sin(p1) + 0.35f * std::sin(p2));
+
+    for (const auto& imp : wave_impulses_) {
+        if (!imp.active || imp.amplitude_m <= 1.0e-4f) {
+            continue;
+        }
+        const float age = timeSec - imp.spawn_time_sec;
+        if (age < 0.0f || age > 4.5f) {
+            continue;
+        }
+        const float timeEnv = std::exp(-age * 1.15f);
+        if (timeEnv * imp.amplitude_m <= 5.0e-4f) {
+            continue;
+        }
+        const float frontR = imp.speed_mps * age;
+        const float ringWidth = 1.4f + 0.55f * age;
+        const float maxDist = frontR + 2.8f * ringWidth;
+        const float dx = worldX - imp.pos_x;
+        const float dz = worldZ - imp.pos_z;
+        const float distSq = dx * dx + dz * dz;
+        if (distSq > maxDist * maxDist) {
+            continue;
+        }
+        const float minDist = std::max(0.0f, frontR - 2.8f * ringWidth);
+        if (minDist > 0.0f && distSq < minDist * minDist) {
+            continue;
+        }
+        const float dist = std::sqrt(distSq);
+        const float dr = dist - frontR;
+        const float env = timeEnv * std::exp(-(dr * dr) / (ringWidth * ringWidth));
+        const float phase = dist * imp.freq_rad_per_m - age * imp.speed_mps * imp.freq_rad_per_m;
+        h += imp.amplitude_m * openWater * shoreMask * env * std::sin(phase);
+    }
+    return h;
+}
+
+WaveSurfaceSample LagoonIceSystem::sampleWaveSurface(
+    float worldX,
+    float worldZ,
+    float timeSec,
+    const WindState& wind
+) const noexcept {
+    WaveSurfaceSample out{};
+    if (!std::isfinite(worldX) || !std::isfinite(worldZ) || !std::isfinite(timeSec)) {
+        return out;
+    }
+    constexpr float kEps = 0.08f;
+    out.height_offset_m = evalWaveHeightAt(worldX, worldZ, timeSec, wind);
+    const float hPx = evalWaveHeightAt(worldX + kEps, worldZ, timeSec, wind);
+    const float hMx = evalWaveHeightAt(worldX - kEps, worldZ, timeSec, wind);
+    const float hPz = evalWaveHeightAt(worldX, worldZ + kEps, timeSec, wind);
+    const float hMz = evalWaveHeightAt(worldX, worldZ - kEps, timeSec, wind);
+    out.grad_x = (hPx - hMx) / (2.0f * kEps);
+    out.grad_z = (hPz - hMz) / (2.0f * kEps);
+    return out;
 }
 
 void LagoonIceSystem::update(float airTemperatureC, float deltaSeconds) noexcept {
+    update(airTemperatureC, deltaSeconds, WindState{}, -1.0f);
+}
+
+void LagoonIceSystem::update(
+    float airTemperatureC,
+    float deltaSeconds,
+    const WindState& wind,
+    float waveTimeSec
+) noexcept {
     const float cleanDt = sanitizeFinite(deltaSeconds, 0.0f);
     if (cleanDt <= 0.0f) {
         return;
     }
     const float dt = std::min(cleanDt, std::max(1.0e-4f, config_.max_delta_seconds));
     const float tempC = sanitizeFinite(airTemperatureC, 10.0f);
+    if (std::isfinite(waveTimeSec) && waveTimeSec >= 0.0f) {
+        wave_clock_sec_ = waveTimeSec;
+    } else {
+        wave_clock_sec_ += dt;
+    }
 
     bool gridChanged = false;
     float maxH = 0.0f;
 
     if (tempC < 0.0f) {
         const float subZero = -tempC;
+        const float eqThick = targetThicknessForTemperature(tempC);
         const float kFreeze = std::max(0.0f, config_.stefan_k_freeze);
         const float hMin = std::max(0.005f, config_.stefan_min_thickness_m);
         const float healRate = 0.22f * std::clamp(subZero / 20.0f, 0.25f, 2.0f);
@@ -183,13 +307,30 @@ void LagoonIceSystem::update(float airTemperatureC, float deltaSeconds) noexcept
                 refreeze_delay_sec_[i] = std::max(0.0f, refreeze_delay_sec_[i] - dt);
                 continue;
             }
-            const float maxLocal = std::min(config_.max_thickness_m, depth);
+            const float targetLocal = std::min(eqThick, depth);
             float h = thickness_m_[i];
-            if (h < maxLocal) {
-                const float dh = (kFreeze * subZero / std::max(h, hMin)) * dt;
-                h = std::min(maxLocal, h + dh);
-                thickness_m_[i] = h;
-                gridChanged = true;
+            if (h < targetLocal) {
+                const float gapRatio = std::clamp((targetLocal - h) / std::max(0.005f, targetLocal), 0.0f, 1.0f);
+                const float taper = 0.25f + 0.75f * gapRatio;
+                const float dh = (kFreeze * subZero / std::max(h, hMin)) * taper * dt;
+                const float nextH = std::min(targetLocal, h + dh);
+                if (nextH != h) {
+                    thickness_m_[i] = nextH;
+                    h = nextH;
+                    gridChanged = true;
+                }
+            } else if (h > targetLocal) {
+                const float thinStep = ((h - targetLocal) * 0.06f + 0.0015f) * dt;
+                const float nextH = std::max(targetLocal, h - thinStep);
+                if (nextH != h) {
+                    thickness_m_[i] = nextH;
+                    h = nextH;
+                    if (h <= 0.0005f) {
+                        thickness_m_[i] = 0.0f;
+                        intact_mask_[i] = 0.0f;
+                    }
+                    gridChanged = true;
+                }
             }
             if (h > 0.002f && intact_mask_[i] < 1.0f) {
                 intact_mask_[i] = std::min(1.0f, intact_mask_[i] + healRate * dt);
@@ -230,9 +371,14 @@ void LagoonIceSystem::update(float airTemperatureC, float deltaSeconds) noexcept
         break_indicator_timer_sec_ = std::max(0.0f, break_indicator_timer_sec_ - dt);
     }
 
-    // Advance broken ice slab chunks bobbing/melting in fractured open-water wakes
+    // Advance broken ice slab chunks bobbing, pitching/rolling, and drifting with water waves
     std::size_t liveChunks = 0;
     const float meltMult = (tempC > 0.0f) ? (1.0f + tempC * 0.14f) : 0.45f;
+    const float windDirX = sanitizeFinite(wind.direction_xz[0], 0.84f);
+    const float windDirZ = sanitizeFinite(wind.direction_xz[1], -0.54f);
+    const float windSpeed = std::max(0.0f, sanitizeFinite(wind.effective_speed_mps, 0.0f));
+    constexpr float kMaxTiltRad = 0.34906585f; // +/- 20 deg
+
     for (auto& c : chunks_) {
         if (!c.active) {
             continue;
@@ -243,26 +389,76 @@ void LagoonIceSystem::update(float airTemperatureC, float deltaSeconds) noexcept
             continue;
         }
         const auto cellSample = sampleAt(c.pos[0], c.pos[2]);
-        if (!cellSample.in_domain || cellSample.intact_mask >= 0.5f) {
-            // Despawn/sink chunks if pushed onto dry ground or refrozen solid ice
+        if (!cellSample.in_domain || cellSample.intact_mask >= 0.92f) {
+            // Despawn chunks if pushed onto dry ground or fully refrozen into the solid ice sheet
             c.active = false;
             continue;
         }
-        const float drag = std::exp(-2.8f * dt);
-        c.vel[0] *= drag;
-        c.vel[2] *= drag;
-        const float targetY = config_.water_level_y - 0.015f + 0.012f * std::sin(c.age_sec * 4.2f + c.rotation_rad[1]);
-        c.vel[1] = (c.vel[1] + (targetY - c.pos[1]) * 14.0f * dt) * std::exp(-4.5f * dt);
 
-        c.pos[0] += c.vel[0] * dt;
-        c.pos[1] += c.vel[1] * dt;
-        c.pos[2] += c.vel[2] * dt;
-        c.rotation_rad[0] = std::clamp(c.rotation_rad[0] + c.angular_vel_rad_s[0] * dt, -0.20f, 0.20f);
-        c.rotation_rad[1] += c.angular_vel_rad_s[1] * dt;
-        c.rotation_rad[2] = std::clamp(c.rotation_rad[2] + c.angular_vel_rad_s[2] * dt, -0.20f, 0.20f);
-        for (int a = 0; a < 3; ++a) {
-            c.angular_vel_rad_s[a] *= std::exp(-2.4f * dt);
+        // Smoothly damp bobbing, tilt, and drift to zero as wake cell refreezes (intact_mask -> 1.0)
+        const float mobility = std::clamp(1.0f - cellSample.intact_mask, 0.0f, 1.0f);
+        if (mobility > 0.001f) {
+            const WaveSurfaceSample wave = sampleWaveSurface(c.pos[0], c.pos[2], wave_clock_sec_, wind);
+
+            const float draft = std::clamp(c.base_scale[1] * 0.35f, 0.01f, 0.04f);
+            const float targetY = config_.water_level_y - draft + wave.height_offset_m * mobility;
+            const float area = std::max(0.15f, c.base_scale[0] * c.base_scale[2]);
+            const float inertiaScale = std::clamp(0.40f / area, 0.65f, 1.35f);
+            c.vel[1] += (targetY - c.pos[1]) * (28.0f * inertiaScale) * dt;
+            c.vel[1] *= std::exp(-6.5f * dt);
+            c.pos[1] += c.vel[1] * dt;
+
+            // Gentle horizontal drift from wind + wave slope, staying inside broken open-water wake
+            const float windDriftX = windDirX * windSpeed * 0.09f * mobility;
+            const float windDriftZ = windDirZ * windSpeed * 0.09f * mobility;
+            const float slopePushX = -wave.grad_x * 0.65f * mobility;
+            const float slopePushZ = -wave.grad_z * 0.65f * mobility;
+            const float drag = std::exp(-2.6f * dt);
+            c.vel[0] = (c.vel[0] * drag + (windDriftX + slopePushX) * (1.0f - drag)) * mobility;
+            c.vel[2] = (c.vel[2] * drag + (windDriftZ + slopePushZ) * (1.0f - drag)) * mobility;
+
+            const float candX = c.pos[0] + c.vel[0] * dt;
+            const float candZ = c.pos[2] + c.vel[2] * dt;
+            const auto nextSample = sampleAt(candX, candZ);
+            if (nextSample.in_domain && nextSample.water_depth_m > 0.02f && nextSample.intact_mask < 0.55f) {
+                c.pos[0] = candX;
+                c.pos[2] = candZ;
+            } else {
+                c.vel[0] *= -0.25f;
+                c.vel[2] *= -0.25f;
+            }
+
+            // Align pitch/roll smoothly to local wave surface normal (buildTrs uses R = Ry * Rx * Rz)
+            const float yaw = c.rotation_rad[1];
+            const float cy = std::cos(yaw);
+            const float sy = std::sin(yaw);
+            const float slopeX = wave.grad_x * mobility;
+            const float slopeZ = wave.grad_z * mobility;
+            const float localSlopeX = slopeX * cy - slopeZ * sy;
+            const float localSlopeZ = slopeX * sy + slopeZ * cy;
+            const float targetPitch = std::clamp(-std::atan(localSlopeZ), -kMaxTiltRad, kMaxTiltRad);
+            const float targetRoll = std::clamp(std::atan(localSlopeX), -kMaxTiltRad, kMaxTiltRad);
+            const float tiltAlpha = 1.0f - std::exp(-dt * 7.5f * mobility);
+
+            c.rotation_rad[0] = std::clamp(
+                c.rotation_rad[0] + (targetPitch - c.rotation_rad[0]) * tiltAlpha + c.angular_vel_rad_s[0] * mobility * dt,
+                -kMaxTiltRad,
+                kMaxTiltRad
+            );
+            c.rotation_rad[2] = std::clamp(
+                c.rotation_rad[2] + (targetRoll - c.rotation_rad[2]) * tiltAlpha + c.angular_vel_rad_s[2] * mobility * dt,
+                -kMaxTiltRad,
+                kMaxTiltRad
+            );
+            c.rotation_rad[1] += (c.angular_vel_rad_s[1] + (wave.grad_x - wave.grad_z) * 0.35f) * mobility * dt;
+            for (int a = 0; a < 3; ++a) {
+                c.angular_vel_rad_s[a] *= std::exp(-2.4f * dt);
+            }
+        } else {
+            c.vel = {0.0f, 0.0f, 0.0f};
+            c.angular_vel_rad_s = {0.0f, 0.0f, 0.0f};
         }
+
         const float lifeNorm = std::clamp(c.age_sec / std::max(0.1f, c.max_lifetime_sec), 0.0f, 1.0f);
         c.current_scale_factor = std::max(0.0f, 1.0f - lifeNorm * lifeNorm);
         ++liveChunks;
@@ -270,8 +466,23 @@ void LagoonIceSystem::update(float airTemperatureC, float deltaSeconds) noexcept
     active_chunk_count_ = liveChunks;
 
     if (gridChanged) {
+        grid_dirty_ = true;
+        gpu_dirty_ = true;
+    }
+    if (grid_dirty_) {
         rebuildGpuBytes();
     }
+}
+
+float LagoonIceSystem::targetThicknessForTemperature(float airTemperatureC) const noexcept {
+    const float tempC = sanitizeFinite(airTemperatureC, 10.0f);
+    if (tempC >= 0.0f) {
+        return 0.0f;
+    }
+    const float subZero = -tempC;
+    const float rate = std::max(0.0f, sanitizeFinite(config_.equilibrium_m_per_deg_c, 0.017f));
+    const float maxThick = std::max(0.0f, sanitizeFinite(config_.max_thickness_m, 0.25f));
+    return std::min(maxThick, subZero * rate);
 }
 
 IceSample LagoonIceSystem::sampleAt(float worldX, float worldZ) const noexcept {
@@ -371,9 +582,47 @@ bool LagoonIceSystem::fractureDisc(
     if (anyBroken) {
         breaking_this_step_ = true;
         break_indicator_timer_sec_ = 0.45f;
-        rebuildGpuBytes();
+        const float amp = std::clamp(0.022f + 0.004f * std::abs(vehicleSpeedMps), 0.022f, 0.065f);
+        recordWaveImpulse(worldX, worldZ, amp, 1.95f, 3.2f);
+        std::size_t live = 0;
+        for (const auto& c : chunks_) {
+            if (c.active) ++live;
+        }
+        active_chunk_count_ = live;
+        grid_dirty_ = true;
+        gpu_dirty_ = true;
     }
     return anyBroken;
+}
+
+void LagoonIceSystem::disturbWake(float worldX, float worldZ, float radiusM, float minDelaySec) noexcept {
+    if (radiusM <= 0.0f || minDelaySec <= 0.0f || refreeze_delay_sec_.empty() ||
+        config_.world_size_x <= 0.0f || config_.world_size_z <= 0.0f) {
+        return;
+    }
+    const float cellW = config_.world_size_x / static_cast<float>(config_.resolution);
+    const float cellD = config_.world_size_z / static_cast<float>(config_.resolution);
+    const int res = static_cast<int>(config_.resolution);
+    const int minX = std::clamp(static_cast<int>(std::floor((worldX - radiusM - config_.world_min_x) / cellW)), 0, res - 1);
+    const int maxX = std::clamp(static_cast<int>(std::floor((worldX + radiusM - config_.world_min_x) / cellW)), 0, res - 1);
+    const int minZ = std::clamp(static_cast<int>(std::floor((worldZ - radiusM - config_.world_min_z) / cellD)), 0, res - 1);
+    const int maxZ = std::clamp(static_cast<int>(std::floor((worldZ + radiusM - config_.world_min_z) / cellD)), 0, res - 1);
+    const float rSq = radiusM * radiusM;
+    for (int iz = minZ; iz <= maxZ; ++iz) {
+        const float cz = config_.world_min_z + (static_cast<float>(iz) + 0.5f) * cellD;
+        for (int ix = minX; ix <= maxX; ++ix) {
+            const float cx = config_.world_min_x + (static_cast<float>(ix) + 0.5f) * cellW;
+            const float dx = cx - worldX;
+            const float dz = cz - worldZ;
+            if (dx * dx + dz * dz > rSq) {
+                continue;
+            }
+            const std::size_t idx = static_cast<std::size_t>(iz) * static_cast<std::size_t>(res) + static_cast<std::size_t>(ix);
+            if (intact_mask_[idx] < 0.65f) {
+                refreeze_delay_sec_[idx] = std::max(refreeze_delay_sec_[idx], minDelaySec);
+            }
+        }
+    }
 }
 
 void LagoonIceSystem::spawnChunk(
@@ -448,7 +697,7 @@ void LagoonIceSystem::updateDiagnostics(float vehicleX, float vehicleZ, float lo
     }
 }
 
-void LagoonIceSystem::rebuildGpuBytes() noexcept {
+void LagoonIceSystem::rebuildGpuBytes() const noexcept {
     const float invMax = 1.0f / std::max(0.01f, config_.max_thickness_m);
     for (std::size_t i = 0; i < thickness_m_.size(); ++i) {
         const float hNorm = std::clamp(thickness_m_[i] * invMax, 0.0f, 1.0f);
@@ -456,14 +705,19 @@ void LagoonIceSystem::rebuildGpuBytes() noexcept {
         gpu_bytes_[i * 2u + 0u] = static_cast<std::uint8_t>(std::lround(hNorm * 255.0f));
         gpu_bytes_[i * 2u + 1u] = static_cast<std::uint8_t>(std::lround(mNorm * 255.0f));
     }
-    gpu_dirty_ = true;
+    grid_dirty_ = false;
 }
 
 const LagoonIceConfig& LagoonIceSystem::config() const noexcept { return config_; }
 const LagoonIceDiagnostics& LagoonIceSystem::diagnostics() const noexcept { return diagnostics_; }
 const std::array<IceChunk, LagoonIceSystem::kMaxChunks>& LagoonIceSystem::chunks() const noexcept { return chunks_; }
 std::size_t LagoonIceSystem::activeChunkCount() const noexcept { return active_chunk_count_; }
-const std::vector<std::uint8_t>& LagoonIceSystem::gpuBytes() const noexcept { return gpu_bytes_; }
+const std::vector<std::uint8_t>& LagoonIceSystem::gpuBytes() const noexcept {
+    if (grid_dirty_) {
+        rebuildGpuBytes();
+    }
+    return gpu_bytes_;
+}
 bool LagoonIceSystem::gpuDirty() const noexcept { return gpu_dirty_; }
 void LagoonIceSystem::clearGpuDirty() noexcept { gpu_dirty_ = false; }
 

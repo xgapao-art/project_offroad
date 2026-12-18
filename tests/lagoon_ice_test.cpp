@@ -246,6 +246,254 @@ int main() {
     const float freedDisp = std::hypot(freedPos[0] - frozenInPos[0], freedPos[2] - frozenInPos[2]);
     assert(freedDisp > 0.30f);
 
+    // 6. Temperature-dependent equilibrium cap:
+    //    - Holding -1.9 C for 120 s caps thickness at ~3.2 cm (< 4.0 cm) and never becomes load-bearing.
+    //    - Holding -30.0 C reaches max_thickness_m (0.25 m, load-bearing for 1900 kg).
+    //    - Warming from -30.0 C to -1.9 C thins existing ice back down toward ~3.2 cm.
+    LagoonIceSystem iceEq;
+    iceEq.configure(lagoon, &(*terrain));
+    assert(iceEq.targetThicknessForTemperature(5.0f) == 0.0f);
+    assert(iceEq.targetThicknessForTemperature(0.0f) == 0.0f);
+    assert(std::abs(iceEq.targetThicknessForTemperature(-1.9f) - 0.0323f) < 1.0e-4f);
+    assert(std::abs(iceEq.targetThicknessForTemperature(-30.0f) - iceEq.config().max_thickness_m) < 1.0e-4f);
+
+    for (int i = 0; i < 1200; ++i) { // 120 s at -1.9 C
+        iceEq.update(-1.9f, 0.1f);
+    }
+    const float mildEqH = iceEq.sampleAt(deepX, deepZ).thickness_m;
+    assert(mildEqH > 0.025f && mildEqH < 0.040f);
+    assert(!iceEq.sampleAt(deepX, deepZ).supportsLoadKg(1900.0f));
+    iceEq.clearGpuDirty();
+    iceEq.update(-1.9f, 0.1f);
+    assert(!iceEq.gpuDirty());
+
+    for (int i = 0; i < 400; ++i) { // 40 s at -30 C reaches max_thickness_m (0.25 m)
+        iceEq.update(-30.0f, 0.1f);
+    }
+    const float deepEqH = iceEq.sampleAt(deepX, deepZ).thickness_m;
+    assert(std::abs(deepEqH - iceEq.config().max_thickness_m) < 1.0e-3f);
+    assert(iceEq.sampleAt(deepX, deepZ).supportsLoadKg(1900.0f));
+
+    for (int i = 0; i < 600; ++i) { // 60 s warming at -1.9 C thins back down toward ~3.2 cm
+        iceEq.update(-1.9f, 0.1f);
+    }
+    const float warmedEqH = iceEq.sampleAt(deepX, deepZ).thickness_m;
+    assert(warmedEqH > 0.025f && warmedEqH < 0.040f);
+    assert(!iceEq.sampleAt(deepX, deepZ).supportsLoadKg(1900.0f));
+
+    // 7. Floating IceChunk slabs bob vertically, pitch/roll with waves, drift gently,
+    //    damp smoothly as the wake refreezes, and melt away above 0 C.
+    LagoonIceSystem iceWave;
+    iceWave.configure(lagoon, &(*terrain));
+    iceWave.setUniformThickness(0.05f);
+    assert(iceWave.fractureDisc(deepX, deepZ, 1.4f, 0.0f, -1.0f, 3.0f, 1900.0f));
+    assert(iceWave.activeChunkCount() > 0);
+    iceWave.recordWaveImpulse(deepX, deepZ, 0.045f, 1.95f, 3.2f);
+
+    WindState waveWind{};
+    waveWind.direction_xz = {0.84f, -0.54f};
+    waveWind.effective_speed_mps = 3.0f;
+
+    float minChunkY = 100.0f;
+    float maxChunkY = -100.0f;
+    float minPitch = 100.0f;
+    float maxPitch = -100.0f;
+    for (int i = 0; i < 120; ++i) {
+        iceWave.update(0.0f, 1.0f / 60.0f, waveWind);
+        for (const auto& c : iceWave.chunks()) {
+            if (!c.active) continue;
+            minChunkY = std::min(minChunkY, c.pos[1]);
+            maxChunkY = std::max(maxChunkY, c.pos[1]);
+            minPitch = std::min(minPitch, c.rotation_rad[0]);
+            maxPitch = std::max(maxPitch, c.rotation_rad[0]);
+            const auto cs = iceWave.sampleAt(c.pos[0], c.pos[2]);
+            assert(cs.in_domain);
+            assert(c.pos[1] >= lagoon.water_level_y - 0.15f && c.pos[1] <= lagoon.water_level_y + 0.15f);
+        }
+    }
+    assert((maxChunkY - minChunkY) > 0.005f);
+    assert((maxPitch - minPitch) > 0.01f);
+
+    // Refreeze wake at -25 C: as intact_mask rises toward 1.0, chunk vertical velocity damps down
+    float maxEarlyVy = 0.0f;
+    float maxLateVy = 0.0f;
+    for (int i = 0; i < 60; ++i) {
+        iceWave.update(-25.0f, 0.1f, waveWind);
+        for (const auto& c : iceWave.chunks()) {
+            if (!c.active) continue;
+            const auto cs = iceWave.sampleAt(c.pos[0], c.pos[2]);
+            if (cs.intact_mask < 0.3f) {
+                maxEarlyVy = std::max(maxEarlyVy, std::abs(c.vel[1]));
+            } else if (cs.intact_mask > 0.70f) {
+                maxLateVy = std::max(maxLateVy, std::abs(c.vel[1]));
+            }
+        }
+    }
+    assert(maxLateVy <= maxEarlyVy + 1.0e-3f);
+
+    // Above 0 C chunks still melt away completely
+    LagoonIceSystem iceMeltChunks;
+    iceMeltChunks.configure(lagoon, &(*terrain));
+    iceMeltChunks.setUniformThickness(0.05f);
+    assert(iceMeltChunks.fractureDisc(deepX, deepZ, 1.4f, 0.0f, -1.0f, 3.0f, 1900.0f));
+    assert(iceMeltChunks.activeChunkCount() > 0);
+    for (int i = 0; i < 120; ++i) {
+        iceMeltChunks.update(20.0f, 0.1f, waveWind);
+    }
+    assert(iceMeltChunks.activeChunkCount() == 0);
+
+    // 8. Regression: rear wheels frozen in lagoon ice while front wheels sit on dry land
+    //    must NOT lock front steering.
+    float shoreX = lagoon.center_x;
+    float shoreZ = lagoon.center_z;
+    bool foundShore = false;
+    for (int i = 0; i < 400; ++i) {
+        const float z = lagoon.center_z - static_cast<float>(i) * 0.1f;
+        const float frontH = terrain->sampleHeight(shoreX, z - 1.18f);
+        const float rearH = terrain->sampleHeight(shoreX, z + 1.18f);
+        if (frontH > lagoon.water_level_y + 0.15f && rearH < lagoon.water_level_y - 0.10f) {
+            shoreZ = z;
+            foundShore = true;
+            break;
+        }
+    }
+    assert(foundShore);
+
+    iceCold.reset();
+    world->setHandBrakeTarget(1.0f);
+    world->setDriveTarget(0.0f);
+    world->setSteeringTarget(0.0f);
+    vCfg.chassis.initial_position = {shoreX, terrain->sampleHeight(shoreX, shoreZ) + 0.15f, shoreZ};
+    assert(world->createSuspendedVehicle(vCfg, err));
+    world->setPaused(false);
+    world->setLagoonIceSystem(&iceCold);
+    for (int i = 0; i < 60; ++i) {
+        iceCold.update(10.0f, 1.0f / 60.0f);
+        assert(world->stepFixed(1.0f / 60.0f));
+    }
+    for (int i = 0; i < 140; ++i) {
+        iceCold.update(-30.0f, 0.1f);
+        assert(world->stepFixed(1.0f / 60.0f));
+    }
+    const auto rearFrozenVt = world->vehicleTelemetry();
+    assert(!rearFrozenVt.wheels[0].frozen_in_ice);
+    assert(!rearFrozenVt.wheels[1].frozen_in_ice);
+    assert(rearFrozenVt.wheels[2].frozen_in_ice);
+    assert(rearFrozenVt.wheels[3].frozen_in_ice);
+
+    world->setSteeringTarget(1.0f);
+    for (int i = 0; i < 60; ++i) {
+        assert(world->stepFixed(1.0f / 60.0f));
+    }
+    const auto steerFreeVt = world->vehicleTelemetry();
+    assert(std::abs(steerFreeVt.wheels[0].steer_angle_deg) > 5.0f);
+    assert(std::abs(steerFreeVt.wheels[1].steer_angle_deg) > 5.0f);
+
+    // 9. Smooth deceleration: moving vehicle (~11 km/h) entering freezing lagoon water
+    //    decelerates gradually over multiple steps (no single-frame >50% velocity drop)
+    //    before settling and locking its submerged wheels.
+    float southShoreZ = lagoon.center_z;
+    bool foundSouthShore = false;
+    for (int i = 0; i < 400; ++i) {
+        const float z = lagoon.center_z + static_cast<float>(i) * 0.1f;
+        if (terrain->sampleHeight(shoreX, z) > lagoon.water_level_y + 0.05f) {
+            southShoreZ = z;
+            foundSouthShore = true;
+            break;
+        }
+    }
+    assert(foundSouthShore);
+
+    iceCold.reset();
+    const float entryZ = southShoreZ + 4.5f;
+    vCfg.chassis.initial_position = {shoreX, terrain->sampleHeight(shoreX, entryZ) + 0.65f, entryZ};
+    assert(world->createSuspendedVehicle(vCfg, err));
+    world->setPaused(false);
+    world->setLagoonIceSystem(&iceCold);
+    world->setHandBrakeTarget(0.0f);
+    world->setSteeringTarget(0.0f);
+    world->setDriveTarget(1.0f);
+    float prevSpeed = 0.0f;
+    for (int i = 0; i < 300; ++i) {
+        iceCold.update(10.0f, 1.0f / 60.0f);
+        assert(world->stepFixed(1.0f / 60.0f));
+        const auto v = world->chassisLinearVelocity();
+        prevSpeed = std::hypot(v[0], v[2]);
+        if (world->chassisPosition()[2] < southShoreZ - 2.0f && prevSpeed > 2.5f) {
+            break;
+        }
+    }
+    assert(world->chassisPosition()[2] < southShoreZ - 1.5f);
+    assert(prevSpeed > 2.5f);
+
+    world->setDriveTarget(0.0f);
+    int stepsAboveHalfMps = 0;
+    bool settledAndLocked = false;
+    for (int i = 0; i < 360; ++i) {
+        iceCold.update(-30.0f, 0.05f);
+        assert(world->stepFixed(1.0f / 60.0f));
+        const auto v = world->chassisLinearVelocity();
+        const float curSpeed = std::hypot(v[0], v[2]);
+        if (prevSpeed > 0.60f) {
+            assert(curSpeed >= prevSpeed * 0.50f);
+        }
+        if (curSpeed > 0.50f) {
+            ++stepsAboveHalfMps;
+        }
+        const auto vtNow = world->vehicleTelemetry();
+        if (curSpeed < 0.05f && vtNow.wheels[0].frozen_in_ice && vtNow.wheels[1].frozen_in_ice &&
+            vtNow.wheels[2].frozen_in_ice && vtNow.wheels[3].frozen_in_ice) {
+            settledAndLocked = true;
+            break;
+        }
+        prevSpeed = curSpeed;
+    }
+    assert(stepsAboveHalfMps >= 15);
+    assert(settledAndLocked);
+
+    // 10. Regression: moving submerged vehicle at -6 C keeps fracturing intact thin ice
+    //     ahead of its front bumper and hull rather than clipping through unbroken white ice.
+    iceCold.reset();
+    for (int i = 0; i < 600; ++i) {
+        iceCold.update(-6.0f, 0.1f);
+    }
+    const float testMidZ = southShoreZ - 5.0f;
+    const auto preBreakSample = iceCold.sampleAt(shoreX, testMidZ);
+    assert(preBreakSample.in_domain);
+    assert(preBreakSample.thickness_m > 0.05f);
+    assert(preBreakSample.intact_mask > 0.95f);
+    assert(!preBreakSample.supportsLoadKg(1900.0f));
+
+    vCfg.chassis.initial_position = {shoreX, terrain->sampleHeight(shoreX, entryZ) + 0.65f, entryZ};
+    assert(world->createSuspendedVehicle(vCfg, err));
+    world->setPaused(false);
+    world->setLagoonIceSystem(&iceCold);
+    world->setHandBrakeTarget(0.0f);
+    world->setSteeringTarget(0.0f);
+    world->setDriveTarget(1.0f);
+
+    bool movedDeepIntoSubmergedIce = false;
+    for (int i = 0; i < 360; ++i) {
+        iceCold.update(-6.0f, 1.0f / 60.0f);
+        assert(world->stepFixed(1.0f / 60.0f));
+        const auto pos = world->chassisPosition();
+        const auto vel = world->chassisLinearVelocity();
+        const float spd = std::hypot(vel[0], vel[2]);
+        if (pos[2] < southShoreZ - 6.0f && spd > 0.5f) {
+            movedDeepIntoSubmergedIce = true;
+            break;
+        }
+    }
+    assert(movedDeepIntoSubmergedIce);
+    const auto movingFinalPos = world->chassisPosition();
+    const auto hullIce = iceCold.sampleAt(movingFinalPos[0], movingFinalPos[2]);
+    const auto bumperIce = iceCold.sampleAt(movingFinalPos[0], movingFinalPos[2] - 1.95f);
+    const auto midChannelIce = iceCold.sampleAt(shoreX, 0.5f * (southShoreZ + movingFinalPos[2]));
+    assert(hullIce.in_domain && hullIce.intact_mask == 0.0f);
+    assert(bumperIce.in_domain && bumperIce.intact_mask == 0.0f);
+    assert(midChannelIce.in_domain && midChannelIce.intact_mask == 0.0f);
+    assert(iceCold.activeChunkCount() > 0);
+
     // Reset clears all ice state
     iceCold.reset();
     assert(iceCold.sampleAt(deepX, deepZ).thickness_m == 0.0f);

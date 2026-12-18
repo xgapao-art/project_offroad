@@ -5,6 +5,7 @@
 #include "renderer/VulkanMeshPipeline.hpp"
 #include "renderer/VulkanMudPipeline.hpp"
 #include "renderer/VulkanOverlayPipeline.hpp"
+#include "renderer/VulkanPrecipitationPipeline.hpp"
 #include "renderer/VulkanShadowPipeline.hpp"
 #include "renderer/VulkanSmokePipeline.hpp"
 #include "renderer/VulkanWaterPipeline.hpp"
@@ -38,6 +39,7 @@ struct StaticMeshDrawCommand {
     VkPipeline pipeline = VK_NULL_HANDLE;
     ShadowPushConstants shadow_push_constants{};
     VkPipeline shadow_pipeline = VK_NULL_HANDLE;
+    bool skip_cubemap = false;
 };
 
 struct StaticMeshDrawBatch {
@@ -76,6 +78,14 @@ struct MudDrawData {
     std::span<VulkanBuffer> frame_vertex_buffers;
     std::span<const MudVertex> vertices;
     MudPushConstants push_constants{};
+};
+
+struct PrecipitationDrawData {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    std::span<VulkanBuffer> frame_vertex_buffers;
+    std::span<const PrecipitationVertex> vertices;
+    PrecipitationPushConstants push_constants{};
 };
 
 struct SsrSceneCopyData {
@@ -367,7 +377,8 @@ public:
         const SsrSceneCopyData* ssr = nullptr,
         const EnvCubemapPassData* envCubemap = nullptr,
         const VehicleWetnessUploadData* vehicleWetness = nullptr,
-        const VehicleWetnessUploadData* lagoonIce = nullptr
+        const VehicleWetnessUploadData* lagoonIce = nullptr,
+        const PrecipitationDrawData* precipitation = nullptr
     );
 
     [[nodiscard]]
@@ -408,7 +419,8 @@ public:
         const SsrSceneCopyData* ssr = nullptr,
         const EnvCubemapPassData* envCubemap = nullptr,
         const VehicleWetnessUploadData* vehicleWetness = nullptr,
-        const VehicleWetnessUploadData* lagoonIce = nullptr
+        const VehicleWetnessUploadData* lagoonIce = nullptr,
+        const PrecipitationDrawData* precipitation = nullptr
     );
 
     [[nodiscard]]

@@ -425,6 +425,7 @@ struct PhysicsWorld::Impl {
     std::array<bool, 4> wheel_on_ice{false, false, false, false};
     std::array<bool, 4> wheel_submerged{false, false, false, false};
     std::array<bool, 4> wheel_frozen{false, false, false, false};
+    std::array<float, 4> wheel_ice_entrapment{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_base_max_steer_rad{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_locked_steer_rad{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_locked_angle_rad{0.0f, 0.0f, 0.0f, 0.0f};
@@ -450,6 +451,7 @@ struct PhysicsWorld::Impl {
         wheel_on_ice.fill(false);
         wheel_submerged.fill(false);
         wheel_frozen.fill(false);
+        wheel_ice_entrapment.fill(0.0f);
         wheel_locked_steer_rad.fill(0.0f);
         wheel_locked_angle_rad.fill(0.0f);
         chassis_submerged = false;
@@ -1101,6 +1103,7 @@ bool PhysicsWorld::createSuspendedVehicle(
         impl_->wheel_base_max_steer_rad[i] = JPH::DegreesToRadians(config.wheels[i].max_steer_angle_deg);
     }
     impl_->wheel_frozen.fill(false);
+    impl_->wheel_ice_entrapment.fill(0.0f);
     impl_->wheel_locked_steer_rad.fill(0.0f);
     impl_->wheel_locked_angle_rad.fill(0.0f);
     impl_->has_started_simulation = false;
@@ -1253,9 +1256,10 @@ bool PhysicsWorld::stepFixed(float dt) {
         const float current = impl_->current_steering_input;
         const float target = impl_->target_steering_input;
         const bool frontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
+        const float frontIceEntrapment = std::max(impl_->wheel_ice_entrapment[0], impl_->wheel_ice_entrapment[1]);
         const float steerMobility = frontLocked
             ? 0.0f
-            : std::clamp(1.0f - impl_->ice_entrapment, 0.0f, 1.0f);
+            : std::clamp(1.0f - frontIceEntrapment, 0.0f, 1.0f);
         float next = current;
         if (steerMobility <= 0.0f) {
             next = current;
@@ -1834,18 +1838,25 @@ bool PhysicsWorld::stepFixed(float dt) {
                 if (wasOnIce) {
                     brokeAnyIceThisStep = true;
                 }
-                if (currentlySubmerged) {
-                    // Already submerged in water: allow surrounding ice to freeze around the wheel without auto-fracturing
-                    if (iceSample.intact_mask > 0.20f) {
-                        wheelIceThickM[wi] = iceSample.thickness_m;
-                    }
-                } else if (iceSample.in_domain && iceSample.intact_mask > 0.25f &&
-                    iceSample.thickness_m > 0.004f && (wasOnIce || wy <= iceSurfaceY + 0.25f)) {
+                const bool movingIntoIce = currentlySubmerged && groundSpeed > 0.35f;
+                if ((!currentlySubmerged || movingIntoIce) &&
+                    iceSample.in_domain &&
+                    (movingIntoIce || (iceSample.intact_mask > 0.25f && iceSample.thickness_m > 0.004f &&
+                        (wasOnIce || wy <= iceSurfaceY + 0.25f)))) {
                     if (impl_->ice_system->fractureDisc(
                             wx, wz, 0.90f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
                         impl_->has_pending_ice_break = true;
                         impl_->pending_ice_break_xz = {wx, wz};
                         brokeAnyIceThisStep = true;
+                    }
+                }
+                if (currentlySubmerged) {
+                    // Record any remaining unbroken ice around the submerged wheel (stationary freeze-in or load-bearing edge)
+                    const auto postWheelSample = movingIntoIce
+                        ? impl_->ice_system->sampleAt(wx, wz)
+                        : iceSample;
+                    if (postWheelSample.intact_mask > 0.20f) {
+                        wheelIceThickM[wi] = postWheelSample.thickness_m;
                     }
                 }
             }
@@ -1858,10 +1869,10 @@ bool PhysicsWorld::stepFixed(float dt) {
             (centerSample.water_depth_m > 0.01f) && (static_cast<float>(rootPos.GetY()) + 0.30f < iceSurfaceY - 0.02f);
         impl_->chassis_submerged = centerSubmerged;
 
-        // Front bumper fracture check only when advancing on top of weak ice (not while submerged/frozen-in)
-        if (!centerSubmerged) {
+        // Front bumper fracture check when advancing into weak ice (above water or moving while submerged)
+        if (!centerSubmerged || groundSpeed > 0.35f) {
             const JPH::RVec3 bumperWorld = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, 0.40f, -1.95f));
-            if (static_cast<float>(bumperWorld.GetY()) <= iceSurfaceY + 0.22f) {
+            if (static_cast<float>(bumperWorld.GetY()) <= iceSurfaceY + 0.30f) {
                 const float bx = static_cast<float>(bumperWorld.GetX());
                 const float bz = static_cast<float>(bumperWorld.GetZ());
                 if (impl_->ice_system->fractureDisc(
@@ -1892,18 +1903,25 @@ bool PhysicsWorld::stepFixed(float dt) {
                     JPH::RVec3(0.0, -1000.0, 0.0),
                     JPH::EActivation::DontActivate
                 );
-                if (centerSubmerged) {
-                    if (centerSample.intact_mask > 0.20f) {
-                        centerSubmergedThickM = centerSample.thickness_m;
-                    }
-                } else if (centerSample.in_domain && centerSample.intact_mask > 0.25f &&
-                    centerSample.thickness_m > 0.004f &&
-                    static_cast<float>(rootPos.GetY()) <= iceSurfaceY + 0.20f) {
+                const bool movingCenterIntoIce = centerSubmerged && groundSpeed > 0.35f;
+                if ((!centerSubmerged || movingCenterIntoIce) &&
+                    centerSample.in_domain &&
+                    (movingCenterIntoIce || (centerSample.intact_mask > 0.25f &&
+                        centerSample.thickness_m > 0.004f &&
+                        static_cast<float>(rootPos.GetY()) <= iceSurfaceY + 0.20f))) {
                     if (impl_->ice_system->fractureDisc(
                             cx, cz, 1.15f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
                         impl_->has_pending_ice_break = true;
                         impl_->pending_ice_break_xz = {cx, cz};
                         brokeAnyIceThisStep = true;
+                    }
+                }
+                if (centerSubmerged) {
+                    const auto postCenterSample = movingCenterIntoIce
+                        ? impl_->ice_system->sampleAt(cx, cz)
+                        : centerSample;
+                    if (postCenterSample.intact_mask > 0.20f) {
+                        centerSubmergedThickM = postCenterSample.thickness_m;
                     }
                 }
             }
@@ -1933,8 +1951,17 @@ bool PhysicsWorld::stepFixed(float dt) {
         }
         const float tractiveForceN = (std::abs(impl_->current_forward_input) * maxEngTorque * gearRatioAbs) /
             std::max(0.20f, impl_->wheel_radii[0]);
-        const float momentumForceN = groundSpeed * impl_->chassis_mass_kg * 2.5f;
+        const float momentumForceN = (groundSpeed > 0.25f)
+            ? (groundSpeed * impl_->chassis_mass_kg * 2.5f)
+            : 0.0f;
         const float availableShearForceN = tractiveForceN + momentumForceN;
+
+        constexpr float kFreezeLockMaxSpeedMps = 0.55f;
+        const bool vehicleMoving = groundSpeed >= kFreezeLockMaxSpeedMps;
+        if (anySubmerged && groundSpeed > 0.35f) {
+            // Moving vehicle disturbs open/broken water around its hull and wheels, preventing instant refreeze behind it.
+            impl_->ice_system->disturbWake(cx, cz, 2.5f, 2.5f);
+        }
 
         float activeMaxThickM = centerSubmergedThickM;
         for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
@@ -1950,19 +1977,36 @@ bool PhysicsWorld::stepFixed(float dt) {
                         impl_->pending_ice_break_xz = {wheelXZ[wi][0], wheelXZ[wi][1]};
                     }
                     impl_->wheel_frozen[wi] = false;
+                    impl_->wheel_ice_entrapment[wi] = 0.0f;
                     brokeAnyIceThisStep = true;
-                } else if (hM >= 0.020f) {
-                    impl_->wheel_frozen[wi] = true;
-                    activeMaxThickM = std::max(activeMaxThickM, hM);
-                    if (!wasFrozenW) {
-                        impl_->wheel_locked_angle_rad[wi] = wheels[wi]->GetRotationAngle();
-                    }
                 } else {
-                    impl_->wheel_frozen[wi] = false;
+                    const float rawWheelEnt = std::clamp((hM - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+                    const float targetWheelEnt = vehicleMoving
+                        ? (rawWheelEnt * std::clamp(1.0f - (groundSpeed - kFreezeLockMaxSpeedMps) / 3.2f, 0.25f, 1.0f))
+                        : rawWheelEnt;
+                    const float rampRate = vehicleMoving ? 0.85f : 1.50f;
+                    const float curEnt = impl_->wheel_ice_entrapment[wi];
+                    if (curEnt < targetWheelEnt) {
+                        impl_->wheel_ice_entrapment[wi] = std::min(targetWheelEnt, curEnt + rampRate * dt);
+                    } else {
+                        impl_->wheel_ice_entrapment[wi] = std::max(targetWheelEnt, curEnt - 2.20f * dt);
+                    }
+
+                    const float wheelRimSpeed = std::abs(wheels[wi]->GetAngularVelocity()) * impl_->wheel_radii[wi];
+                    const bool wheelSettled = !vehicleMoving && (wheelRimSpeed < 0.85f);
+                    if (hM >= 0.020f && wheelSettled && impl_->wheel_ice_entrapment[wi] >= 0.45f) {
+                        impl_->wheel_frozen[wi] = true;
+                        if (!wasFrozenW) {
+                            impl_->wheel_locked_angle_rad[wi] = wheels[wi]->GetRotationAngle();
+                        }
+                    } else {
+                        impl_->wheel_frozen[wi] = false;
+                    }
                     activeMaxThickM = std::max(activeMaxThickM, hM);
                 }
             } else {
                 impl_->wheel_frozen[wi] = false;
+                impl_->wheel_ice_entrapment[wi] = std::max(0.0f, impl_->wheel_ice_entrapment[wi] - 3.0f * dt);
             }
         }
 
@@ -1982,10 +2026,35 @@ bool PhysicsWorld::stepFixed(float dt) {
             }
         }
 
+        float targetGlobalEnt = 0.0f;
         if (anySubmerged && activeMaxThickM > 0.005f) {
-            impl_->ice_entrapment = std::clamp((activeMaxThickM - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+            const float rawGlobalEnt = std::clamp((activeMaxThickM - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+            targetGlobalEnt = vehicleMoving
+                ? (rawGlobalEnt * std::clamp(1.0f - (groundSpeed - kFreezeLockMaxSpeedMps) / 3.2f, 0.25f, 1.0f))
+                : rawGlobalEnt;
+        }
+        const float globalRampRate = vehicleMoving ? 0.85f : 1.50f;
+        if (impl_->ice_entrapment < targetGlobalEnt) {
+            impl_->ice_entrapment = std::min(targetGlobalEnt, impl_->ice_entrapment + globalRampRate * dt);
         } else {
-            impl_->ice_entrapment = 0.0f;
+            impl_->ice_entrapment = std::max(targetGlobalEnt, impl_->ice_entrapment - 2.50f * dt);
+        }
+
+        // Apply progressive hydrodynamic + slush plowing drag while moving through freezing ice
+        if (anySubmerged && impl_->ice_entrapment > 0.01f && groundSpeed > 0.05f) {
+            const float entNow = impl_->ice_entrapment;
+            const float slushLinCoeff = 1100.0f + 4800.0f * entNow;
+            const float slushQuadCoeff = 350.0f + 1100.0f * entNow;
+            const float rawDragMag = slushLinCoeff * groundSpeed + slushQuadCoeff * groundSpeed * groundSpeed;
+            const float maxStepDrag = (0.35f * impl_->chassis_mass_kg * groundSpeed) / dt;
+            const float dragMag = std::min(rawDragMag, maxStepDrag);
+            const JPH::Vec3 horizDir(chassisVel.GetX() / groundSpeed, 0.0f, chassisVel.GetZ() / groundSpeed);
+            bodyInterface.AddForce(
+                impl_->chassis_body_id,
+                horizDir * (-dragMag),
+                rootPos,
+                JPH::EActivation::DontActivate
+            );
         }
 
         const bool isFrontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
@@ -2009,6 +2078,7 @@ bool PhysicsWorld::stepFixed(float dt) {
         }
     } else {
         impl_->wheel_frozen.fill(false);
+        impl_->wheel_ice_entrapment.fill(0.0f);
     }
 
     constexpr int cCollisionSteps = 2;
@@ -2029,14 +2099,17 @@ bool PhysicsWorld::stepFixed(float dt) {
         const float ent = impl_->ice_entrapment;
         const bool allWheelsFrozen = impl_->wheel_frozen[0] && impl_->wheel_frozen[1] &&
             impl_->wheel_frozen[2] && impl_->wheel_frozen[3];
-        if (ent >= 0.75f || allWheelsFrozen) {
+        const JPH::Vec3 postVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+        const float postGroundSpeed = std::hypot(postVel.GetX(), postVel.GetZ());
+        if ((ent >= 0.75f || allWheelsFrozen) && postGroundSpeed < 0.45f) {
             bodyInterface.SetLinearVelocity(impl_->chassis_body_id, JPH::Vec3::sZero());
             bodyInterface.SetAngularVelocity(impl_->chassis_body_id, JPH::Vec3::sZero());
         } else {
-            const float damp = std::exp(-ent * 28.0f * dt);
+            const float dampRate = (postGroundSpeed >= 0.45f) ? (ent * 1.8f) : (ent * 12.0f);
+            const float damp = std::exp(-dampRate * dt);
             bodyInterface.SetLinearVelocity(
                 impl_->chassis_body_id,
-                bodyInterface.GetLinearVelocity(impl_->chassis_body_id) * damp
+                postVel * damp
             );
             bodyInterface.SetAngularVelocity(
                 impl_->chassis_body_id,
@@ -2046,7 +2119,7 @@ bool PhysicsWorld::stepFixed(float dt) {
         if (impl_->vehicle_constraint) {
             const auto& wheels = impl_->vehicle_constraint->GetWheels();
             const bool frontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
-            const float wheelScale = (ent >= 0.75f) ? 0.0f : std::max(0.0f, 1.0f - ent * 0.98f);
+            const float wheelDamp = std::exp(-ent * 5.0f * dt);
             for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
                 if (wi < 2 && frontLocked) {
                     wheels[wi]->SetSteerAngle(impl_->wheel_locked_steer_rad[wi]);
@@ -2055,7 +2128,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                     wheels[wi]->SetAngularVelocity(0.0f);
                     wheels[wi]->SetRotationAngle(impl_->wheel_locked_angle_rad[wi]);
                 } else if (ent > 0.01f && (impl_->wheel_submerged[wi] || ent >= 0.50f)) {
-                    wheels[wi]->SetAngularVelocity(wheels[wi]->GetAngularVelocity() * wheelScale);
+                    wheels[wi]->SetAngularVelocity(wheels[wi]->GetAngularVelocity() * wheelDamp);
                 }
             }
             if (frontLocked && impl_->wheel_base_max_steer_rad[0] > 1.0e-4f) {
@@ -2280,6 +2353,7 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     impl_->wheel_on_ice.fill(false);
     impl_->wheel_submerged.fill(false);
     impl_->wheel_frozen.fill(false);
+    impl_->wheel_ice_entrapment.fill(0.0f);
     impl_->wheel_locked_steer_rad.fill(0.0f);
     impl_->wheel_locked_angle_rad.fill(0.0f);
     impl_->chassis_submerged = false;

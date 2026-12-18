@@ -1,4 +1,6 @@
 #include "world/ExhaustSmokeSystem.hpp"
+#include "world/LagoonIceSystem.hpp"
+#include "world/TerrainGenerator.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -295,6 +297,68 @@ void testUnderwaterBubblesAndSurfacePop() {
           "Full throttle submerged exhaust emits significantly more bubbles than idle");
 }
 
+void testSubmergedExhaustSuppressedUnderIntactIce() {
+    offroad::world::TerrainConfig tCfg{};
+    std::string err;
+    const auto terrain = offroad::world::generateTestTerrain(tCfg, err);
+    check(terrain.has_value(), "Terrain generated for exhaust ice test");
+    if (!terrain.has_value()) {
+        return;
+    }
+
+    offroad::world::LagoonIceSystem iceSys;
+    auto lagoonCfg = terrain->config.lagoon;
+    iceSys.configure(lagoonCfg, &(*terrain));
+    iceSys.setUniformThickness(0.18f);
+
+    // Place vehicle submerged inside the deep lagoon under intact ice
+    offroad::world::ExhaustSmokeSystem sys;
+    auto in = makeInput(0.8f, 3200.0f, 0.7f);
+    in.chassis_world_matrix[12] = lagoonCfg.center_x;
+    in.chassis_world_matrix[13] = lagoonCfg.water_level_y - 0.8f;
+    in.chassis_world_matrix[14] = lagoonCfg.center_z;
+    in.water_enabled = true;
+    in.water_level_y = lagoonCfg.water_level_y;
+    in.water_min_x = lagoonCfg.world_min_x;
+    in.water_min_z = lagoonCfg.world_min_z;
+    in.water_size_x = lagoonCfg.world_size_x;
+    in.water_size_z = lagoonCfg.world_size_z;
+    in.ice_system = &iceSys;
+
+    for (int i = 0; i < 60; ++i) {
+        sys.update(in, 1.0f / 60.0f);
+    }
+    check(sys.activeCount() == 0, "Submerged exhaust under intact ice has zero active bubbles/smoke");
+    check(sys.totalEmittedCount() == 0, "Submerged exhaust under intact ice emits zero particles");
+    check(sys.bubbleSurfaceIntensity() == 0.0f, "No bubble surface intensity under intact ice");
+    for (const auto& ev : sys.bubblePopEvents()) {
+        check(ev.bubble_radius_m == 0.0f, "No bubble pop events under intact ice");
+    }
+
+    // Fracture ice at the exhaust outlet: underwater bubbles now spawn normally
+    const auto& cfg = sys.config();
+    const float outletX = in.chassis_world_matrix[12] + cfg.exhaust_local_pos[0];
+    const float outletZ = in.chassis_world_matrix[14] + cfg.exhaust_local_pos[2];
+    iceSys.fractureDisc(outletX, outletZ, 2.5f, 0.0f, -1.0f, 2.0f, 1.0e9f);
+
+    bool sawBubble = false;
+    bool sawSmoke = false;
+    for (int i = 0; i < 60; ++i) {
+        sys.update(in, 1.0f / 60.0f);
+        for (const auto& p : sys.particles()) {
+            if (!p.active) continue;
+            if (p.is_bubble) sawBubble = true;
+            else sawSmoke = true;
+        }
+    }
+    check(sawBubble && !sawSmoke, "Submerged exhaust in broken open water emits bubbles and suppresses smoke");
+
+    // Refreeze over already-spawned bubbles: existing bubbles are culled before surfacing through ice
+    iceSys.setUniformThickness(0.18f);
+    sys.update(in, 1.0f / 60.0f);
+    check(sys.activeCount() == 0, "Refrozen intact ice culls existing underwater bubbles");
+}
+
 } // namespace
 
 int main() {
@@ -303,6 +367,7 @@ int main() {
     testPauseResetCapacityDeterminismAndSafety();
     testSharedWindAdvectionAndZeroWind();
     testUnderwaterBubblesAndSurfacePop();
+    testSubmergedExhaustSuppressedUnderIntactIce();
 
     if (gFailures == 0) {
         std::cout << "ALL EXHAUST SMOKE TESTS PASSED\n";

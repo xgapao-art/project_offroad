@@ -24,6 +24,7 @@
 #include "renderer/VulkanShadowMap.hpp"
 #include "renderer/VulkanShadowPipeline.hpp"
 #include "renderer/VulkanMudPipeline.hpp"
+#include "renderer/VulkanPrecipitationPipeline.hpp"
 #include "renderer/VulkanSmokePipeline.hpp"
 #include "renderer/VulkanPhysicalDevices.hpp"
 #include "renderer/VulkanQueueSelector.hpp"
@@ -39,6 +40,7 @@
 #include "world/TireMudSystem.hpp"
 #include "world/GrassSystem.hpp"
 #include "world/LagoonIceSystem.hpp"
+#include "world/PrecipitationSystem.hpp"
 #include "world/TerrainData.hpp"
 #include "world/TerrainGenerator.hpp"
 #include "world/TerrainMeshBuilder.hpp"
@@ -1436,6 +1438,8 @@ int main(int argc, char** argv) {
     std::vector<offroad::renderer::VulkanBuffer> smokeVertexBuffers;
     std::optional<offroad::renderer::VulkanMudPipeline> mudPipeline;
     std::vector<offroad::renderer::VulkanBuffer> mudVertexBuffers;
+    std::optional<offroad::renderer::VulkanPrecipitationPipeline> precipitationPipeline;
+    std::vector<offroad::renderer::VulkanBuffer> precipitationVertexBuffers;
     std::optional<offroad::renderer::VulkanGrassPipeline> grassPipeline;
     std::optional<offroad::renderer::VulkanGrassDeformMask> grassDeformMask;
     std::optional<offroad::renderer::VulkanWaterSim> waterSim;
@@ -1554,6 +1558,8 @@ int main(int argc, char** argv) {
     std::array<float, 3> vehicleWetnessMin{-0.96f, -0.03f, -2.05f};
     std::array<float, 3> vehicleWetnessMax{ 0.96f,  2.02f,  2.12f};
     std::array<float, 2> chassisBodyHalfExtentsXZ{0.935f, 2.020f};
+    std::array<float, 3> chassisColliderCenterLocal{0.0f, 1.15f, 0.0f};
+    std::array<float, 3> chassisColliderHalfExtents{0.935f, 0.85f, 2.020f};
     float envProbeHeightOffset = 2.15f;
     std::array<float, 4> wheelRadiiFromAsset{0.389f, 0.389f, 0.389f, 0.389f};
     std::array<float, 4> wheelWidthsFromAsset{0.260f, 0.260f, 0.260f, 0.260f};
@@ -1642,6 +1648,7 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanTrackMask> trackMask;
     offroad::world::TireTrackSystem tireTrackSystem;
     offroad::world::LagoonIceSystem lagoonIceSystem;
+    offroad::world::PrecipitationSystem precipitationSystem;
     offroad::world::ExhaustSmokeSystem exhaustSmokeSystem;
     offroad::world::TireMudSystem tireMudSystem;
     offroad::world::DirtClodSystem dirtClodSystem;
@@ -1664,6 +1671,8 @@ int main(int argc, char** argv) {
     const auto smokeFragShaderPath = resolveShaderPath("smoke.frag.spv");
     const auto mudVertShaderPath = resolveShaderPath("mud.vert.spv");
     const auto mudFragShaderPath = resolveShaderPath("mud.frag.spv");
+    const auto precipitationVertShaderPath = resolveShaderPath("precipitation.vert.spv");
+    const auto precipitationFragShaderPath = resolveShaderPath("precipitation.frag.spv");
     const auto grassVertShaderPath = resolveShaderPath("grass.vert.spv");
     const auto grassFragShaderPath = resolveShaderPath("grass.frag.spv");
     const auto grassWheelVertShaderPath = resolveShaderPath("grass_wheel_dir.vert.spv");
@@ -2702,6 +2711,21 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        offroad::renderer::PrecipitationPipelineConfig precipConfig;
+        precipConfig.color_format = swapchain->imageFormat();
+        precipConfig.depth_format = depthImage->format();
+        precipitationPipeline = offroad::renderer::VulkanPrecipitationPipeline::createFromFiles(
+            logicalDevice->handle(),
+            precipitationVertShaderPath,
+            precipitationFragShaderPath,
+            precipConfig,
+            pipelineError
+        );
+        if (!precipitationPipeline) {
+            std::cerr << "Error creating precipitation pipeline: " << pipelineError << '\n';
+            return 1;
+        }
+
         offroad::renderer::GrassPipelineConfig grassConfig;
         grassConfig.color_format = swapchain->imageFormat();
         grassConfig.depth_format = depthImage->format();
@@ -2998,6 +3022,27 @@ int main(int argc, char** argv) {
             mudVertexBuffers.push_back(std::move(*vb));
         }
 
+        const VkDeviceSize precipBufferBytes = static_cast<VkDeviceSize>(
+            offroad::renderer::VulkanPrecipitationPipeline::kMaxPrecipitationVertices *
+            sizeof(offroad::renderer::PrecipitationVertex)
+        );
+        precipitationVertexBuffers.reserve(frameSync->framesInFlight());
+        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+            std::string precipBufError;
+            auto vb = offroad::renderer::VulkanBuffer::create(
+                *logicalDevice,
+                precipBufferBytes,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                precipBufError
+            );
+            if (!vb) {
+                std::cerr << "Error creating precipitation vertex buffer: " << precipBufError << '\n';
+                return 1;
+            }
+            precipitationVertexBuffers.push_back(std::move(*vb));
+        }
+
         const auto assetPath = cli.asset_path.has_value()
             ? *cli.asset_path
             : resolveDefaultAssetPath();
@@ -3279,6 +3324,18 @@ int main(int argc, char** argv) {
                 chassisBodyHalfExtentsXZ = {
                     0.5f * (chassisVisBounds.max[0] - chassisVisBounds.min[0]),
                     0.5f * (chassisVisBounds.max[2] - chassisVisBounds.min[2])
+                };
+                const float colMinY = std::max(chassisVisBounds.min[1], 0.30f);
+                const float colMaxY = std::max(colMinY + 0.40f, chassisVisBounds.max[1]);
+                chassisColliderCenterLocal = {
+                    0.5f * (chassisVisBounds.min[0] + chassisVisBounds.max[0]),
+                    0.5f * (colMinY + colMaxY),
+                    0.5f * (chassisVisBounds.min[2] + chassisVisBounds.max[2])
+                };
+                chassisColliderHalfExtents = {
+                    std::max(0.25f, 0.5f * (chassisVisBounds.max[0] - chassisVisBounds.min[0])),
+                    std::max(0.25f, 0.5f * (colMaxY - colMinY)),
+                    std::max(0.50f, 0.5f * (chassisVisBounds.max[2] - chassisVisBounds.min[2]))
                 };
                 envProbeHeightOffset = chassisVisBounds.max[1] + 0.15f;
             }
@@ -3842,7 +3899,7 @@ int main(int argc, char** argv) {
     offroad::renderer::FpsCounter fpsCounter;
     constexpr std::size_t kMaxOverlayVertices = 262144;
     std::vector<offroad::renderer::OverlayVertex> overlayVertices(kMaxOverlayVertices);
-    std::array<char, 2048> overlayTextBuf{};
+    std::array<char, 4096> overlayTextBuf{};
     std::size_t overlayVertexCount = 0;
     std::uint32_t lastOverlayFps = std::numeric_limits<std::uint32_t>::max();
     bool lastOverlayHasSample = false;
@@ -3859,6 +3916,9 @@ int main(int argc, char** argv) {
     bool lastHudParkingBrake = false;
     bool lastHudLowRange = false;
     long lastHudTempTenths = 100;
+    offroad::world::PrecipitationMode lastHudPrecipMode = offroad::world::PrecipitationMode::Auto;
+    int lastHudPrecipLevel = 0;
+    int lastHudPrecipKindTag = 0;
     bool prevShiftDown = false;
     std::uint32_t lastHudViewportW = 0;
     std::uint32_t lastHudViewportH = 0;
@@ -3950,6 +4010,10 @@ int main(int argc, char** argv) {
                     std::snprintf(iceStateBuf.data(), iceStateBuf.size(), "%s", st);
                 }
 
+                const auto& precipDiag = precipitationSystem.diagnostics();
+                const char* precipModeStr =
+                    (precipDiag.mode == offroad::world::PrecipitationMode::Hail) ? "HAIL" : "AUTO";
+
                 const int diagWritten = std::snprintf(
                     overlayTextBuf.data() + textLen,
                     overlayTextBuf.size() - textLen,
@@ -3967,7 +4031,8 @@ int main(int argc, char** argv) {
                     "STEER in=%+.2f FL=%+.1fdeg FR=%+.1fdeg\n"
                     "GRASS chunks=%u tufts=%u tris=%u LOD(%u/%u/%u)\n"
                     "WIND dir=(%+.2f,%+.2f) base=%.2fm/s gust=%.2fm/s eff=%.2fm/s\n"
-                    "ICE: max=%.1fcm under=%.1fcm cap=%.0fkg %s",
+                    "ICE: max=%.1fcm under=%.1fcm cap=%.0fkg %s\n"
+                    "PRECIP: mode=%s lvl=%d rain=%.2f snow=%.2f hail=%.2f n=%u drift=(%+.2f,%+.2f)m/s",
                     t.wheels[0].label, t.wheels[0].suspension_length_m, t.wheels[0].compression_norm * 100.0f,
                     t.wheels[0].suspension_velocity_mps, t.wheels[0].spring_force_n, t.wheels[0].angular_velocity_rad_s, t.wheels[0].has_contact ? "HIT" : "AIR",
                     t.wheels[1].label, t.wheels[1].suspension_length_m, t.wheels[1].compression_norm * 100.0f,
@@ -3994,7 +4059,11 @@ int main(int argc, char** argv) {
                     lagoonIceSystem.diagnostics().max_thickness_m * 100.0f,
                     lagoonIceSystem.diagnostics().under_vehicle_thickness_m * 100.0f,
                     lagoonIceSystem.diagnostics().under_vehicle_capacity_kg,
-                    iceStateBuf.data()
+                    iceStateBuf.data(),
+                    precipModeStr, precipDiag.intensity_level,
+                    precipDiag.rain_weight, precipDiag.snow_weight, precipDiag.hail_weight,
+                    precipDiag.active_particles,
+                    precipDiag.wind_drift_xz_mps[0], precipDiag.wind_drift_xz_mps[1]
                 );
                 if (diagWritten > 0) {
                     textLen = std::min(
@@ -4043,11 +4112,30 @@ int main(int argc, char** argv) {
             overlayVertices,
             overlayVertexCount
         );
+        const auto& hudPrecip = precipitationSystem.diagnostics();
+        offroad::renderer::appendPrecipitationHudVertices(
+            hudPrecip.mode,
+            hudPrecip.intensity,
+            hudPrecip.rain_weight,
+            hudPrecip.snow_weight,
+            hudPrecip.hail_weight,
+            static_cast<float>(hudExtent.width),
+            static_cast<float>(hudExtent.height),
+            overlayVertices,
+            overlayVertexCount
+        );
         lastHudGear = hudGear;
         lastHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(hudSpeedMps);
         lastHudParkingBrake = hudParkingBrake;
         lastHudLowRange = hudLowRange;
         lastHudTempTenths = std::lround(curAirTempC * 10.0f);
+        lastHudPrecipMode = hudPrecip.mode;
+        lastHudPrecipLevel = hudPrecip.intensity_level;
+        lastHudPrecipKindTag = (hudPrecip.intensity <= 1.0e-4f) ? 0
+            : (hudPrecip.mode == offroad::world::PrecipitationMode::Hail || hudPrecip.hail_weight >= 0.5f) ? 4
+            : (hudPrecip.rain_weight > 0.15f && hudPrecip.snow_weight > 0.15f) ? 2
+            : (hudPrecip.snow_weight >= hudPrecip.rain_weight) ? 3
+            : 1;
         lastHudViewportW = hudExtent.width;
         lastHudViewportH = hudExtent.height;
         lastOverlayHasSample = hasSample;
@@ -4156,6 +4244,7 @@ int main(int argc, char** argv) {
             windSystem.reset();
             lagoonIceSystem.reset();
             lagoonIceGpu.gpu_initialized = false;
+            precipitationSystem.reset();
             exhaustSmokeSystem.reset();
             tireMudSystem.reset();
             dirtClodSystem.reset();
@@ -4202,6 +4291,13 @@ int main(int argc, char** argv) {
             }
             sceneReset = true;
         }
+        if (const auto precipKey = window->consumePrecipitationKeyRequested()) {
+            if (*precipKey >= 0 && *precipKey <= 4) {
+                precipitationSystem.setAutoLevel(*precipKey);
+            } else if (*precipKey == 5) {
+                precipitationSystem.activateHailMode();
+            }
+        }
 
         const bool resizeEvent = window->consumeFramebufferResized();
         const auto currentSize = window->drawableSize();
@@ -4239,7 +4335,32 @@ int main(int argc, char** argv) {
         if (!physicsWorld || !physicsWorld->isPaused()) {
             windSystem.update(deltaSeconds);
             if (waterLagoonConfig.enabled) {
-                lagoonIceSystem.update(windSystem.state().air_temperature_c, deltaSeconds);
+                static float lagoonWakeWaveTimerSec = 0.0f;
+                lagoonWakeWaveTimerSec += std::clamp(deltaSeconds, 0.0f, 0.10f);
+                if (physicsWorld && physicsWorld->hasChassisBody() && lagoonWakeWaveTimerSec >= 0.18f) {
+                    const auto wsWake = physicsWorld->waterInteractionSample();
+                    const bool allWheelsOnIceWake =
+                        physicsWorld->isWheelOnIce(0) && physicsWorld->isWheelOnIce(1) &&
+                        physicsWorld->isWheelOnIce(2) && physicsWorld->isWheelOnIce(3);
+                    if (wsWake.valid && !allWheelsOnIceWake &&
+                        wsWake.chassis_submersion > 0.02f && wsWake.chassis_speed_mps > 0.40f) {
+                        const float wakeAmp = std::clamp(0.015f + 0.005f * wsWake.chassis_speed_mps, 0.015f, 0.055f);
+                        lagoonIceSystem.recordWaveImpulse(
+                            wsWake.chassis_center_xz[0],
+                            wsWake.chassis_center_xz[1],
+                            wakeAmp,
+                            1.95f,
+                            3.2f
+                        );
+                        lagoonWakeWaveTimerSec = 0.0f;
+                    }
+                }
+                lagoonIceSystem.update(
+                    windSystem.state().air_temperature_c,
+                    deltaSeconds,
+                    windSystem.state(),
+                    static_cast<float>(waterVisualTimeSec)
+                );
             }
         }
         if (waterLagoonConfig.enabled && physicsWorld && physicsWorld->hasChassisBody()) {
@@ -4397,6 +4518,7 @@ int main(int argc, char** argv) {
             smokeIn.water_min_z = waterLagoonConfig.world_min_z;
             smokeIn.water_size_x = waterLagoonConfig.world_size_x;
             smokeIn.water_size_z = waterLagoonConfig.world_size_z;
+            smokeIn.ice_system = &lagoonIceSystem;
             exhaustSmokeSystem.update(smokeIn, deltaSeconds);
 
             offroad::world::TireMudInput mudIn{};
@@ -4408,7 +4530,10 @@ int main(int argc, char** argv) {
             for (std::size_t wi = 0; wi < 4; ++wi) {
                 const auto& wt = vt.wheels[wi];
                 auto& mw = mudIn.wheels[wi];
-                mw.has_contact = wt.has_contact;
+                const auto iceAtWheel = lagoonIceSystem.sampleAt(wt.contact_point_world[0], wt.contact_point_world[2]);
+                const bool wheelOnIntactIce = physicsWorld->isWheelOnIce(wi) ||
+                    (iceAtWheel.in_domain && iceAtWheel.thickness_m > 0.015f && iceAtWheel.intact_mask > 0.5f);
+                mw.has_contact = wt.has_contact && !wheelOnIntactIce;
                 const bool inLagoon = waterLagoonConfig.enabled &&
                     wt.contact_point_world[0] >= waterLagoonConfig.world_min_x &&
                     wt.contact_point_world[0] <= waterLagoonConfig.world_min_x + waterLagoonConfig.world_size_x &&
@@ -4435,14 +4560,46 @@ int main(int argc, char** argv) {
             clodIn.valid = true;
             clodIn.paused = physicsWorld->isPaused();
             clodIn.terrain = loadedTerrainData ? &(*loadedTerrainData) : nullptr;
+            {
+                const auto& cm = smokeIn.chassis_world_matrix;
+                auto normAxis = [](float x, float y, float z, std::array<float, 3> fallback) {
+                    const float len = std::sqrt(x * x + y * y + z * z);
+                    return (len > 1.0e-5f) ? std::array<float, 3>{x / len, y / len, z / len} : fallback;
+                };
+                clodIn.vehicle_obb.valid = true;
+                clodIn.vehicle_obb.axis_x = normAxis(cm[0], cm[1], cm[2], {1.0f, 0.0f, 0.0f});
+                clodIn.vehicle_obb.axis_y = normAxis(cm[4], cm[5], cm[6], {0.0f, 1.0f, 0.0f});
+                clodIn.vehicle_obb.axis_z = normAxis(cm[8], cm[9], cm[10], {0.0f, 0.0f, 1.0f});
+                clodIn.vehicle_obb.center = {
+                    cm[12] + clodIn.vehicle_obb.axis_x[0] * chassisColliderCenterLocal[0] +
+                        clodIn.vehicle_obb.axis_y[0] * chassisColliderCenterLocal[1] +
+                        clodIn.vehicle_obb.axis_z[0] * chassisColliderCenterLocal[2],
+                    cm[13] + clodIn.vehicle_obb.axis_x[1] * chassisColliderCenterLocal[0] +
+                        clodIn.vehicle_obb.axis_y[1] * chassisColliderCenterLocal[1] +
+                        clodIn.vehicle_obb.axis_z[1] * chassisColliderCenterLocal[2],
+                    cm[14] + clodIn.vehicle_obb.axis_x[2] * chassisColliderCenterLocal[0] +
+                        clodIn.vehicle_obb.axis_y[2] * chassisColliderCenterLocal[1] +
+                        clodIn.vehicle_obb.axis_z[2] * chassisColliderCenterLocal[2]
+                };
+                clodIn.vehicle_obb.half_extents = chassisColliderHalfExtents;
+                clodIn.vehicle_obb.linear_velocity = smokeIn.vehicle_velocity_mps;
+            }
             for (std::size_t wi = 0; wi < 4; ++wi) {
                 const auto& wt = vt.wheels[wi];
                 auto& cw = clodIn.wheels[wi];
                 cw.has_contact = wt.has_contact;
+                cw.frozen_in_ice = wt.frozen_in_ice;
                 cw.world_pos = wt.contact_point_world;
                 cw.angular_velocity_rad_s = wt.angular_velocity_rad_s;
                 cw.longitudinal_world = wt.contact_longitudinal_world;
                 cw.wheel_velocity_mps = smokeIn.vehicle_velocity_mps;
+                cw.surface = offroad::world::sampleGroundSurfaceAt(
+                    wt.contact_point_world[0],
+                    wt.contact_point_world[2],
+                    clodIn.terrain,
+                    physicsWorld->isWheelOnIce(wi),
+                    &lagoonIceSystem
+                );
             }
             dirtClodSystem.update(clodIn, deltaSeconds);
         }
@@ -4476,6 +4633,26 @@ int main(int argc, char** argv) {
                 vehFwd = physicsWorld->interpolatedChassisForward();
             }
             camera.update(cameraInput, vehPos, vehFwd, deltaSeconds);
+        }
+        {
+            offroad::world::PrecipitationUpdateInput precipIn{};
+            precipIn.camera_pos = camera.position();
+            precipIn.wind = windSystem.state();
+            precipIn.terrain = loadedTerrainData ? &(*loadedTerrainData) : nullptr;
+            precipIn.water_enabled = waterLagoonConfig.enabled;
+            precipIn.water_level_y = waterLagoonConfig.water_level_y;
+            precipIn.water_min_x = waterLagoonConfig.world_min_x;
+            precipIn.water_min_z = waterLagoonConfig.world_min_z;
+            precipIn.water_size_x = waterLagoonConfig.world_size_x;
+            precipIn.water_size_z = waterLagoonConfig.world_size_z;
+            precipIn.paused = !physicsWorld || physicsWorld->isPaused();
+            if (physicsWorld && physicsWorld->hasChassisBody()) {
+                const auto bMinMax = physicsWorld->chassisWorldBoundsMinMax();
+                precipIn.has_vehicle_aabb = true;
+                precipIn.vehicle_aabb_min = {bMinMax[0], bMinMax[1], bMinMax[2]};
+                precipIn.vehicle_aabb_max = {bMinMax[3], bMinMax[4], bMinMax[5]};
+            }
+            precipitationSystem.update(precipIn, deltaSeconds);
         }
 
         const auto extent = swapchain->extent();
@@ -4587,7 +4764,13 @@ int main(int argc, char** argv) {
                 const float washRate = 0.65f; // ~1.5 seconds submerged to wash mud off
                 const bool wetSimPaused = !physicsWorld || physicsWorld->isPaused();
                 const float clampedDt = wetSimPaused ? 0.0f : std::clamp(deltaSeconds, 0.0f, 0.10f);
-                const float dryStep = dryRate * clampedDt;
+                const auto& precipDiagWet = precipitationSystem.diagnostics();
+                const float rainWetIntensity = (precipDiagWet.intensity > 0.0f && precipDiagWet.rain_weight > 0.0f)
+                    ? (precipDiagWet.intensity * precipDiagWet.rain_weight)
+                    : 0.0f;
+                const bool rainWettingActive = (rainWetIntensity > 0.001f) && (clampedDt > 0.0f);
+                const float dryStep = dryRate * clampedDt * std::max(0.15f, 1.0f - rainWetIntensity * 0.85f);
+                const float rainAddRate = 0.22f * rainWetIntensity;
                 const float washStep = washRate * clampedDt;
                 const float splashWashStep = 0.35f * clampedDt;
 
@@ -4751,6 +4934,12 @@ int main(int argc, char** argv) {
                                 ? (angSpeed * 0.12f * clampedDt)
                                 : 0.0f;
                             vehicleWetness.wheel_wetness[w] = std::max(0.0f, vehicleWetness.wheel_wetness[w] - dryStep - rollingDry);
+                            if (rainWettingActive) {
+                                vehicleWetness.wheel_wetness[w] = std::min(
+                                    0.75f * rainWetIntensity,
+                                    vehicleWetness.wheel_wetness[w] + rainAddRate * 0.55f * clampedDt
+                                );
+                            }
                             if (anyWheelInWater || !wt.has_contact) {
                                 continue;
                             }
@@ -4849,8 +5038,8 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                if (!vehicleNearLagoon && !vehicleWetness.has_active && !mudUpdated) {
-                    // Completely dry, outside lagoon, and no new mud: skip 3D loop and GPU upload
+                if (!vehicleNearLagoon && !vehicleWetness.has_active && !mudUpdated && !rainWettingActive) {
+                    // Completely dry, outside lagoon, and no new mud/rain: skip 3D loop and GPU upload
                     if (wetnessUploadNeeded) {
                         std::string wetUploadErr;
                         (void)vehicleWetness.staging_buffers[frameIdx].uploadHostData(
@@ -4860,18 +5049,45 @@ int main(int argc, char** argv) {
                         vehicleWetness.gpu_initialized = true;
                     }
                 } else if (!vehicleNearLagoon) {
-                    // Outside lagoon while drying or accumulating mud: fast 1D linear pass
+                    // Outside lagoon while drying, accumulating rain, or accumulating mud
                     bool anyWet = false;
                     bool anyMud = false;
-                    const std::size_t n = vehicleWetness.grid.size();
-                    for (std::size_t idx = 0; idx < n; ++idx) {
-                        float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
-                        const float m = vehicleWetness.mud_grid[idx];
-                        vehicleWetness.grid[idx] = w;
-                        vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
-                        vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
-                        if (w > 0.0f) anyWet = true;
-                        if (m > 0.0f) anyMud = true;
+                    if (!rainWettingActive) {
+                        const std::size_t n = vehicleWetness.grid.size();
+                        for (std::size_t idx = 0; idx < n; ++idx) {
+                            float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
+                            const float m = vehicleWetness.mud_grid[idx];
+                            vehicleWetness.grid[idx] = w;
+                            vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
+                            vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
+                            if (w > 0.0f) anyWet = true;
+                            if (m > 0.0f) anyMud = true;
+                        }
+                    } else {
+                        std::size_t idx = 0;
+                        for (std::uint32_t iz = 0; iz < kVehicleWetnessD; ++iz) {
+                            const bool endCap = (iz == 0u || iz + 1u == kVehicleWetnessD);
+                            for (std::uint32_t iy = 0; iy < kVehicleWetnessH; ++iy) {
+                                const float yNorm = (static_cast<float>(iy) + 0.5f) / static_cast<float>(kVehicleWetnessH);
+                                const float upExpo = 0.25f + 0.75f * std::clamp((yNorm - 0.35f) / 0.65f, 0.0f, 1.0f);
+                                for (std::uint32_t ix = 0; ix < kVehicleWetnessW; ++ix) {
+                                    const bool sideShell = (ix == 0u || ix + 1u == kVehicleWetnessW);
+                                    const float exposure = (yNorm >= 0.40f) ? upExpo : ((sideShell || endCap) ? 0.14f : 0.0f);
+                                    float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
+                                    const float rainTarget = std::clamp(0.40f + 0.55f * rainWetIntensity, 0.0f, 0.95f) * upExpo;
+                                    if (exposure > 0.0f && w < rainTarget) {
+                                        w = std::min(rainTarget, w + rainAddRate * exposure * clampedDt);
+                                    }
+                                    const float m = vehicleWetness.mud_grid[idx];
+                                    vehicleWetness.grid[idx] = w;
+                                    vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
+                                    vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
+                                    if (w > 0.0f) anyWet = true;
+                                    if (m > 0.0f) anyMud = true;
+                                    ++idx;
+                                }
+                            }
+                        }
                     }
                     vehicleWetness.has_active = anyWet;
                     vehicleWetness.mud_has_active = anyMud;
@@ -4939,10 +5155,21 @@ int main(int argc, char** argv) {
                         const float sliceLagoonWave = lagoonWaveZ[iz];
                         float rowYx = rowZx, rowYy = rowZy, rowYz = rowZz;
                         for (std::uint32_t iy = 0; iy < kVehicleWetnessH; ++iy) {
+                            const float yNormRain = (static_cast<float>(iy) + 0.5f) / static_cast<float>(kVehicleWetnessH);
+                            const float upExpoRain = 0.25f + 0.75f * std::clamp((yNormRain - 0.35f) / 0.65f, 0.0f, 1.0f);
+                            const bool endCapRain = (iz == 0u || iz + 1u == kVehicleWetnessD);
                             float wx = rowYx, wy = rowYy, wz = rowYz;
                             for (std::uint32_t ix = 0; ix < kVehicleWetnessW; ++ix) {
                                 const float effectiveWaterY = waterY + sliceLagoonWave + sliceBowZ * bowWaveXFactor[ix];
                                 float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
+                                if (rainWettingActive) {
+                                    const bool sideShellRain = (ix == 0u || ix + 1u == kVehicleWetnessW);
+                                    const float exposure = (yNormRain >= 0.40f) ? upExpoRain : ((sideShellRain || endCapRain) ? 0.14f : 0.0f);
+                                    const float rainTarget = std::clamp(0.40f + 0.55f * rainWetIntensity, 0.0f, 0.95f) * upExpoRain;
+                                    if (exposure > 0.0f && w < rainTarget) {
+                                        w = std::min(rainTarget, w + rainAddRate * exposure * clampedDt);
+                                    }
+                                }
                                 float m = vehicleWetness.mud_grid[idx];
                                 if (wy <= effectiveWaterY + 0.35f &&
                                     wx >= waterLagoonConfig.world_min_x &&
@@ -5191,7 +5418,8 @@ int main(int argc, char** argv) {
                 std::uint8_t variant,
                 const std::array<float, 16>& modelMat,
                 const std::array<float, 3>& col,
-                float roughness
+                float roughness,
+                bool skipCubemap = false
             ) {
                 const auto& meshPrim = dirtClodPrimitives[variant % offroad::world::DirtClodSystem::kMeshVariantCount];
                 const auto lightMvp = offroad::renderer::mulMat4(lightViewProj, modelMat);
@@ -5201,6 +5429,7 @@ int main(int argc, char** argv) {
                 cmd.index_count = meshPrim.index_count;
                 cmd.pipeline = meshPipeline->handle();
                 cmd.shadow_pipeline = shadowPipeline->handle();
+                cmd.skip_cubemap = skipCubemap;
                 std::memcpy(cmd.push_constants.model, modelMat.data(), sizeof(cmd.push_constants.model));
                 cmd.push_constants.base_color[0] = col[0];
                 cmd.push_constants.base_color[1] = col[1];
@@ -5240,7 +5469,8 @@ int main(int argc, char** argv) {
                         frag.mesh_variant,
                         buildTrs(frag.pos, frag.rotation_rad, s),
                         frag.color,
-                        frag.roughness
+                        frag.roughness,
+                        true
                     );
                 }
             }
@@ -5267,6 +5497,7 @@ int main(int argc, char** argv) {
                     cmd.index_count = slabPrim.index_count;
                     cmd.pipeline = meshPipeline->handle();
                     cmd.shadow_pipeline = shadowPipeline->handle();
+                    cmd.skip_cubemap = true;
                     std::memcpy(cmd.push_constants.model, slabMat.data(), sizeof(cmd.push_constants.model));
                     cmd.push_constants.base_color[0] = 0.80f;
                     cmd.push_constants.base_color[1] = 0.88f;
@@ -5381,12 +5612,21 @@ int main(int argc, char** argv) {
         }
         const auto curHudExtent = swapchain->extent();
         const long curHudTempTenths = std::lround(windSystem.state().air_temperature_c * 10.0f);
+        const auto& curHudPrecip = precipitationSystem.diagnostics();
+        const int curHudPrecipKindTag = (curHudPrecip.intensity <= 1.0e-4f) ? 0
+            : (curHudPrecip.mode == offroad::world::PrecipitationMode::Hail || curHudPrecip.hail_weight >= 0.5f) ? 4
+            : (curHudPrecip.rain_weight > 0.15f && curHudPrecip.snow_weight > 0.15f) ? 2
+            : (curHudPrecip.snow_weight >= curHudPrecip.rain_weight) ? 3
+            : 1;
         const bool hudChanged =
             curHudGear != lastHudGear ||
             curHudSpeedKmh != lastHudSpeedKmh ||
             curHudParkingBrake != lastHudParkingBrake ||
             curHudLowRange != lastHudLowRange ||
             curHudTempTenths != lastHudTempTenths ||
+            curHudPrecip.mode != lastHudPrecipMode ||
+            curHudPrecip.intensity_level != lastHudPrecipLevel ||
+            curHudPrecipKindTag != lastHudPrecipKindTag ||
             curHudExtent.width != lastHudViewportW ||
             curHudExtent.height != lastHudViewportH;
         if (fpsCounter.hasSample() != lastOverlayHasSample ||
@@ -5506,6 +5746,31 @@ int main(int argc, char** argv) {
             mudVertexBuffers,
             mudVertices,
             mudPc
+        };
+
+        static thread_local std::vector<offroad::renderer::PrecipitationVertex> precipVertices;
+        if (precipVertices.capacity() < offroad::renderer::VulkanPrecipitationPipeline::kMaxPrecipitationVertices) {
+            precipVertices.reserve(offroad::renderer::VulkanPrecipitationPipeline::kMaxPrecipitationVertices);
+        }
+        offroad::renderer::buildPrecipitationBillboardVertices(
+            precipitationSystem.particles(),
+            precipVertices
+        );
+        offroad::renderer::PrecipitationPushConstants precipPc{};
+        std::copy(viewProj.begin(), viewProj.end(), precipPc.view_proj);
+        const auto precipCamPos = camera.position();
+        precipPc.camera_pos[0] = precipCamPos[0];
+        precipPc.camera_pos[1] = precipCamPos[1];
+        precipPc.camera_pos[2] = precipCamPos[2];
+        precipPc.camera_pos[3] = 1.0f;
+        std::copy(std::begin(smokePc.camera_right), std::end(smokePc.camera_right), std::begin(precipPc.camera_right));
+        std::copy(std::begin(smokePc.camera_up), std::end(smokePc.camera_up), std::begin(precipPc.camera_up));
+        const offroad::renderer::PrecipitationDrawData precipDrawData{
+            precipitationPipeline->handle(),
+            precipitationPipeline->layout(),
+            precipitationVertexBuffers,
+            precipVertices,
+            precipPc
         };
 
         offroad::renderer::GrassDrawData grassDrawData{};
@@ -5789,7 +6054,8 @@ int main(int argc, char** argv) {
             !vehicleDrawCommands.empty() ? &ssrCopyData : nullptr,
             envCubemapPassData.color_image != VK_NULL_HANDLE ? &envCubemapPassData : nullptr,
             (vehicleWetness.image != VK_NULL_HANDLE && wetnessUploadNeeded) ? &vehicleWetnessUpload : nullptr,
-            (lagoonIceGpu.image != VK_NULL_HANDLE && iceUploadNeeded) ? &lagoonIceUpload : nullptr
+            (lagoonIceGpu.image != VK_NULL_HANDLE && iceUploadNeeded) ? &lagoonIceUpload : nullptr,
+            &precipDrawData
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore

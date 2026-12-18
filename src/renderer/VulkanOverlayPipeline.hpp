@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/VulkanMeshPipeline.hpp"
+#include "world/PrecipitationSystem.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -93,6 +94,29 @@ std::string_view formatAmbientTemperatureLabel(
 /// Uses dark red for > 0 C and blue for <= 0 C.
 void appendAmbientTemperatureHudVertices(
     float temperatureC,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept;
+
+/// Formats active precipitation label ("DRY", "LIGHT RAIN", "HEAVY SNOW", "HAILSTORM", ...).
+[[nodiscard]]
+std::string_view formatPrecipitationHudLabel(
+    offroad::world::PrecipitationMode mode,
+    float intensity,
+    float rainWeight,
+    float snowWeight,
+    float hailWeight
+) noexcept;
+
+/// Appends top-right precipitation indicator HUD vertices directly beneath the temperature badge.
+void appendPrecipitationHudVertices(
+    offroad::world::PrecipitationMode mode,
+    float intensity,
+    float rainWeight,
+    float snowWeight,
+    float hailWeight,
     float viewportWidth,
     float viewportHeight,
     std::span<OverlayVertex> outVertices,

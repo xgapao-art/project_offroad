@@ -197,6 +197,7 @@ target_link_libraries(project_offroad_assets
 add_library(project_offroad_world STATIC
     src/world/DirtClodSystem.cpp
     src/world/DirtClodSystem.hpp
+    src/world/SurfaceMaterial.hpp
     src/world/ExhaustSmokeSystem.cpp
     src/world/ExhaustSmokeSystem.hpp
     src/world/TireMudSystem.cpp
@@ -205,6 +206,8 @@ add_library(project_offroad_world STATIC
     src/world/GrassSystem.hpp
     src/world/LagoonIceSystem.cpp
     src/world/LagoonIceSystem.hpp
+    src/world/PrecipitationSystem.cpp
+    src/world/PrecipitationSystem.hpp
     src/world/TerrainData.cpp
     src/world/TerrainData.hpp
     src/world/TerrainGenerator.cpp
@@ -330,6 +333,8 @@ add_library(project_offroad_renderer STATIC
     src/renderer/VulkanSmokePipeline.hpp
     src/renderer/VulkanMudPipeline.cpp
     src/renderer/VulkanMudPipeline.hpp
+    src/renderer/VulkanPrecipitationPipeline.cpp
+    src/renderer/VulkanPrecipitationPipeline.hpp
     src/renderer/VulkanSurface.cpp
     src/renderer/VulkanSurface.hpp
     src/renderer/VulkanSwapchain.cpp
@@ -421,6 +426,8 @@ set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smoke.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mud.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mud.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/precipitation.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/precipitation.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/grass_wheel_dir.vert"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assets/AssetModel.hpp"
+#include "world/SurfaceMaterial.hpp"
 #include "world/TerrainData.hpp"
 
 #include <array>
@@ -54,6 +55,8 @@ struct DirtClodFragment {
     std::array<float, 3> angular_vel_rad_s{0.0f, 0.0f, 0.0f};
     std::array<float, 3> color{0.18f, 0.13f, 0.09f};
     float roughness = 0.92f;
+    float air_drag = 0.45f;
+    float bounce = 0.25f;
     float age_sec = 0.0f;
     float max_lifetime_sec = 2.0f;
     float current_scale_factor = 1.0f;
@@ -62,10 +65,22 @@ struct DirtClodFragment {
 
 struct DirtClodWheelInput {
     bool has_contact = false;
+    bool frozen_in_ice = false;
     std::array<float, 3> world_pos{0.0f, 0.0f, 0.0f};
     float angular_velocity_rad_s = 0.0f;
     std::array<float, 3> longitudinal_world{0.0f, 0.0f, -1.0f};
     std::array<float, 3> wheel_velocity_mps{0.0f, 0.0f, 0.0f};
+    SurfaceMaterialSample surface{};
+};
+
+struct VehicleColliderOBB {
+    bool valid = false;
+    std::array<float, 3> center{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> axis_x{1.0f, 0.0f, 0.0f};
+    std::array<float, 3> axis_y{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> axis_z{0.0f, 0.0f, 1.0f};
+    std::array<float, 3> half_extents{0.935f, 0.85f, 2.02f};
+    std::array<float, 3> linear_velocity{0.0f, 0.0f, 0.0f};
 };
 
 struct DirtClodUpdateInput {
@@ -73,6 +88,7 @@ struct DirtClodUpdateInput {
     bool paused = false;
     std::array<DirtClodWheelInput, 4> wheels{};
     const TerrainData* terrain = nullptr;
+    VehicleColliderOBB vehicle_obb{};
 };
 
 struct DirtClodShatterEvent {
@@ -110,12 +126,27 @@ private:
         std::size_t wheelIndex,
         const DirtClodWheelInput& wheel
     ) noexcept;
+    void emitSurfaceDebris(
+        std::size_t wheelIndex,
+        const DirtClodWheelInput& wheel,
+        float dt
+    ) noexcept;
+    void spawnFragmentFromSurface(
+        const std::array<float, 3>& originPos,
+        float scatterRadius,
+        const DirtClodWheelInput& wheel,
+        float baseScaleMin,
+        float baseScaleMax,
+        const std::array<float, 3>* overrideBaseColor = nullptr,
+        bool directionalTireEject = true
+    ) noexcept;
     std::size_t acquireFragmentSlot() noexcept;
 
     DirtClodConfig config_{};
     std::vector<DirtClod> clods_;
     std::array<DirtClodFragment, kMaxFragments> fragments_{};
     std::vector<DirtClodShatterEvent> last_shatter_events_;
+    std::array<float, 4> wheel_emit_accum_{0.0f, 0.0f, 0.0f, 0.0f};
     std::size_t active_fragment_count_ = 0;
     std::uint32_t prng_state_ = 0x434C4F44u;
 };

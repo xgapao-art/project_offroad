@@ -223,6 +223,8 @@ Window::Window(Window&& other) noexcept
     , scene_reset_requested_(std::exchange(other.scene_reset_requested_, false))
     , camera_mode_toggle_requested_(std::exchange(other.camera_mode_toggle_requested_, false))
     , handbrake_toggle_requested_(std::exchange(other.handbrake_toggle_requested_, false))
+    , frame_pacing_diag_toggle_requested_(std::exchange(other.frame_pacing_diag_toggle_requested_, false))
+    , precipitation_key_requested_(std::exchange(other.precipitation_key_requested_, std::nullopt))
     , focused_(std::exchange(other.focused_, false))
     , mouse_look_active_(std::exchange(other.mouse_look_active_, false))
     , mouse_delta_x_(std::exchange(other.mouse_delta_x_, 0.0f))
@@ -248,6 +250,8 @@ Window& Window::operator=(Window&& other) noexcept {
         scene_reset_requested_ = std::exchange(other.scene_reset_requested_, false);
         camera_mode_toggle_requested_ = std::exchange(other.camera_mode_toggle_requested_, false);
         handbrake_toggle_requested_ = std::exchange(other.handbrake_toggle_requested_, false);
+        frame_pacing_diag_toggle_requested_ = std::exchange(other.frame_pacing_diag_toggle_requested_, false);
+        precipitation_key_requested_ = std::exchange(other.precipitation_key_requested_, std::nullopt);
         focused_ = std::exchange(other.focused_, false);
         mouse_look_active_ = std::exchange(other.mouse_look_active_, false);
         mouse_delta_x_ = std::exchange(other.mouse_delta_x_, 0.0f);
@@ -389,6 +393,15 @@ void Window::processEvent(const SDL_Event& event) {
                 } else if (!event.key.repeat &&
                            event.key.scancode == SDL_SCANCODE_F8) {
                     frame_pacing_diag_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    if (event.key.scancode >= SDL_SCANCODE_1 && event.key.scancode <= SDL_SCANCODE_5) {
+                        precipitation_key_requested_ =
+                            static_cast<int>(event.key.scancode - SDL_SCANCODE_1);
+                    } else if (event.key.scancode == SDL_SCANCODE_6) {
+                        precipitation_key_requested_ = 5;
+                    }
                 }
             }
             break;
@@ -486,6 +499,10 @@ bool Window::consumeHandbrakeToggleRequested() noexcept {
 
 bool Window::consumeFramePacingDiagToggleRequested() noexcept {
     return std::exchange(frame_pacing_diag_toggle_requested_, false);
+}
+
+std::optional<int> Window::consumePrecipitationKeyRequested() noexcept {
+    return std::exchange(precipitation_key_requested_, std::nullopt);
 }
 
 bool Window::isFocused() const noexcept {

@@ -391,6 +391,7 @@ void DirtClodSystem::reset() noexcept {
         frag.active = false;
     }
     last_shatter_events_.clear();
+    wheel_emit_accum_.fill(0.0f);
     active_fragment_count_ = 0;
     prng_state_ = (config_.seed != 0u) ? config_.seed : 0x434C4F44u;
 }
@@ -413,7 +414,7 @@ void DirtClodSystem::update(const DirtClodUpdateInput& input, float deltaSeconds
         }
         for (std::size_t w = 0; w < 4; ++w) {
             const auto& wheel = input.wheels[w];
-            if (!wheel.has_contact) {
+            if (!wheel.has_contact || (wheel.frozen_in_ice && std::abs(wheel.angular_velocity_rad_s) < 1.0e-2f)) {
                 continue;
             }
             const float dx = clod.pos[0] - wheel.world_pos[0];
@@ -426,8 +427,12 @@ void DirtClodSystem::update(const DirtClodUpdateInput& input, float deltaSeconds
         }
     }
 
+    // 1b. Emit surface-driven debris from spinning wheels
+    for (std::size_t w = 0; w < 4; ++w) {
+        emitSurfaceDebris(w, input.wheels[w], dt);
+    }
+
     // 2. Step ballistic fragments
-    const float dragFactor = std::max(0.0f, 1.0f - config_.air_drag_per_sec * dt);
     std::size_t activeNow = 0;
     for (auto& frag : fragments_) {
         if (!frag.active) {
@@ -439,6 +444,7 @@ void DirtClodSystem::update(const DirtClodUpdateInput& input, float deltaSeconds
             continue;
         }
 
+        const float dragFactor = std::max(0.0f, 1.0f - frag.air_drag * dt);
         frag.vel[1] -= config_.gravity_mps2 * dt;
         frag.vel[0] *= dragFactor;
         frag.vel[2] *= dragFactor;
@@ -451,12 +457,72 @@ void DirtClodSystem::update(const DirtClodUpdateInput& input, float deltaSeconds
         frag.rotation_rad[1] += frag.angular_vel_rad_s[1] * dt;
         frag.rotation_rad[2] += frag.angular_vel_rad_s[2] * dt;
 
+        // Vehicle OBB collision: push fragment out along minimum penetration axis and bounce
+        if (input.vehicle_obb.valid) {
+            const auto& obb = input.vehicle_obb;
+            const float fragRadius = std::max({frag.base_scale[0], frag.base_scale[1], frag.base_scale[2]}) *
+                frag.current_scale_factor * 0.65f;
+            const float dx = frag.pos[0] - obb.center[0];
+            const float dy = frag.pos[1] - obb.center[1];
+            const float dz = frag.pos[2] - obb.center[2];
+            const float lx = dx * obb.axis_x[0] + dy * obb.axis_x[1] + dz * obb.axis_x[2];
+            const float ly = dx * obb.axis_y[0] + dy * obb.axis_y[1] + dz * obb.axis_y[2];
+            const float lz = dx * obb.axis_z[0] + dy * obb.axis_z[1] + dz * obb.axis_z[2];
+            const float ex = obb.half_extents[0] + fragRadius;
+            const float ey = obb.half_extents[1] + fragRadius;
+            const float ez = obb.half_extents[2] + fragRadius;
+            if (std::abs(lx) < ex && std::abs(ly) < ey && std::abs(lz) < ez) {
+                const float px = ex - std::abs(lx);
+                const float py = ey - std::abs(ly);
+                const float pz = ez - std::abs(lz);
+                std::array<float, 3> nLocal{0.0f, 0.0f, 0.0f};
+                float minPen = px;
+                if (px <= py && px <= pz) {
+                    nLocal[0] = (lx >= 0.0f) ? 1.0f : -1.0f;
+                    minPen = px;
+                } else if (py <= pz) {
+                    nLocal[1] = (ly >= 0.0f) ? 1.0f : -1.0f;
+                    minPen = py;
+                } else {
+                    nLocal[2] = (lz >= 0.0f) ? 1.0f : -1.0f;
+                    minPen = pz;
+                }
+                const std::array<float, 3> nWorld{
+                    obb.axis_x[0] * nLocal[0] + obb.axis_y[0] * nLocal[1] + obb.axis_z[0] * nLocal[2],
+                    obb.axis_x[1] * nLocal[0] + obb.axis_y[1] * nLocal[1] + obb.axis_z[1] * nLocal[2],
+                    obb.axis_x[2] * nLocal[0] + obb.axis_y[2] * nLocal[1] + obb.axis_z[2] * nLocal[2]
+                };
+                const float pushDist = minPen + 1.0e-3f;
+                frag.pos[0] += nWorld[0] * pushDist;
+                frag.pos[1] += nWorld[1] * pushDist;
+                frag.pos[2] += nWorld[2] * pushDist;
+
+                const float rvx = frag.vel[0] - obb.linear_velocity[0];
+                const float rvy = frag.vel[1] - obb.linear_velocity[1];
+                const float rvz = frag.vel[2] - obb.linear_velocity[2];
+                const float vn = rvx * nWorld[0] + rvy * nWorld[1] + rvz * nWorld[2];
+                if (vn < 0.0f) {
+                    const float vtx = rvx - nWorld[0] * vn;
+                    const float vty = rvy - nWorld[1] * vn;
+                    const float vtz = rvz - nWorld[2] * vn;
+                    const float bounceScale = frag.bounce;
+                    constexpr float kTanDamp = 0.72f;
+                    frag.vel[0] = obb.linear_velocity[0] + vtx * kTanDamp - nWorld[0] * vn * bounceScale;
+                    frag.vel[1] = obb.linear_velocity[1] + vty * kTanDamp - nWorld[1] * vn * bounceScale;
+                    frag.vel[2] = obb.linear_velocity[2] + vtz * kTanDamp - nWorld[2] * vn * bounceScale;
+                    frag.angular_vel_rad_s[0] *= 0.7f;
+                    frag.angular_vel_rad_s[1] *= 0.7f;
+                    frag.angular_vel_rad_s[2] *= 0.7f;
+                }
+            }
+        }
+
         if (input.terrain != nullptr && input.terrain->isValid()) {
             const float groundY = input.terrain->sampleHeight(frag.pos[0], frag.pos[2]) + frag.base_scale[1] * 0.65f;
             if (frag.pos[1] <= groundY) {
                 frag.pos[1] = groundY;
                 if (frag.vel[1] < -0.5f) {
-                    frag.vel[1] = -frag.vel[1] * config_.bounce_restitution;
+                    frag.vel[1] = -frag.vel[1] * frag.bounce;
                     frag.vel[0] *= 0.62f;
                     frag.vel[2] *= 0.62f;
                     frag.angular_vel_rad_s[0] *= 0.6f;
@@ -497,62 +563,159 @@ void DirtClodSystem::shatterClod(
         });
     }
 
-    // Determine wheel backward eject direction and lateral vector
-    const auto fwd = normalizeVec3({wheel.longitudinal_world[0], 0.0f, wheel.longitudinal_world[2]});
-    const float spinSign = (wheel.angular_velocity_rad_s >= 0.0f) ? 1.0f : -1.0f;
-    const std::array<float, 3> backDir{-fwd[0] * spinSign, 0.0f, -fwd[2] * spinSign};
-    const std::array<float, 3> latDir{fwd[2], 0.0f, -fwd[0]};
-    const float speedScale = std::clamp(std::abs(wheel.angular_velocity_rad_s) * 0.25f, 0.6f, 2.2f);
-
     const std::size_t fragCount = 14u + (nextU32(prng_state_) % 11u); // 14..24 fragments
     for (std::size_t i = 0; i < fragCount; ++i) {
-        const std::size_t slot = acquireFragmentSlot();
-        auto& frag = fragments_[slot];
-        frag.active = true;
-        frag.age_sec = 0.0f;
-        frag.max_lifetime_sec = nextRange(prng_state_, config_.min_fragment_lifetime_sec, config_.max_fragment_lifetime_sec);
-        frag.current_scale_factor = 1.0f;
-        frag.mesh_variant = static_cast<std::uint8_t>(nextU32(prng_state_) % kMeshVariantCount);
-        frag.color = clod.color;
-        frag.roughness = clod.roughness;
+        spawnFragmentFromSurface(
+            clod.pos,
+            clod.radius_m * 0.75f,
+            wheel,
+            0.02f,
+            0.06f,
+            &clod.color,
+            false
+        );
+    }
+}
 
-        const float sz = nextRange(prng_state_, 0.02f, 0.06f);
-        frag.base_scale = {
-            sz * nextRange(prng_state_, 0.75f, 1.35f),
-            sz * nextRange(prng_state_, 0.65f, 1.25f),
-            sz * nextRange(prng_state_, 0.75f, 1.35f)
-        };
+void DirtClodSystem::emitSurfaceDebris(
+    std::size_t wheelIndex,
+    const DirtClodWheelInput& wheel,
+    float dt
+) noexcept {
+    if (wheelIndex >= 4 || !wheel.has_contact || wheel.frozen_in_ice) {
+        if (wheelIndex < 4) {
+            wheel_emit_accum_[wheelIndex] = 0.0f;
+        }
+        return;
+    }
+    const float angSpeed = std::abs(wheel.angular_velocity_rad_s);
+    const float rateScale = std::max(0.0f, wheel.surface.spawn_rate_scale);
+    if (angSpeed < 1.5f || rateScale <= 0.01f) {
+        wheel_emit_accum_[wheelIndex] = 0.0f;
+        return;
+    }
 
-        const float offAngle = nextRange(prng_state_, 0.0f, 2.0f * kPi);
-        const float offR = clod.radius_m * nextRange(prng_state_, 0.05f, 0.75f);
+    const float spinSpeed = angSpeed * 0.39f;
+    const float horizSpeed = std::hypot(wheel.wheel_velocity_mps[0], wheel.wheel_velocity_mps[2]);
+    const float slipActivity = std::max(0.0f, spinSpeed - horizSpeed * 0.85f) + 0.35f * spinSpeed;
+    if (slipActivity <= 1.2f) {
+        return;
+    }
+
+    wheel_emit_accum_[wheelIndex] += std::min(slipActivity * 3.5f, 24.0f) * rateScale * dt;
+    while (wheel_emit_accum_[wheelIndex] >= 1.0f) {
+        wheel_emit_accum_[wheelIndex] -= 1.0f;
+        spawnFragmentFromSurface(
+            wheel.world_pos,
+            0.16f,
+            wheel,
+            0.018f,
+            0.045f,
+            nullptr,
+            true
+        );
+    }
+}
+
+void DirtClodSystem::spawnFragmentFromSurface(
+    const std::array<float, 3>& originPos,
+    float scatterRadius,
+    const DirtClodWheelInput& wheel,
+    float baseScaleMin,
+    float baseScaleMax,
+    const std::array<float, 3>* overrideBaseColor,
+    bool directionalTireEject
+) noexcept {
+    const auto fwd = normalizeVec3({wheel.longitudinal_world[0], 0.0f, wheel.longitudinal_world[2]});
+    const float spinSign = (wheel.angular_velocity_rad_s >= 0.0f) ? 1.0f : -1.0f;
+    const std::array<float, 3> ejectDir{-fwd[0] * spinSign, 0.0f, -fwd[2] * spinSign};
+    const std::array<float, 3> latDir{fwd[2], 0.0f, -fwd[0]};
+
+    constexpr float kWheelRadiusM = 0.39f;
+    const float groundFwdVel = wheel.wheel_velocity_mps[0] * fwd[0] + wheel.wheel_velocity_mps[2] * fwd[2];
+    const float tireRimVel = wheel.angular_velocity_rad_s * kWheelRadiusM;
+    const float slipVel = tireRimVel - groundFwdVel;
+    const float rawLaunchSpeed = std::max(std::abs(slipVel), 0.35f * std::abs(tireRimVel)) + 0.12f * std::abs(groundFwdVel);
+    const float launchSpeed = std::clamp(rawLaunchSpeed * nextRange(prng_state_, 0.78f, 1.18f), 1.4f, 11.5f);
+
+    const std::size_t slot = acquireFragmentSlot();
+    auto& frag = fragments_[slot];
+    frag.active = true;
+    frag.age_sec = 0.0f;
+    frag.max_lifetime_sec = nextRange(prng_state_, config_.min_fragment_lifetime_sec, config_.max_fragment_lifetime_sec);
+    frag.current_scale_factor = 1.0f;
+    frag.mesh_variant = static_cast<std::uint8_t>(nextU32(prng_state_) % kMeshVariantCount);
+
+    const auto& srcColor = (overrideBaseColor != nullptr) ? *overrideBaseColor : wheel.surface.base_color;
+    const float jitter = std::max(0.0f, wheel.surface.color_jitter);
+    const float lumScale = 1.0f + ((jitter > 0.0f) ? nextRange(prng_state_, -jitter, jitter) : 0.0f);
+    frag.color = {
+        std::clamp(srcColor[0] * lumScale, 0.0f, 1.0f),
+        std::clamp(srcColor[1] * lumScale, 0.0f, 1.0f),
+        std::clamp(srcColor[2] * lumScale, 0.0f, 1.0f)
+    };
+    frag.roughness = std::clamp(wheel.surface.roughness, 0.05f, 1.0f);
+    frag.air_drag = std::max(0.0f, wheel.surface.air_drag);
+    frag.bounce = std::clamp(wheel.surface.bounce, 0.0f, 0.95f);
+
+    const float sizeScale = std::clamp(wheel.surface.size_scale, 0.15f, 3.0f);
+    const float flattenY = std::clamp(wheel.surface.flatten_y, 0.10f, 2.0f);
+    const float sz = nextRange(prng_state_, baseScaleMin, baseScaleMax) * sizeScale;
+    frag.base_scale = {
+        sz * nextRange(prng_state_, 0.75f, 1.35f),
+        sz * nextRange(prng_state_, 0.65f, 1.25f) * flattenY,
+        sz * nextRange(prng_state_, 0.75f, 1.35f)
+    };
+
+    if (directionalTireEject) {
+        const float rearOff = nextRange(prng_state_, 0.10f, 0.24f);
+        const float latOff = nextRange(prng_state_, -0.09f, 0.09f);
         frag.pos = {
-            clod.pos[0] + std::cos(offAngle) * offR,
-            clod.pos[1] + nextRange(prng_state_, 0.02f, 0.10f),
-            clod.pos[2] + std::sin(offAngle) * offR
+            originPos[0] + ejectDir[0] * rearOff + latDir[0] * latOff,
+            originPos[1] + nextRange(prng_state_, 0.02f, 0.07f),
+            originPos[2] + ejectDir[2] * rearOff + latDir[2] * latOff
         };
-
-        const float sideSign = (nextFloat01(prng_state_) < 0.5f) ? -1.0f : 1.0f;
-        const float latSpeed = sideSign * nextRange(prng_state_, 0.9f, 3.2f) * (0.7f + 0.3f * speedScale);
-        const float backSpeed = nextRange(prng_state_, 0.6f, 3.4f) * speedScale;
-        const float upSpeed = nextRange(prng_state_, 1.8f, 4.6f) * (0.75f + 0.25f * speedScale);
-
-        frag.vel = {
-            backDir[0] * backSpeed + latDir[0] * latSpeed + wheel.wheel_velocity_mps[0] * 0.25f,
-            upSpeed,
-            backDir[2] * backSpeed + latDir[2] * latSpeed + wheel.wheel_velocity_mps[2] * 0.25f
-        };
-
-        frag.rotation_rad = {
-            nextRange(prng_state_, 0.0f, 2.0f * kPi),
-            nextRange(prng_state_, 0.0f, 2.0f * kPi),
-            nextRange(prng_state_, 0.0f, 2.0f * kPi)
-        };
-        frag.angular_vel_rad_s = {
-            nextRange(prng_state_, -14.0f, 14.0f),
-            nextRange(prng_state_, -14.0f, 14.0f),
-            nextRange(prng_state_, -14.0f, 14.0f)
+    } else {
+        const float offAngle = nextRange(prng_state_, 0.0f, 2.0f * kPi);
+        const float offR = scatterRadius * nextRange(prng_state_, 0.05f, 1.0f);
+        frag.pos = {
+            originPos[0] + std::cos(offAngle) * offR,
+            originPos[1] + nextRange(prng_state_, 0.02f, 0.10f),
+            originPos[2] + std::sin(offAngle) * offR
         };
     }
+
+    const float maxConeRad = directionalTireEject ? 0.20f : 0.42f; // ~11.5 deg narrow rooster-tail cone
+    const float yawJitterRad = nextRange(prng_state_, -maxConeRad, maxConeRad);
+    const float cosYaw = std::cos(yawJitterRad);
+    const float sinYaw = std::sin(yawJitterRad);
+    const auto horizDir = normalizeVec3({
+        ejectDir[0] * cosYaw + latDir[0] * sinYaw,
+        0.0f,
+        ejectDir[2] * cosYaw + latDir[2] * sinYaw
+    });
+    const float pitchRad = nextRange(prng_state_, 0.21f, 0.56f); // 12..32 deg upward loft
+    const float horizSpeed = launchSpeed * std::cos(pitchRad);
+    const float upSpeed = launchSpeed * std::sin(pitchRad);
+
+    const float velCarry = directionalTireEject ? 0.10f : 0.20f;
+    frag.vel = {
+        horizDir[0] * horizSpeed + wheel.wheel_velocity_mps[0] * velCarry,
+        upSpeed,
+        horizDir[2] * horizSpeed + wheel.wheel_velocity_mps[2] * velCarry
+    };
+
+    frag.rotation_rad = {
+        nextRange(prng_state_, 0.0f, 2.0f * kPi),
+        nextRange(prng_state_, 0.0f, 2.0f * kPi),
+        nextRange(prng_state_, 0.0f, 2.0f * kPi)
+    };
+    const float spinRate = std::clamp(launchSpeed * 1.8f, 2.0f, 18.0f);
+    frag.angular_vel_rad_s = {
+        nextRange(prng_state_, -spinRate, spinRate),
+        nextRange(prng_state_, -spinRate, spinRate),
+        nextRange(prng_state_, -spinRate, spinRate)
+    };
 }
 
 std::size_t DirtClodSystem::acquireFragmentSlot() noexcept {

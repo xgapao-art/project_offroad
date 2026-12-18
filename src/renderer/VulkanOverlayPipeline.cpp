@@ -515,6 +515,90 @@ void appendAmbientTemperatureHudVertices(
     emitTextPass(tempLabel, valX, textY, kValScale, tempColor, outVertices, inOutWriteIndex);
 }
 
+std::string_view formatPrecipitationHudLabel(
+    offroad::world::PrecipitationMode mode,
+    float intensity,
+    float rainWeight,
+    float snowWeight,
+    float hailWeight
+) noexcept {
+    if (!std::isfinite(intensity) || intensity <= 1.0e-4f) {
+        return "DRY";
+    }
+    if (mode == offroad::world::PrecipitationMode::Hail || hailWeight >= 0.5f) {
+        return "HAILSTORM";
+    }
+    if (rainWeight > 0.15f && snowWeight > 0.15f) {
+        if (intensity < 0.35f) return "LIGHT SLEET";
+        if (intensity < 0.70f) return "SLEET";
+        return "HEAVY SLEET";
+    }
+    if (snowWeight >= rainWeight) {
+        if (intensity < 0.35f) return "LIGHT SNOW";
+        if (intensity < 0.65f) return "MOD SNOW";
+        if (intensity < 0.90f) return "HEAVY SNOW";
+        return "BLIZZARD";
+    }
+    if (intensity < 0.35f) return "LIGHT RAIN";
+    if (intensity < 0.65f) return "MOD RAIN";
+    if (intensity < 0.90f) return "HEAVY RAIN";
+    return "STORM RAIN";
+}
+
+void appendPrecipitationHudVertices(
+    offroad::world::PrecipitationMode mode,
+    float intensity,
+    float rainWeight,
+    float snowWeight,
+    float hailWeight,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept {
+    if (viewportWidth < 240.0f || viewportHeight < 160.0f || inOutWriteIndex + 30 > outVertices.size()) {
+        return;
+    }
+
+    constexpr float kPanelW = 164.0f;
+    constexpr float kPanelH = 32.0f;
+    constexpr float kMargin = 20.0f;
+    const float panelX = viewportWidth - kPanelW - kMargin;
+    const float panelY = 64.0f;
+
+    constexpr std::array<float, 4> kBgColor{0.04f, 0.05f, 0.07f, 0.64f};
+    constexpr std::array<float, 4> kBorderColor{0.78f, 0.82f, 0.86f, 0.28f};
+    emitQuad(panelX, panelY, panelX + kPanelW, panelY + kPanelH, kBgColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY, panelX + kPanelW, panelY + 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY + kPanelH - 1.0f, panelX + kPanelW, panelY + kPanelH, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY + 1.0f, panelX + 1.0f, panelY + kPanelH - 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX + kPanelW - 1.0f, panelY + 1.0f, panelX + kPanelW, panelY + kPanelH - 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+
+    const std::string_view label = formatPrecipitationHudLabel(mode, intensity, rainWeight, snowWeight, hailWeight);
+
+    std::array<float, 4> labelCol{0.74f, 0.78f, 0.84f, 1.0f};
+    if (intensity > 1.0e-4f) {
+        if (mode == offroad::world::PrecipitationMode::Hail || hailWeight >= 0.5f) {
+            labelCol = {0.98f, 0.84f, 0.38f, 1.0f};
+        } else if (rainWeight > 0.15f && snowWeight > 0.15f) {
+            labelCol = {0.62f, 0.84f, 0.98f, 1.0f};
+        } else if (snowWeight >= rainWeight) {
+            labelCol = {0.94f, 0.97f, 1.00f, 1.0f};
+        } else {
+            labelCol = {0.35f, 0.74f, 0.98f, 1.0f};
+        }
+    }
+
+    constexpr std::array<float, 4> kShadowCol{0.0f, 0.0f, 0.0f, 0.85f};
+    constexpr float kScale = 1.8f;
+    const float advance = 6.0f * kScale;
+    const float textWidth = label.empty() ? 0.0f : (static_cast<float>(label.size()) * advance - kScale);
+    const float textX = panelX + (kPanelW - textWidth) * 0.5f;
+    const float textY = panelY + 10.0f;
+    emitTextPass(label, textX + 1.2f, textY + 1.2f, kScale, kShadowCol, outVertices, inOutWriteIndex);
+    emitTextPass(label, textX, textY, kScale, labelCol, outVertices, inOutWriteIndex);
+}
+
 std::optional<VulkanOverlayPipeline> VulkanOverlayPipeline::create(
     VkDevice device,
     std::span<const std::uint8_t> vertexSpirv,

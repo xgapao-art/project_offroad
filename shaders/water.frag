@@ -236,26 +236,59 @@ void main() {
         discard;
     }
 
-    vec2 texel = 1.0 / vec2(textureSize(waterWaveMap, 0));
-    float worldStepX = 1.0 / max(pc.waterParams.w * float(textureSize(waterWaveMap, 0).x), 0.01);
-    float worldStepZ = 1.0 / max(pc.domainAndTime.x * float(textureSize(waterWaveMap, 0).y), 0.01);
-
-    float hC = inWaveH;
-    float hL = texture(waterWaveMap, inWaveUV - vec2(texel.x, 0.0)).r;
-    float hR = texture(waterWaveMap, inWaveUV + vec2(texel.x, 0.0)).r;
-    float hB = texture(waterWaveMap, inWaveUV - vec2(0.0, texel.y)).r;
-    float hT = texture(waterWaveMap, inWaveUV + vec2(0.0, texel.y)).r;
-    float waveVel = texture(waterWaveMap, inWaveUV).g;
-
     vec2 iceSample = texture(iceStateMap, inWaveUV).rg;
     float iceThickCm = iceSample.r * 25.0;
     float iceIntact = iceSample.g;
     float iceCover = smoothstep(0.004, 0.025, iceSample.r * 0.25) * iceIntact;
     float waveDamp = 1.0 - iceCover;
+    float shoreAlpha = smoothstep(0.0, 0.06, depth);
+
+    // Lagoon Ice mask & thickness factor evaluated up front so opaque ice skips open-water shading
+    float iceMask = smoothstep(0.004, 0.025, iceSample.r * 0.25) * smoothstep(0.18, 0.48, iceIntact);
+    float thickT = clamp((iceThickCm - 1.5) / 14.5, 0.0, 1.0);
+    float iceAlpha = mix(0.68, 0.98, thickT) * shoreAlpha;
+
+    vec3 lightDir = normalize(pc.sunDir.xyz);
+    vec3 viewDir = normalize(pc.cameraPos.xyz - inWorldPos);
+    vec3 halfVec = normalize(lightDir + viewDir);
+
+    if (iceMask >= 0.999 && iceAlpha >= 0.97) {
+        float frostNoise = fbmNoise(inWorldPos.xz * 1.65);
+        float crackNoise = 1.0 - abs(valueNoise(inWorldPos.xz * 4.2 + vec2(frostNoise * 1.4)) * 2.0 - 1.0);
+        float crackLine = smoothstep(0.86, 0.98, crackNoise);
+
+        vec3 thinGlazeCol = vec3(0.45, 0.57, 0.66);
+        vec3 thickIceCol = mix(vec3(0.72, 0.81, 0.88), vec3(0.89, 0.93, 0.96), frostNoise * 0.65 + 0.25);
+        vec3 iceAlbedo = mix(thinGlazeCol, thickIceCol, thickT);
+        iceAlbedo = mix(iceAlbedo, vec3(0.95, 0.97, 0.99), crackLine * (0.20 + 0.30 * thickT));
+
+        vec3 flatUp = normalize(vec3((frostNoise - 0.5) * 0.06, 1.0, (crackNoise - 0.5) * 0.06));
+        float iceNdotL = max(dot(flatUp, lightDir), 0.0);
+        float iceShadow = (iceNdotL > 0.0) ? computeShadowFactor(inShadowCoord, flatUp, lightDir) : 1.0;
+        float iceSpec = pow(max(dot(flatUp, halfVec), 0.0), mix(96.0, 28.0, thickT)) * iceShadow * mix(0.55, 0.18, thickT);
+        vec3 litIce = iceAlbedo * (vec3(0.28, 0.33, 0.38) + vec3(0.92, 0.90, 0.86) * (0.78 * iceNdotL * iceShadow))
+                    + vec3(1.0, 0.98, 0.95) * iceSpec;
+
+        outColor = vec4(litIce, iceAlpha);
+        return;
+    }
+
+    vec2 texel = 1.0 / vec2(textureSize(waterWaveMap, 0));
+    float worldStepX = 1.0 / max(pc.waterParams.w * float(textureSize(waterWaveMap, 0).x), 0.01);
+    float worldStepZ = 1.0 / max(pc.domainAndTime.x * float(textureSize(waterWaveMap, 0).y), 0.01);
+
+    float hL = texture(waterWaveMap, inWaveUV - vec2(texel.x, 0.0)).r;
+    float hR = texture(waterWaveMap, inWaveUV + vec2(texel.x, 0.0)).r;
+    float hB = texture(waterWaveMap, inWaveUV - vec2(0.0, texel.y)).r;
+    float hT = texture(waterWaveMap, inWaveUV + vec2(0.0, texel.y)).r;
 
     float t = pc.domainAndTime.y;
-    vec2 windGrad = windRippleGradient(inWorldPos.xz, depth) * waveDamp;
-    vec2 bubbleGrad = bubbleRippleGradient(inWorldPos.xz, pc.domainAndTime.w, depth) * waveDamp;
+    vec2 windGrad = vec2(0.0);
+    vec2 bubbleGrad = vec2(0.0);
+    if (waveDamp > 0.001) {
+        windGrad = windRippleGradient(inWorldPos.xz, depth) * waveDamp;
+        bubbleGrad = bubbleRippleGradient(inWorldPos.xz, pc.domainAndTime.w, depth) * waveDamp;
+    }
 
     vec3 n = normalize(vec3(
         ((hL - hR) / (2.0 * worldStepX)) * waveDamp + windGrad.x + bubbleGrad.x,
@@ -263,8 +296,6 @@ void main() {
         ((hB - hT) / (2.0 * worldStepZ)) * waveDamp + windGrad.y + bubbleGrad.y
     ));
 
-    vec3 lightDir = normalize(pc.sunDir.xyz);
-    vec3 viewDir = normalize(pc.cameraPos.xyz - inWorldPos);
     float ndotl = max(dot(n, lightDir), 0.0);
     float shadow = (ndotl > 0.0) ? computeShadowFactor(inShadowCoord, n, lightDir) : 1.0;
 
@@ -278,7 +309,6 @@ void main() {
     vec3 waterBody = mix(shallowColor, deepColor, absorb);
 
     vec3 skyReflect = vec3(0.32, 0.44, 0.56);
-    vec3 halfVec = normalize(lightDir + viewDir);
     float spec = pow(max(dot(n, halfVec), 0.0), 72.0) * shadow * 0.65;
 
     vec3 litBody = waterBody * (vec3(0.14, 0.17, 0.18) + vec3(0.95, 0.92, 0.86) * (0.85 * ndotl * shadow));
@@ -298,11 +328,14 @@ void main() {
         float foamDensity = mix(0.55, 0.78, smoothstep(0.15, 0.60, baseFoam));
         foam = smoothstep(threshLow, threshHigh, patC) * smoothstep(0.015, 0.12, baseFoam) * foamDensity;
 
-        // Subtle bubble normal relief so foam catches sunlight instead of looking like a flat 2D decal
-        const float eps = 0.035;
-        float patX = foamPattern(inWorldPos.xz + vec2(eps, 0.0), t);
-        float patZ = foamPattern(inWorldPos.xz + vec2(0.0, eps), t);
-        vec3 nFoam = normalize(n + vec3((patC - patX) * 2.2, 0.0, (patC - patZ) * 2.2));
+        // Gate 3x Voronoi/FBM normal perturbation to stronger wake foam (baseFoam > 0.10)
+        vec3 nFoam = n;
+        if (baseFoam > 0.10) {
+            const float eps = 0.035;
+            float patX = foamPattern(inWorldPos.xz + vec2(eps, 0.0), t);
+            float patZ = foamPattern(inWorldPos.xz + vec2(0.0, eps), t);
+            nFoam = normalize(n + vec3((patC - patX) * 2.2, 0.0, (patC - patZ) * 2.2));
+        }
         float foamNdotL = max(dot(nFoam, lightDir), 0.0);
         vec3 foamAmbient = vec3(0.30, 0.36, 0.40);
         vec3 foamSun = vec3(0.95, 0.92, 0.85) * (foamNdotL * shadow * 0.72);
@@ -311,13 +344,9 @@ void main() {
 
     color = mix(color, foamColor, foam);
 
-    float shoreAlpha = smoothstep(0.0, 0.06, depth);
     float alpha = clamp(mix(0.42, 0.90, max(absorb, fresnel * 0.6)) + foam * 0.28, 0.0, 0.96) * shoreAlpha;
 
-    // Lagoon Ice overlay (R = normalized thickness [0..25cm], G = intact_mask)
-    float iceMask = smoothstep(0.004, 0.025, iceSample.r * 0.25) * smoothstep(0.18, 0.48, iceIntact);
     if (iceMask > 0.001) {
-        float thickT = clamp((iceThickCm - 1.5) / 14.5, 0.0, 1.0);
         float frostNoise = fbmNoise(inWorldPos.xz * 1.65);
         float crackNoise = 1.0 - abs(valueNoise(inWorldPos.xz * 4.2 + vec2(frostNoise * 1.4)) * 2.0 - 1.0);
         float crackLine = smoothstep(0.86, 0.98, crackNoise);
@@ -333,12 +362,13 @@ void main() {
 
         vec3 flatUp = normalize(vec3((frostNoise - 0.5) * 0.06, 1.0, (crackNoise - 0.5) * 0.06));
         float iceNdotL = max(dot(flatUp, lightDir), 0.0);
-        float iceShadow = (iceNdotL > 0.0) ? computeShadowFactor(inShadowCoord, flatUp, lightDir) : 1.0;
+        float iceShadow = (iceNdotL > 0.0)
+            ? ((ndotl > 0.0) ? shadow : computeShadowFactor(inShadowCoord, flatUp, lightDir))
+            : 1.0;
         float iceSpec = pow(max(dot(flatUp, halfVec), 0.0), mix(96.0, 28.0, thickT)) * iceShadow * mix(0.55, 0.18, thickT);
         vec3 litIce = iceAlbedo * (vec3(0.28, 0.33, 0.38) + vec3(0.92, 0.90, 0.86) * (0.78 * iceNdotL * iceShadow))
                     + vec3(1.0, 0.98, 0.95) * iceSpec;
 
-        float iceAlpha = mix(0.68, 0.98, thickT) * shoreAlpha;
         color = mix(color, litIce, iceMask);
         alpha = mix(alpha, iceAlpha, iceMask);
     }

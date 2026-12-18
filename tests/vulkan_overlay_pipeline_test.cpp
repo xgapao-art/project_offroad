@@ -312,6 +312,26 @@ void testAmbientTemperatureHudPlacementAndColors() {
     CHECK(blueColdCount > 30);
 }
 
+void testPrecipitationHudPlacementAndLabels() {
+    using namespace offroad::world;
+    CHECK(offroad::renderer::formatPrecipitationHudLabel(PrecipitationMode::Auto, 0.0f, 0.0f, 0.0f, 0.0f) == "DRY");
+    CHECK(offroad::renderer::formatPrecipitationHudLabel(PrecipitationMode::Auto, 0.25f, 1.0f, 0.0f, 0.0f) == "LIGHT RAIN");
+    CHECK(offroad::renderer::formatPrecipitationHudLabel(PrecipitationMode::Auto, 0.80f, 0.0f, 1.0f, 0.0f) == "HEAVY SNOW");
+    CHECK(offroad::renderer::formatPrecipitationHudLabel(PrecipitationMode::Hail, 0.90f, 0.1f, 0.0f, 0.9f) == "HAILSTORM");
+
+    std::vector<offroad::renderer::OverlayVertex> verts(4096);
+    std::size_t writeIdx = 0;
+    offroad::renderer::appendPrecipitationHudVertices(
+        PrecipitationMode::Auto, 0.50f, 1.0f, 0.0f, 0.0f, 1920.0f, 1080.0f, verts, writeIdx
+    );
+    CHECK(writeIdx > 30);
+    CHECK((writeIdx % 6) == 0);
+    for (std::size_t i = 0; i < writeIdx; ++i) {
+        CHECK(verts[i].x >= 1700.0f && verts[i].x <= 1920.0f);
+        CHECK(verts[i].y >= 60.0f && verts[i].y <= 110.0f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -320,6 +340,7 @@ int main() {
     testLongDiagnosticOverlayColorsAreConsistent();
     testVehicleInstrumentHudFormattingAndLayout();
     testAmbientTemperatureHudPlacementAndColors();
+    testPrecipitationHudPlacementAndLabels();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

@@ -2,6 +2,7 @@
 
 #include "assets/AssetModel.hpp"
 #include "world/TerrainData.hpp"
+#include "world/WindSystem.hpp"
 
 #include <array>
 #include <cstddef>
@@ -34,6 +35,8 @@ struct LagoonIceConfig {
     float fracture_refreeze_delay_sec = 3.5f;
     /// Linear melt rate above 0 C (m / (degC * s)).
     float melt_rate_per_deg_sec = 0.0025f;
+    /// Equilibrium ice thickness per degree below 0 C (m / degC), capped at max_thickness_m.
+    float equilibrium_m_per_deg_c = 0.017f;
     float max_thickness_m = 0.25f;
 
     /// Gold's formula coefficient: capacity_kg = gold_coeff_a * (thickness_cm^2).
@@ -71,6 +74,22 @@ struct IceChunk {
     std::uint8_t mesh_variant = 0;
 };
 
+struct LagoonWaveImpulse {
+    bool active = false;
+    float pos_x = 0.0f;
+    float pos_z = 0.0f;
+    float spawn_time_sec = 0.0f;
+    float amplitude_m = 0.030f;
+    float speed_mps = 1.95f;
+    float freq_rad_per_m = 3.2f;
+};
+
+struct WaveSurfaceSample {
+    float height_offset_m = 0.0f;
+    float grad_x = 0.0f;
+    float grad_z = 0.0f;
+};
+
 enum class LagoonIceState {
     OpenWater,
     ThinIce,
@@ -89,6 +108,7 @@ struct LagoonIceDiagnostics {
 class LagoonIceSystem {
 public:
     static constexpr std::size_t kMaxChunks = 192;
+    static constexpr std::size_t kMaxWaveImpulses = 24;
 
     LagoonIceSystem() noexcept;
 
@@ -97,9 +117,34 @@ public:
 
     void reset() noexcept;
     void update(float airTemperatureC, float deltaSeconds) noexcept;
+    void update(
+        float airTemperatureC,
+        float deltaSeconds,
+        const WindState& wind,
+        float waveTimeSec = -1.0f
+    ) noexcept;
+
+    void recordWaveImpulse(
+        float worldX,
+        float worldZ,
+        float amplitudeM = 0.032f,
+        float speedMps = 1.95f,
+        float freqRadPerM = 3.2f
+    ) noexcept;
+
+    [[nodiscard]]
+    WaveSurfaceSample sampleWaveSurface(
+        float worldX,
+        float worldZ,
+        float timeSec,
+        const WindState& wind
+    ) const noexcept;
 
     /// Helper for tests and instant scene setup: sets all water cells to `min(thicknessM, water_depth)`.
     void setUniformThickness(float thicknessM) noexcept;
+
+    [[nodiscard]]
+    float targetThicknessForTemperature(float airTemperatureC) const noexcept;
 
     [[nodiscard]]
     IceSample sampleAt(float worldX, float worldZ) const noexcept;
@@ -116,6 +161,9 @@ public:
         float loadMassKg
     ) noexcept;
 
+    /// Extends refreeze delay in cells actively disturbed by a moving vehicle in open/broken water.
+    void disturbWake(float worldX, float worldZ, float radiusM, float minDelaySec = 2.5f) noexcept;
+
     void notifyBreakingThisStep(bool breaking) noexcept;
     void updateDiagnostics(float vehicleX, float vehicleZ, float loadMassKg, float iceEntrapment = 0.0f) noexcept;
 
@@ -131,7 +179,8 @@ public:
     void clearGpuDirty() noexcept;
 
 private:
-    void rebuildGpuBytes() noexcept;
+    void rebuildGpuBytes() const noexcept;
+    float evalWaveHeightAt(float worldX, float worldZ, float timeSec, const WindState& wind) const noexcept;
     void spawnChunk(
         float worldX,
         float worldZ,
@@ -146,12 +195,16 @@ private:
     std::vector<float> intact_mask_;
     std::vector<float> refreeze_delay_sec_;
     std::vector<float> water_depth_m_;
-    std::vector<std::uint8_t> gpu_bytes_;
+    mutable std::vector<std::uint8_t> gpu_bytes_;
+    mutable bool grid_dirty_ = false;
     bool gpu_dirty_ = true;
 
     std::array<IceChunk, kMaxChunks> chunks_{};
     std::size_t chunk_write_idx_ = 0;
     std::size_t active_chunk_count_ = 0;
+    std::array<LagoonWaveImpulse, kMaxWaveImpulses> wave_impulses_{};
+    std::size_t wave_write_idx_ = 0;
+    float wave_clock_sec_ = 0.0f;
     std::uint32_t prng_state_ = 0x1CE51AB5u;
 
     LagoonIceDiagnostics diagnostics_{};

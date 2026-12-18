@@ -9,6 +9,8 @@
 
 namespace offroad::world {
 
+class LagoonIceSystem;
+
 struct ExhaustSmokeConfig {
     /// Local tailpipe outlet position in Defender 90 chassis coordinates (rear-left under bumper).
     std::array<float, 3> exhaust_local_pos{-0.62f, 0.31f, 1.96f};
@@ -58,6 +60,7 @@ struct ExhaustSmokeInput {
     float water_min_z = 0.0f;
     float water_size_x = 0.0f;
     float water_size_z = 0.0f;
+    const LagoonIceSystem* ice_system = nullptr;
 };
 
 struct SmokeParticle {
