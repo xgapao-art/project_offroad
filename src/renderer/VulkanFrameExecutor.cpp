@@ -148,7 +148,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const EnvCubemapPassData* envCubemap,
     const VehicleWetnessUploadData* vehicleWetness,
     const VehicleWetnessUploadData* lagoonIce,
-    const PrecipitationDrawData* precipitation
+    const PrecipitationDrawData* precipitation,
+    const VehicleWetnessUploadData* snowMask
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -176,7 +177,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         envCubemap,
         vehicleWetness,
         lagoonIce,
-        precipitation
+        precipitation,
+        snowMask
     );
 }
 
@@ -232,7 +234,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const EnvCubemapPassData* envCubemap,
     const VehicleWetnessUploadData* vehicleWetness,
     const VehicleWetnessUploadData* lagoonIce,
-    const PrecipitationDrawData* precipitation
+    const PrecipitationDrawData* precipitation,
+    const VehicleWetnessUploadData* snowMask
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -664,9 +667,11 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
         VkImageMemoryBarrier toTransferDst{};
         toTransferDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        toTransferDst.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toTransferDst.srcAccessMask = upload->preserve_existing ? VK_ACCESS_SHADER_READ_BIT : 0;
         toTransferDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        toTransferDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toTransferDst.oldLayout = upload->preserve_existing
+            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            : VK_IMAGE_LAYOUT_UNDEFINED;
         toTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         toTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -674,7 +679,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         toTransferDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         ops_.cmd_pipeline_barrier(
             cmd,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            upload->preserve_existing
+                ? (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &toTransferDst
         );
@@ -684,7 +691,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         region.bufferRowLength = 0;
         region.bufferImageHeight = 0;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageOffset = {0, 0, 0};
+        region.imageOffset = upload->offset;
         region.imageExtent = upload->extent;
         ops_.cmd_copy_buffer_to_image(
             cmd,
@@ -708,12 +715,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         ops_.cmd_pipeline_barrier(
             cmd,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &toShaderRead
         );
     };
     uploadStagingImage(vehicleWetness);
     uploadStagingImage(lagoonIce);
+    uploadStagingImage(snowMask);
 
     if (envCubemap != nullptr &&
         envCubemap->color_image != VK_NULL_HANDLE &&

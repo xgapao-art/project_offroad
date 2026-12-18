@@ -8,8 +8,25 @@ layout(location = 3) in vec2 inTexCoord0;
 layout(set = 0, binding = 1) uniform SceneUniforms {
     mat4 viewProj;
     mat4 lightViewProj;
+    vec4 cameraPos;
+    mat4 view;
+    mat4 proj;
+    mat4 invProj;
+    mat4 vehicleInvWorld;
+    vec4 vehicleBoundsMin;
+    vec4 vehicleBoundsMax;
+    vec4 wheelInnerMud;
+    vec4 wheelOuterMud;
+    vec4 wheelWetness;
+    vec4 wheelCleanInnerR;
+    vec4 wheelCenterLocal[4];
+    vec4 sandDust;
+    vec4 snowParams; // x=depth_m, y=wetness, z=vehicle_snow_scale, w=water_level_y
+    vec4 snowCoat;
+    vec4 lagoonBounds; // min_x, min_z, max_x, max_z
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
+layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
@@ -66,25 +83,113 @@ float evaluateRutDisplacement(vec2 worldXZ, float sandF) {
     return -trough * maxTroughDepth + berm * maxBermHeight;
 }
 
+float evaluateSnowAboveWaterVert(vec2 worldXZ, float baseWorldY) {
+    if (scene.lagoonBounds.z <= scene.lagoonBounds.x || scene.lagoonBounds.w <= scene.lagoonBounds.y) {
+        return 1.0;
+    }
+    float inLagoonX = smoothstep(scene.lagoonBounds.x, scene.lagoonBounds.x + 1.0, worldXZ.x)
+                    * (1.0 - smoothstep(scene.lagoonBounds.z - 1.0, scene.lagoonBounds.z, worldXZ.x));
+    float inLagoonZ = smoothstep(scene.lagoonBounds.y, scene.lagoonBounds.y + 1.0, worldXZ.y)
+                    * (1.0 - smoothstep(scene.lagoonBounds.w - 1.0, scene.lagoonBounds.w, worldXZ.y));
+    float inLagoon = inLagoonX * inLagoonZ;
+    float underWater = 1.0 - smoothstep(scene.snowParams.w - 0.06, scene.snowParams.w + 0.04, baseWorldY);
+    return 1.0 - inLagoon * underWater;
+}
+
+float evaluateSnowDisplacement(vec2 worldXZ, float snowDepth, float slopeSnow, float aboveWater) {
+    if (snowDepth <= 0.002 || slopeSnow <= 0.001 || aboveWater <= 0.001) {
+        return 0.0;
+    }
+    vec2 snowUV = (worldXZ - vec2(-80.0)) / 160.0;
+    if (snowUV.x < 0.0 || snowUV.x > 1.0 || snowUV.y < 0.0 || snowUV.y > 1.0) {
+        return snowDepth * slopeSnow * aboveWater;
+    }
+    float du = 0.18 / 160.0;
+    float cC = textureLod(snowMaskMap, snowUV, 0.0).r;
+    float cL = textureLod(snowMaskMap, snowUV - vec2(du, 0.0), 0.0).r;
+    float cR = textureLod(snowMaskMap, snowUV + vec2(du, 0.0), 0.0).r;
+    float cT = textureLod(snowMaskMap, snowUV - vec2(0.0, du), 0.0).r;
+    float cB = textureLod(snowMaskMap, snowUV + vec2(0.0, du), 0.0).r;
+    float cleared = cC * 0.40 + (cL + cR + cT + cB) * 0.15;
+
+    // 4-corner diagonal bilinear tent filter (~0.34 m half-span) on pushed berm so curved ridges
+    // span terrain triangles smoothly with zero diagonal sawtooth spikes.
+    float dB = 0.34 / 160.0;
+    float pushedBerm = 0.25 * (
+        textureLod(snowMaskMap, snowUV + vec2(-dB, -dB), 0.0).b +
+        textureLod(snowMaskMap, snowUV + vec2( dB, -dB), 0.0).b +
+        textureLod(snowMaskMap, snowUV + vec2(-dB,  dB), 0.0).b +
+        textureLod(snowMaskMap, snowUV + vec2( dB,  dB), 0.0).b
+    );
+
+    float duW = 0.46 / 160.0;
+    float wMax = max(
+        max(textureLod(snowMaskMap, snowUV - vec2(duW, 0.0), 0.0).r, textureLod(snowMaskMap, snowUV + vec2(duW, 0.0), 0.0).r),
+        max(textureLod(snowMaskMap, snowUV - vec2(0.0, duW), 0.0).r, textureLod(snowMaskMap, snowUV + vec2(0.0, duW), 0.0).r)
+    );
+    float rutRim = smoothstep(0.18, 0.65, wMax) * (1.0 - smoothstep(0.05, 0.38, cleared));
+
+    // Actual snowpack depth minus carved swath/ruts plus bumper-pushed bow wave & trench berms
+    float h = snowDepth * (1.0 - cleared * 0.92) + pushedBerm * 0.90 + rutRim * min(snowDepth * 0.22, 0.055);
+    return h * slopeSnow * aboveWater;
+}
+
 void main() {
     vec4 worldPos = pc.model * vec4(inPosition, 1.0);
     vec3 worldNormal = normalize(mat3(pc.model) * inNormal);
 
-    // Real 3D terrain vertex displacement for carved tire ruts and displaced side berms
+    // Real 3D terrain vertex displacement for carved tire ruts, displaced side berms, and 3D snow depth
     if (pc.flags.y != 0u) {
         float sandF = evaluateSandFactorVert(worldPos.xz);
-        float disp = evaluateRutDisplacement(worldPos.xz, sandF);
+        float snowDepth = scene.snowParams.x;
+        float aboveWater = evaluateSnowAboveWaterVert(worldPos.xz, worldPos.y);
+        float slopeSnow = smoothstep(0.42, 0.72, worldNormal.y);
+
+        float disp = evaluateRutDisplacement(worldPos.xz, sandF)
+                   + evaluateSnowDisplacement(worldPos.xz, snowDepth, slopeSnow, aboveWater);
         if (abs(disp) > 1.0e-4) {
             worldPos.y += disp;
             float eps = 0.25;
-            float dX0 = evaluateRutDisplacement(worldPos.xz + vec2(-eps, 0.0), sandF);
-            float dX1 = evaluateRutDisplacement(worldPos.xz + vec2( eps, 0.0), sandF);
-            float dZ0 = evaluateRutDisplacement(worldPos.xz + vec2(0.0, -eps), sandF);
-            float dZ1 = evaluateRutDisplacement(worldPos.xz + vec2(0.0,  eps), sandF);
+            float dX0 = evaluateRutDisplacement(worldPos.xz + vec2(-eps, 0.0), sandF)
+                      + evaluateSnowDisplacement(worldPos.xz + vec2(-eps, 0.0), snowDepth, slopeSnow, aboveWater);
+            float dX1 = evaluateRutDisplacement(worldPos.xz + vec2( eps, 0.0), sandF)
+                      + evaluateSnowDisplacement(worldPos.xz + vec2( eps, 0.0), snowDepth, slopeSnow, aboveWater);
+            float dZ0 = evaluateRutDisplacement(worldPos.xz + vec2(0.0, -eps), sandF)
+                      + evaluateSnowDisplacement(worldPos.xz + vec2(0.0, -eps), snowDepth, slopeSnow, aboveWater);
+            float dZ1 = evaluateRutDisplacement(worldPos.xz + vec2(0.0,  eps), sandF)
+                      + evaluateSnowDisplacement(worldPos.xz + vec2(0.0,  eps), snowDepth, slopeSnow, aboveWater);
             vec3 gradWorld = vec3((dX1 - dX0) / (2.0 * eps), 0.0, (dZ1 - dZ0) / (2.0 * eps));
             vec3 tangentGrad = gradWorld - worldNormal * dot(worldNormal, gradWorld);
             worldNormal = normalize(worldNormal - tangentGrad);
         }
+    } else if (pc.emissiveColor.w > 0.5 && (pc.flags.z == 0u || pc.flags.z == 1u) &&
+               (scene.snowParams.x > 0.02 || scene.vehicleBoundsMin.w > 0.05 || scene.wheelCenterLocal[0].w > 0.05)) {
+        // Crack-free position-only snow cap cushion on Defender roof, bonnet, wing tops, and bumper top bar
+        // (uses inPosition strictly so split-normal corners stay watertight; excludes wheels, glass, lights, COL_*/SOCKET_*)
+        float roofCov = smoothstep(0.02, 0.14, scene.snowParams.x) * smoothstep(0.15, 0.85, scene.snowParams.z);
+        float roofInterior = smoothstep(1.92, 1.98, inPosition.y)
+                           * (1.0 - smoothstep(0.55, 0.74, abs(inPosition.x)))
+                           * smoothstep(-0.34, -0.10, inPosition.z)
+                           * (1.0 - smoothstep(1.52, 1.78, inPosition.z));
+
+        float hoodCov = max(roofCov, smoothstep(0.12, 0.85, scene.wheelCenterLocal[0].w));
+        float bonnetInterior = smoothstep(1.12, 1.17, inPosition.y)
+                             * (1.0 - smoothstep(1.24, 1.30, inPosition.y))
+                             * (1.0 - smoothstep(0.42, 0.72, abs(inPosition.x)))
+                             * smoothstep(-1.78, -1.56, inPosition.z)
+                             * (1.0 - smoothstep(-0.74, -0.52, inPosition.z));
+
+        float bumperCov = smoothstep(0.12, 0.88, scene.vehicleBoundsMin.w);
+        float bumperTopCap = smoothstep(0.47, 0.51, inPosition.y)
+                           * (1.0 - smoothstep(0.525, 0.56, inPosition.y))
+                           * (1.0 - smoothstep(0.55, 0.82, abs(inPosition.x)))
+                           * smoothstep(-1.98, -1.91, inPosition.z)
+                           * (1.0 - smoothstep(-1.82, -1.76, inPosition.z));
+
+        float crownLift = max(roofInterior * roofCov * 0.032,
+                              max(bonnetInterior * hoodCov * 0.042,
+                                  bumperTopCap * bumperCov * 0.032));
+        worldPos.y += crownLift;
     }
 
     gl_Position = scene.viewProj * worldPos;

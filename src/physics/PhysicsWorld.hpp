@@ -2,11 +2,13 @@
 
 #include "assets/AssetModel.hpp"
 #include "world/LagoonIceSystem.hpp"
+#include "world/SnowAccumulationSystem.hpp"
 #include "world/TerrainData.hpp"
 #include "world/TireTrackSystem.hpp"
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +35,13 @@ struct ChassisBodyConfig {
     float friction = 0.7f;
     float restitution = 0.0f;
     std::array<float, 3> initial_position{0.0f, 0.0f, 0.0f};
+    /// Data-driven vehicle clearances in root local space (m), derived from GLB bumper/chassis meshes.
+    float front_bumper_bottom_y = 0.360f;
+    float rear_bumper_bottom_y = 0.320f;
+    float underbody_clearance_m = 0.280f;
+    float bumper_half_width_m = 0.875f;
+    float front_bumper_z_offset_m = 1.970f;
+    float rear_bumper_z_offset_m = 1.980f;
     /// Optional data-driven COL_* shapes extracted from a GLB asset (root space).
     /// When empty, falls back to the single BoxShape defined by half_extents / center_offset_y.
     std::vector<offroad::assets::AssetColliderPart> colliders;
@@ -113,6 +122,7 @@ struct WheelTelemetry {
     float longitudinal_slip = 0.0f;
     float lateral_slip_deg = 0.0f;
     float sand_factor = 0.0f;
+    float snow_depth_m = 0.0f;
     float wheel_sinkage_m = 0.0f;
     float wheel_dig_rate_mps = 0.0f;
     bool has_contact = false;
@@ -174,6 +184,8 @@ struct VehicleTelemetry {
     bool brake_lights_on = false;
     bool reverse_lights_on = false;
     bool low_range_enabled = false;
+    bool four_wheel_drive_enabled = false;
+    bool diff_locks_enabled = false;
     int current_gear = 0;
     float engine_rpm = 0.0f;
     float chassis_speed_mps = 0.0f;
@@ -189,7 +201,27 @@ struct VehicleTelemetry {
     float lateral_acceleration_g = 0.0f;
     bool com_height_valid = false;
     float com_height_above_ground_m = 0.0f;
+    bool actively_plowing_snow = false;
+    bool reverse_plowing_snow = false;
+    bool underbody_stuck_in_snow = false;
+    float bumper_snow_pile_m3 = 0.0f;
+    float bumper_cutting_depth_m = 0.0f;
+    float bumper_spray_speed_mps = 0.0f;
+    std::array<float, 3> bumper_corner_left_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> bumper_corner_right_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> bumper_spray_dir_left_xz{-0.85f, 0.0f, -0.52f};
+    std::array<float, 3> bumper_spray_dir_right_xz{0.85f, 0.0f, -0.52f};
     TerrainSlopeEstimate terrain_slope{};
+};
+
+struct DrivetrainState {
+    bool four_wheel_drive = false;
+    bool diff_locks_enabled = false;
+    float front_torque_ratio = 0.0f;
+    float rear_torque_ratio = 1.0f;
+    float center_limited_slip_ratio = std::numeric_limits<float>::max();
+    float front_limited_slip_ratio = std::numeric_limits<float>::max();
+    float rear_limited_slip_ratio = std::numeric_limits<float>::max();
 };
 
 /// Computes approximate longitudinal and lateral terrain slope from per-wheel contact normals.
@@ -301,6 +333,21 @@ public:
     [[nodiscard]]
     bool isLowRange() const noexcept;
 
+    void setFourWheelDrive(bool enabled) noexcept;
+    void toggleFourWheelDrive() noexcept;
+
+    [[nodiscard]]
+    bool isFourWheelDrive() const noexcept;
+
+    void setDiffLocks(bool enabled) noexcept;
+    void toggleDiffLocks() noexcept;
+
+    [[nodiscard]]
+    bool isDiffLocksEnabled() const noexcept;
+
+    [[nodiscard]]
+    DrivetrainState drivetrainState() const noexcept;
+
     [[nodiscard]]
     bool hasStartedSimulation() const noexcept;
 
@@ -391,6 +438,8 @@ public:
     WaterInteractionSample waterInteractionSample() const noexcept;
 
     void setLagoonIceSystem(offroad::world::LagoonIceSystem* iceSystem) noexcept;
+
+    void setSnowAccumulationSystem(offroad::world::SnowAccumulationSystem* snowSystem) noexcept;
 
     [[nodiscard]]
     bool isWheelOnIce(std::size_t wheelIndex) const noexcept;

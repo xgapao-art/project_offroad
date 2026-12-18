@@ -207,6 +207,8 @@ add_library(project_offroad_world STATIC
     src/world/GrassSystem.hpp
     src/world/LagoonIceSystem.cpp
     src/world/LagoonIceSystem.hpp
+    src/world/SnowAccumulationSystem.cpp
+    src/world/SnowAccumulationSystem.hpp
     src/world/PrecipitationSystem.cpp
     src/world/PrecipitationSystem.hpp
     src/world/TerrainData.cpp

@@ -116,6 +116,8 @@ struct VehicleWetnessUploadData {
     VkImage image = VK_NULL_HANDLE;
     std::span<const VulkanBuffer> frame_staging_buffers;
     VkExtent3D extent{12, 40, 24};
+    VkOffset3D offset{0, 0, 0};
+    bool preserve_existing = false;
 };
 
 struct GrassDrawData {
@@ -380,7 +382,8 @@ public:
         const EnvCubemapPassData* envCubemap = nullptr,
         const VehicleWetnessUploadData* vehicleWetness = nullptr,
         const VehicleWetnessUploadData* lagoonIce = nullptr,
-        const PrecipitationDrawData* precipitation = nullptr
+        const PrecipitationDrawData* precipitation = nullptr,
+        const VehicleWetnessUploadData* snowMask = nullptr
     );
 
     [[nodiscard]]
@@ -422,7 +425,8 @@ public:
         const EnvCubemapPassData* envCubemap = nullptr,
         const VehicleWetnessUploadData* vehicleWetness = nullptr,
         const VehicleWetnessUploadData* lagoonIce = nullptr,
-        const PrecipitationDrawData* precipitation = nullptr
+        const PrecipitationDrawData* precipitation = nullptr,
+        const VehicleWetnessUploadData* snowMask = nullptr
     );
 
     [[nodiscard]]

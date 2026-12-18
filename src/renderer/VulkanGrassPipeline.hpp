@@ -15,7 +15,7 @@ namespace offroad::renderer {
 struct GrassPushConstants {
     float camera_pos[4]{0.0f, 0.0f, 0.0f, 100.0f}; // xyz = camera pos, w = max fade distance
     float wind_vel_time[4]{0.0f, 0.0f, 0.0f, 0.0f}; // x = wind_x, y = wind_z, z = time_sec, w = turbulence
-    float wind_params[4]{0.0f, 0.0f, 0.0f, 0.0f}; // x = base_speed, y = gust_strength, z/w = reserved
+    float wind_params[4]{0.0f, 0.0f, 0.0f, 0.0f}; // x = base_speed, y = gust_strength, z = cold_frost_factor, w = reserved
 };
 
 static_assert(sizeof(GrassPushConstants) == 48);

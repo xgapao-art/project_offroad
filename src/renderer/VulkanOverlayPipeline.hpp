@@ -80,7 +80,9 @@ void appendVehicleInstrumentHudVertices(
     std::span<OverlayVertex> outVertices,
     std::size_t& inOutWriteIndex,
     bool parkingBrakeEngaged = false,
-    bool lowRange = false
+    bool lowRange = false,
+    bool fourWheelDrive = false,
+    bool diffLocksEnabled = false
 ) noexcept;
 
 /// Formats ambient air temperature in Celsius into `outBuf` (e.g. "+10.0 C", "0.0 C", "-5.0 C").

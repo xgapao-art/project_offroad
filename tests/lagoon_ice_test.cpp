@@ -101,6 +101,8 @@ int main() {
     VehicleSuspensionConfig vCfg{};
     vCfg.chassis.initial_position = {deepX, lagoon.water_level_y + 0.45f, deepZ};
     assert(world->createSuspendedVehicle(vCfg, err));
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
     world->setPaused(false);
 
     for (int i = 0; i < 60; ++i) {
@@ -148,6 +150,8 @@ int main() {
     world->setHandBrakeTarget(1.0f);
     vCfg.chassis.initial_position = {deepX, lagoon.water_level_y + 0.35f, deepZ};
     assert(world->createSuspendedVehicle(vCfg, err));
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
     world->setPaused(false);
     world->setLagoonIceSystem(&iceCold);
     for (int i = 0; i < 60; ++i) {
@@ -189,6 +193,8 @@ int main() {
     world->setDriveTarget(0.0f);
     vCfg.chassis.initial_position = {deepX, terrain->sampleHeight(deepX, deepZ) + 0.05f, deepZ};
     assert(world->createSuspendedVehicle(vCfg, err));
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
     world->setPaused(false);
     world->setLagoonIceSystem(&iceCold);
     for (int i = 0; i < 60; ++i) {
@@ -365,6 +371,8 @@ int main() {
     world->setSteeringTarget(0.0f);
     vCfg.chassis.initial_position = {shoreX, terrain->sampleHeight(shoreX, shoreZ) + 0.15f, shoreZ};
     assert(world->createSuspendedVehicle(vCfg, err));
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
     world->setPaused(false);
     world->setLagoonIceSystem(&iceCold);
     for (int i = 0; i < 60; ++i) {
@@ -408,6 +416,8 @@ int main() {
     const float entryZ = southShoreZ + 4.5f;
     vCfg.chassis.initial_position = {shoreX, terrain->sampleHeight(shoreX, entryZ) + 0.65f, entryZ};
     assert(world->createSuspendedVehicle(vCfg, err));
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
     world->setPaused(false);
     world->setLagoonIceSystem(&iceCold);
     world->setHandBrakeTarget(0.0f);
@@ -466,6 +476,8 @@ int main() {
 
     vCfg.chassis.initial_position = {shoreX, terrain->sampleHeight(shoreX, entryZ) + 0.65f, entryZ};
     assert(world->createSuspendedVehicle(vCfg, err));
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
     world->setPaused(false);
     world->setLagoonIceSystem(&iceCold);
     world->setHandBrakeTarget(0.0f);

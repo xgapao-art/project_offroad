@@ -272,6 +272,142 @@ void emitTextPass(
     }
 }
 
+void emitRoundedTireRect(
+    float cx,
+    float cy,
+    float halfW,
+    float halfH,
+    const std::array<float, 4>& fillCol,
+    const std::array<float, 4>& coreCol,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& writeIndex
+) noexcept {
+    // Chamfered vertical tire silhouette (main body + top/bottom narrower tread caps + subtle inner rim core)
+    emitQuad(cx - halfW, cy - halfH + 2.0f, cx + halfW, cy + halfH - 2.0f, fillCol, outVertices, writeIndex);
+    emitQuad(cx - halfW + 1.5f, cy - halfH, cx + halfW - 1.5f, cy + halfH, fillCol, outVertices, writeIndex);
+    emitQuad(cx - halfW + 2.2f, cy - halfH + 3.0f, cx + halfW - 2.2f, cy + halfH - 3.0f, coreCol, outVertices, writeIndex);
+}
+
+void emitDiffHubDiamond(
+    float cx,
+    float cy,
+    float halfSize,
+    bool locked,
+    const std::array<float, 4>& outlineCol,
+    const std::array<float, 4>& fillCol,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& writeIndex
+) noexcept {
+    if (writeIndex + 18 > outVertices.size()) {
+        return;
+    }
+    auto emitDiamond = [&](float r, const std::array<float, 4>& c) {
+        if (writeIndex + 6 > outVertices.size()) {
+            return;
+        }
+        const OverlayVertex top{cx, cy - r, c[0], c[1], c[2], c[3]};
+        const OverlayVertex right{cx + r, cy, c[0], c[1], c[2], c[3]};
+        const OverlayVertex bottom{cx, cy + r, c[0], c[1], c[2], c[3]};
+        const OverlayVertex left{cx - r, cy, c[0], c[1], c[2], c[3]};
+        outVertices[writeIndex++] = top;
+        outVertices[writeIndex++] = right;
+        outVertices[writeIndex++] = bottom;
+        outVertices[writeIndex++] = top;
+        outVertices[writeIndex++] = bottom;
+        outVertices[writeIndex++] = left;
+    };
+    if (locked) {
+        emitDiamond(halfSize + 1.6f, {fillCol[0], fillCol[1], fillCol[2], 0.40f});
+    }
+    emitDiamond(halfSize, outlineCol);
+    emitDiamond(std::max(1.5f, halfSize - 2.0f), fillCol);
+}
+
+void emitDrivetrainSchematicHud(
+    float panelX,
+    float panelY,
+    float panelH,
+    float margin,
+    bool fourWheelDrive,
+    bool diffLocksEnabled,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& writeIndex
+) noexcept {
+    constexpr float kDtW = 92.0f;
+    constexpr float kDtGapFromPanel = 70.0f;
+    const float dtX = panelX - kDtGapFromPanel - kDtW;
+    if (dtX < margin) {
+        return;
+    }
+
+    constexpr std::array<float, 4> kBgColor{0.04f, 0.05f, 0.07f, 0.64f};
+    constexpr std::array<float, 4> kBorderColor{0.78f, 0.82f, 0.86f, 0.28f};
+    constexpr std::array<float, 4> kInactiveSlate{0.30f, 0.34f, 0.40f, 0.78f};
+    constexpr std::array<float, 4> kInactiveTireCore{0.14f, 0.16f, 0.20f, 0.90f};
+    constexpr std::array<float, 4> kPoweredGold{0.96f, 0.86f, 0.42f, 1.0f};
+    constexpr std::array<float, 4> kPoweredTireCore{0.42f, 0.34f, 0.14f, 0.92f};
+    constexpr std::array<float, 4> kLockOrange{0.98f, 0.46f, 0.08f, 1.0f};
+    constexpr std::array<float, 4> kHollowDark{0.07f, 0.09f, 0.12f, 0.94f};
+
+    const auto dtBorder = diffLocksEnabled
+        ? std::array<float, 4>{kLockOrange[0], kLockOrange[1], kLockOrange[2], 0.68f}
+        : kBorderColor;
+    emitQuad(dtX, panelY, dtX + kDtW, panelY + panelH, kBgColor, outVertices, writeIndex);
+    emitQuad(dtX, panelY, dtX + kDtW, panelY + 1.0f, dtBorder, outVertices, writeIndex);
+    emitQuad(dtX, panelY + panelH - 1.0f, dtX + kDtW, panelY + panelH, dtBorder, outVertices, writeIndex);
+    emitQuad(dtX, panelY + 1.0f, dtX + 1.0f, panelY + panelH - 1.0f, dtBorder, outVertices, writeIndex);
+    emitQuad(dtX + kDtW - 1.0f, panelY + 1.0f, dtX + kDtW, panelY + panelH - 1.0f, dtBorder, outVertices, writeIndex);
+
+    const float cx = dtX + kDtW * 0.5f;
+    const float cy = panelY + panelH * 0.5f;
+    const float frontY = panelY + 18.0f;
+    const float rearY = panelY + 56.0f;
+    const float leftX = cx - 23.0f;
+    const float rightX = cx + 23.0f;
+
+    const auto& frontDriveCol = fourWheelDrive ? kPoweredGold : kInactiveSlate;
+    const auto& frontCoreCol = fourWheelDrive ? kPoweredTireCore : kInactiveTireCore;
+
+    // Propshafts (front half disconnected/dim in 2H, active gold in 4H; rear half always powered)
+    emitQuad(cx - 2.0f, frontY + 2.0f, cx + 2.0f, cy - 2.0f, frontDriveCol, outVertices, writeIndex);
+    emitQuad(cx - 2.0f, cy + 2.0f, cx + 2.0f, rearY - 2.0f, kPoweredGold, outVertices, writeIndex);
+
+    // Front and rear solid axles
+    emitQuad(leftX + 3.0f, frontY - 2.0f, rightX - 3.0f, frontY + 2.0f, frontDriveCol, outVertices, writeIndex);
+    emitQuad(leftX + 3.0f, rearY - 2.0f, rightX - 3.0f, rearY + 2.0f, kPoweredGold, outVertices, writeIndex);
+
+    // Four vertical rounded wheels (FL, FR, RL, RR)
+    emitRoundedTireRect(leftX,  frontY, 5.2f, 9.5f, frontDriveCol, frontCoreCol, outVertices, writeIndex);
+    emitRoundedTireRect(rightX, frontY, 5.2f, 9.5f, frontDriveCol, frontCoreCol, outVertices, writeIndex);
+    emitRoundedTireRect(leftX,  rearY,  5.2f, 9.5f, kPoweredGold,  kPoweredTireCore, outVertices, writeIndex);
+    emitRoundedTireRect(rightX, rearY,  5.2f, 9.5f, kPoweredGold,  kPoweredTireCore, outVertices, writeIndex);
+
+    // Center transfer-case coupling hub (locked amber-orange when 4H engaged, hollow slate in 2H)
+    emitDiffHubDiamond(
+        cx, cy, 5.8f,
+        fourWheelDrive,
+        fourWheelDrive ? kPoweredGold : kInactiveSlate,
+        fourWheelDrive ? kLockOrange : kHollowDark,
+        outVertices, writeIndex
+    );
+
+    // Front & rear axle differential lock hubs (solid glowing amber-orange when LOCKED, hollow outline when OPEN)
+    emitDiffHubDiamond(
+        cx, frontY, 6.2f,
+        diffLocksEnabled,
+        diffLocksEnabled ? kLockOrange : frontDriveCol,
+        diffLocksEnabled ? kLockOrange : kHollowDark,
+        outVertices, writeIndex
+    );
+    emitDiffHubDiamond(
+        cx, rearY, 6.2f,
+        diffLocksEnabled,
+        diffLocksEnabled ? kLockOrange : kPoweredGold,
+        diffLocksEnabled ? kLockOrange : kHollowDark,
+        outVertices, writeIndex
+    );
+}
+
 } // namespace
 
 std::size_t buildOverlayTextVertices(
@@ -352,9 +488,11 @@ void appendVehicleInstrumentHudVertices(
     std::span<OverlayVertex> outVertices,
     std::size_t& inOutWriteIndex,
     bool parkingBrakeEngaged,
-    bool lowRange
+    bool lowRange,
+    bool fourWheelDrive,
+    bool diffLocksEnabled
 ) noexcept {
-    if (viewportWidth < 320.0f || viewportHeight < 120.0f || inOutWriteIndex + 30 > outVertices.size()) {
+    if (viewportWidth < 320.0f || viewportHeight < 120.0f || inOutWriteIndex + 256 > outVertices.size()) {
         return;
     }
 
@@ -363,6 +501,17 @@ void appendVehicleInstrumentHudVertices(
     constexpr float kMargin = 20.0f;
     const float panelX = viewportWidth - kPanelW - kMargin;
     const float panelY = viewportHeight - kPanelH - kMargin;
+
+    constexpr std::array<float, 4> kBgColor{0.04f, 0.05f, 0.07f, 0.64f};
+    constexpr std::array<float, 4> kBorderColor{0.78f, 0.82f, 0.86f, 0.28f};
+    constexpr std::array<float, 4> kShadowCol{0.0f, 0.0f, 0.0f, 0.85f};
+
+    // SnowRunner-style top-down drivetrain schematic immediately left of the handbrake lamp
+    emitDrivetrainSchematicHud(
+        panelX, panelY, kPanelH, kMargin,
+        fourWheelDrive, diffLocksEnabled,
+        outVertices, inOutWriteIndex
+    );
 
     if (parkingBrakeEngaged) {
         constexpr float kPi = 3.14159265358979323846f;
@@ -382,8 +531,6 @@ void appendVehicleInstrumentHudVertices(
     }
 
     // Subtle dark translucent instrument backing + crisp 1px border
-    constexpr std::array<float, 4> kBgColor{0.04f, 0.05f, 0.07f, 0.64f};
-    constexpr std::array<float, 4> kBorderColor{0.78f, 0.82f, 0.86f, 0.28f};
     emitQuad(panelX, panelY, panelX + kPanelW, panelY + kPanelH, kBgColor, outVertices, inOutWriteIndex);
     emitQuad(panelX, panelY, panelX + kPanelW, panelY + 1.0f, kBorderColor, outVertices, inOutWriteIndex);
     emitQuad(panelX, panelY + kPanelH - 1.0f, panelX + kPanelW, panelY + kPanelH, kBorderColor, outVertices, inOutWriteIndex);
@@ -405,7 +552,6 @@ void appendVehicleInstrumentHudVertices(
     constexpr float kPadX = 18.0f;
     constexpr float kMainY = 12.0f;
     constexpr float kSubY = 51.0f;
-    constexpr std::array<float, 4> kShadowCol{0.0f, 0.0f, 0.0f, 0.85f};
     constexpr std::array<float, 4> kSubCol{0.68f, 0.72f, 0.78f, 0.94f};
 
     std::array<float, 4> gearCol{0.96f, 0.98f, 1.0f, 1.0f};

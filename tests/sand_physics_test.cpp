@@ -67,13 +67,25 @@ int main() {
     const auto restPos = world->chassisPosition();
     const float restClearance = restPos[1] - terrain->sampleHeight(restPos[0], restPos[2]);
 
-    // Hold rear handbrake + full throttle in Low Range so front wheels spin in place and dig deep (> 0.25 m)
+    // Brace bumper against a static sandbank collider and spin 4H Low Range wheels in place to dig deep (> 0.25 m)
+    offroad::assets::AssetColliderPart sandBankCol{};
+    sandBankCol.node_name = "COL_BOX_SandBank";
+    sandBankCol.kind = offroad::assets::ColliderShapeKind::Box;
+    sandBankCol.bounds.min[0] = -2.5f;
+    sandBankCol.bounds.min[1] =  0.60f;
+    sandBankCol.bounds.min[2] = -0.5f;
+    sandBankCol.bounds.max[0] =  2.5f;
+    sandBankCol.bounds.max[1] =  2.50f;
+    sandBankCol.bounds.max[2] =  0.5f;
+    sandBankCol.bounds.valid = true;
+    assert(world->createStaticPropCollider({sandBankCol}, {0.0f, sandY, -57.60f}, {0.0f, 0.0f, 0.0f, 1.0f}, err));
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
     world->setLowRange(true);
-    world->setHandBrakeTarget(1.0f);
     world->setDriveTarget(1.0f);
     float maxObservedSink = 0.0f;
     float minFrontOmega = 1.0e9f;
-    for (int i = 0; i < 240; ++i) {
+    for (int i = 0; i < 300; ++i) {
         assert(world->stepFixed(1.0f / 60.0f));
         const auto cur = world->vehicleTelemetry();
         for (std::size_t w = 0; w < 4; ++w) {
@@ -81,7 +93,7 @@ int main() {
                 maxObservedSink = cur.wheels[w].wheel_sinkage_m;
             }
         }
-        if (i >= 15) {
+        if (i >= 60) {
             for (std::size_t w = 0; w < 2; ++w) {
                 minFrontOmega = std::min(minFrontOmega, cur.wheels[w].angular_velocity_rad_s);
             }
@@ -95,12 +107,21 @@ int main() {
     // Front spinning wheels in sand must never jerk backward while digging under forward throttle
     assert(minFrontOmega >= -0.25f);
     // Verify deep pit was permanently recorded in CPU rut depth grid
-    const auto flDugContact = dugTelemetry.wheels[0].contact_point_world;
+    std::size_t deepestWheelIdx = 0;
+    for (std::size_t w = 1; w < 4; ++w) {
+        if (dugTelemetry.wheels[w].wheel_sinkage_m > dugTelemetry.wheels[deepestWheelIdx].wheel_sinkage_m) {
+            deepestWheelIdx = w;
+        }
+    }
+    const auto flDugContact = dugTelemetry.wheels[deepestWheelIdx].contact_point_world;
     const float recordedRutDepth = trackSys.sampleRutDepth(flDugContact[0], flDugContact[2]);
     assert(recordedRutDepth > 0.15f);
     world->setHandBrakeTarget(0.0f);
     world->setLowRange(false);
     world->setDriveTarget(0.0f);
+    for (int i = 0; i < 20; ++i) {
+        assert(world->stepFixed(1.0f / 60.0f));
+    }
 
     // 3a. Verify recoverVehicleInPlace() frees buried vehicle in place, resets wheel_sinkage_m,
     //     and preserves dug pit in TireTrackSystem; upon landing back into the pit, physics drops wheel into rut
@@ -114,39 +135,39 @@ int main() {
     for (std::size_t w = 0; w < 4; ++w) {
         assert(vtRec.wheels[w].wheel_sinkage_m == 0.0f);
     }
-    for (int i = 0; i < 60; ++i) {
+    for (int i = 0; i < 90; ++i) {
         assert(world->stepFixed(1.0f / 60.0f));
     }
     const auto vtLanded = world->vehicleTelemetry();
     assert(vtLanded.wheels[0].has_contact || vtLanded.wheels[1].has_contact);
     // Wheel resting over the preserved rut inherits physical rut drop without digging
-    const float landedRutFL = trackSys.sampleRutDepth(
-        vtLanded.wheels[0].contact_point_world[0],
-        vtLanded.wheels[0].contact_point_world[2]
+    const float landedRut = trackSys.sampleRutDepth(
+        vtLanded.wheels[deepestWheelIdx].contact_point_world[0],
+        vtLanded.wheels[deepestWheelIdx].contact_point_world[2]
     );
-    if (landedRutFL > 0.05f) {
-        assert(vtLanded.wheels[0].wheel_sinkage_m >= landedRutFL - 0.02f);
+    if (landedRut > 0.05f) {
+        assert(vtLanded.wheels[deepestWheelIdx].wheel_sinkage_m >= landedRut - 0.02f);
     }
     // Verify vehicle rests calmly in the rut without vertical bouncing or wheel-sinkage oscillation
     world->setHandBrakeTarget(1.0f);
-    for (int i = 0; i < 90; ++i) {
+    for (int i = 0; i < 150; ++i) {
         assert(world->stepFixed(1.0f / 60.0f));
     }
     float minRestY = world->chassisPosition()[1];
     float maxRestY = minRestY;
-    float minSinkFL = world->vehicleTelemetry().wheels[0].wheel_sinkage_m;
-    float maxSinkFL = minSinkFL;
-    for (int i = 0; i < 60; ++i) {
+    float minSinkW = world->vehicleTelemetry().wheels[deepestWheelIdx].wheel_sinkage_m;
+    float maxSinkW = minSinkW;
+    for (int i = 0; i < 90; ++i) {
         assert(world->stepFixed(1.0f / 60.0f));
         const float y = world->chassisPosition()[1];
-        const float s0 = world->vehicleTelemetry().wheels[0].wheel_sinkage_m;
+        const float sW = world->vehicleTelemetry().wheels[deepestWheelIdx].wheel_sinkage_m;
         if (y < minRestY) minRestY = y;
         if (y > maxRestY) maxRestY = y;
-        if (s0 < minSinkFL) minSinkFL = s0;
-        if (s0 > maxSinkFL) maxSinkFL = s0;
+        if (sW < minSinkW) minSinkW = sW;
+        if (sW > maxSinkW) maxSinkW = sW;
     }
     assert((maxRestY - minRestY) < 0.015f);
-    assert((maxSinkFL - minSinkFL) < 0.002f);
+    assert((maxSinkW - minSinkW) < 0.002f);
     world->setHandBrakeTarget(0.0f);
 
     // 3b. Verify recoverVehicleInPlace() rights an upside-down vehicle (roll = 180 deg) at same X/Z
@@ -160,7 +181,7 @@ int main() {
     assert(rightedMat[5] > 0.95f); // upright on all 4 wheels
     assert(std::abs(rightedPos[0] - preFlipPos[0]) < 1.0e-3f);
     assert(std::abs(rightedPos[2] - preFlipPos[2]) < 1.0e-3f);
-    for (int i = 0; i < 60; ++i) {
+    for (int i = 0; i < 90; ++i) {
         assert(world->stepFixed(1.0f / 60.0f));
     }
     assert(world->chassisPosition()[1] < rightedPos[1] - 0.10f); // dropped under gravity

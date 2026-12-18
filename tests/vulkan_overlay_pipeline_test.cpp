@@ -233,7 +233,7 @@ void testVehicleInstrumentHudFormattingAndLayout() {
     CHECK(writeIdx > 30);
     CHECK((writeIdx % 6) == 0);
     for (std::size_t i = 0; i < writeIdx; ++i) {
-        CHECK(verts[i].x >= 1600.0f && verts[i].x <= 1920.0f);
+        CHECK(verts[i].x >= 1500.0f && verts[i].x <= 1920.0f);
         CHECK(verts[i].y >= 950.0f && verts[i].y <= 1080.0f);
     }
 
@@ -242,7 +242,7 @@ void testVehicleInstrumentHudFormattingAndLayout() {
     offroad::renderer::appendVehicleInstrumentHudVertices(-1, 5.0f, 1280.0f, 720.0f, verts, writeIdxSmall, false);
     CHECK(writeIdxSmall > 30);
     for (std::size_t i = 0; i < writeIdxSmall; ++i) {
-        CHECK(verts[i].x >= 960.0f && verts[i].x <= 1280.0f);
+        CHECK(verts[i].x >= 860.0f && verts[i].x <= 1280.0f);
         CHECK(verts[i].y >= 590.0f && verts[i].y <= 720.0f);
     }
 
@@ -332,6 +332,61 @@ void testPrecipitationHudPlacementAndLabels() {
     }
 }
 
+void testDrivetrainHudBadge() {
+    struct SchematicCounts {
+        std::size_t vertCount = 0;
+        std::size_t activeGold = 0;
+        std::size_t inactiveSlate = 0;
+        std::size_t lockOrange = 0;
+    };
+    auto evalState = [](bool fourWheelDrive, bool diffLocks) -> SchematicCounts {
+        std::vector<offroad::renderer::OverlayVertex> verts(4096);
+        std::size_t idx = 0;
+        offroad::renderer::appendVehicleInstrumentHudVertices(
+            1, 0.0f, 1280.0f, 720.0f, verts, idx, true, false, fourWheelDrive, diffLocks
+        );
+        CHECK(idx > 120);
+        CHECK(idx < verts.size());
+        CHECK((idx % 6) == 0);
+
+        SchematicCounts out{};
+        out.vertCount = idx;
+        for (std::size_t i = 0; i < idx; ++i) {
+            if (verts[i].x >= 868.0f && verts[i].x <= 966.0f && verts[i].y >= 620.0f) {
+                if (verts[i].r > 0.90f && verts[i].g > 0.80f && verts[i].b > 0.35f) {
+                    ++out.activeGold;
+                } else if (verts[i].r < 0.38f && verts[i].g < 0.40f && verts[i].b > 0.35f) {
+                    ++out.inactiveSlate;
+                } else if (verts[i].r > 0.90f && verts[i].g < 0.55f && verts[i].b < 0.15f) {
+                    ++out.lockOrange;
+                }
+            }
+        }
+        return out;
+    };
+
+    const auto s2hOpen = evalState(false, false);
+    const auto s2hLock = evalState(false, true);
+    const auto s4hOpen = evalState(true, false);
+    const auto s4hLock = evalState(true, true);
+
+    // 2H vs 4H: 4H lights up front axle + shaft + front tires in active gold and removes inactive slate
+    CHECK(s2hOpen.activeGold > 30);
+    CHECK(s2hOpen.inactiveSlate > 30);
+    CHECK(s2hOpen.lockOrange == 0);
+
+    CHECK(s4hOpen.activeGold > s2hOpen.activeGold + 20);
+    CHECK(s4hOpen.inactiveSlate == 0);
+    CHECK(s4hOpen.lockOrange > 0); // Center transfer-case hub engaged
+
+    // OPEN vs LOCKED: glowing amber-orange locks appear on front & rear diff hubs
+    CHECK(s2hLock.inactiveSlate > 20);
+    CHECK(s2hLock.lockOrange > s2hOpen.lockOrange + 18);
+    CHECK(s4hLock.inactiveSlate == 0);
+    CHECK(s4hLock.lockOrange > s4hOpen.lockOrange + 18);
+    CHECK(s4hLock.lockOrange > s2hLock.lockOrange);
+}
+
 } // namespace
 
 int main() {
@@ -341,6 +396,7 @@ int main() {
     testVehicleInstrumentHudFormattingAndLayout();
     testAmbientTemperatureHudPlacementAndColors();
     testPrecipitationHudPlacementAndLabels();
+    testDrivetrainHudBadge();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

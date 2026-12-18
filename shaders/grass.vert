@@ -14,6 +14,22 @@ layout(location = 6) in vec2 inInstStiffnessPhase; // x = stiffness, y = phase
 layout(set = 0, binding = 1) uniform SceneUniforms {
     mat4 viewProj;
     mat4 lightViewProj;
+    vec4 cameraPos;
+    mat4 view;
+    mat4 proj;
+    mat4 invProj;
+    mat4 vehicleInvWorld;
+    vec4 vehicleBoundsMin;
+    vec4 vehicleBoundsMax;
+    vec4 wheelInnerMud;
+    vec4 wheelOuterMud;
+    vec4 wheelWetness;
+    vec4 wheelCleanInnerR;
+    vec4 wheelCenterLocal[4];
+    vec4 sandDust;
+    vec4 snowParams; // x=depth_m, y=wetness, z=vehicle_snow_scale, w=water_level_y
+    vec4 snowCoat;
+    vec4 lagoonBounds;
 } scene;
 
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
@@ -23,7 +39,7 @@ layout(set = 0, binding = 4) uniform sampler2D grassBodyMask;
 layout(push_constant) uniform GrassPushConstants {
     vec4 cameraPosMaxDist; // xyz = camera world pos, w = fade-out max distance
     vec4 windVelTime;      // x = wind_x, y = wind_z, z = accumulated_time_sec, w = turbulence
-    vec4 windParams;       // x = base_speed_mps, y = gust_strength_mps, zw = reserved
+    vec4 windParams;       // x = base_speed_mps, y = gust_strength_mps, z = cold_frost_factor, w = reserved
 } pc;
 
 layout(location = 0) out vec3 outWorldNormal;
@@ -31,6 +47,8 @@ layout(location = 1) out float outHeightNorm;
 layout(location = 2) out float outTint;
 layout(location = 3) out float outBladeSeed;
 layout(location = 4) out vec4 outShadowCoord;
+layout(location = 5) out float outColdFrost;
+layout(location = 6) out vec3 outWorldPos;
 
 // Asymmetric gust envelope in [0, 1]: fast rise (0..0.22), slow damped recovery (0.22..1.0).
 float asymmetricGustPulse(float phase) {
@@ -50,7 +68,8 @@ void main() {
     float distToCam = length(inInstPos - pc.cameraPosMaxDist.xyz);
     float maxDist = max(pc.cameraPosMaxDist.w, 1.0);
     float distFade = 1.0 - smoothstep(maxDist * 0.86, maxDist, distToCam);
-    float scale = baseScale * distFade;
+    float snowCompaction = 1.0 - 0.14 * smoothstep(0.08, 0.34, scene.snowParams.x);
+    float scale = baseScale * distFade * snowCompaction;
 
     vec3 localPos = inLocalPos * scale;
     vec3 rotatedPos = vec3(
@@ -159,4 +178,6 @@ void main() {
     outTint = inInstYawScaleTint.z;
     outBladeSeed = inBladeSeed;
     outShadowCoord = scene.lightViewProj * vec4(worldPos, 1.0);
+    outColdFrost = clamp(pc.windParams.z, 0.0, 1.0);
+    outWorldPos = worldPos;
 }

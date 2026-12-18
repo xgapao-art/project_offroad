@@ -1,5 +1,7 @@
 #include "world/ExhaustSmokeSystem.hpp"
 #include "world/LagoonIceSystem.hpp"
+#include "world/SnowAccumulationSystem.hpp"
+#include "world/TerrainData.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -161,12 +163,12 @@ void ExhaustSmokeSystem::emitParticle(
         p.end_size_m = 1.05f + 1.05f * intensity + 0.25f * r0;
         p.current_size_m = p.start_size_m;
         const float baseDarkness = std::clamp(0.24f + 0.74f * intensity, 0.0f, 1.0f);
-        // Cold ambient air produces subtle white condensation vapor at low throttle/idle
-        // without overpowering black diesel soot under heavy load.
-        const float lowLoadMask = 1.0f - 0.75f * intensity;
-        p.darkness = std::clamp(baseDarkness * (1.0f - 0.75f * coldFactor * lowLoadMask), 0.04f, 1.0f);
-        const float coldAlphaBoost = 0.20f * coldFactor * (1.0f - 0.60f * intensity);
-        p.initial_alpha = std::clamp(0.16f + 0.66f * intensity + coldAlphaBoost, 0.08f, 0.86f);
+        // Cold ambient air produces white condensation vapor mixing into diesel soot,
+        // softening dark plumes over bright snowy terrain without losing load responsiveness.
+        const float lowLoadMask = 1.0f - 0.50f * intensity;
+        p.darkness = std::clamp(baseDarkness * (1.0f - 0.72f * coldFactor * lowLoadMask), 0.04f, 0.78f + 0.22f * (1.0f - coldFactor));
+        const float coldAlphaBoost = 0.16f * coldFactor * (1.0f - 0.60f * intensity);
+        p.initial_alpha = std::clamp((0.16f + 0.60f * intensity) * (1.0f - 0.18f * coldFactor) + coldAlphaBoost, 0.08f, 0.78f);
         p.current_alpha = p.initial_alpha;
     }
 
@@ -379,10 +381,35 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
         ? (smoothed_rate_ * 1.35f)
         : (smoothed_rate_ * (1.0f + 0.45f * coldFactor * (1.0f - 0.60f * emissionIntensity)));
 
+    std::array<float, 3> effectiveSpawnPos = spawnWorldPos;
+    std::array<float, 3> effectiveDir = worldDir;
+    if (!exhaustSubmerged && input.snow_system != nullptr && input.terrain != nullptr && input.terrain->isValid()) {
+        const float groundY = input.terrain->sampleHeight(spawnWorldPos[0], spawnWorldPos[2]);
+        const auto snowS = input.snow_system->sampleAt(spawnWorldPos[0], spawnWorldPos[2], input.ice_system);
+        if (!snowS.on_open_water && snowS.effective_depth_m > 0.05f) {
+            const float snowSurfaceY = groundY + snowS.effective_depth_m;
+            if (effectiveSpawnPos[1] <= snowSurfaceY + 0.08f && snowS.effective_depth_m < 1.15f) {
+                // Deflect warm exhaust plume upward out of shallow-to-moderate tailpipe snow pockets
+                effectiveSpawnPos[1] = std::max(effectiveSpawnPos[1], snowSurfaceY + 0.05f);
+                effectiveDir[1] = std::max(effectiveDir[1], 0.42f);
+                const float dl = std::sqrt(
+                    effectiveDir[0] * effectiveDir[0] +
+                    effectiveDir[1] * effectiveDir[1] +
+                    effectiveDir[2] * effectiveDir[2]
+                );
+                if (dl > 1.0e-5f) {
+                    effectiveDir[0] /= dl;
+                    effectiveDir[1] /= dl;
+                    effectiveDir[2] /= dl;
+                }
+            }
+        }
+    }
+
     emit_accumulator_ += effectiveRate * dt;
     while (emit_accumulator_ >= 1.0f) {
         emit_accumulator_ -= 1.0f;
-        emitParticle(spawnWorldPos, worldDir, vehVel, emissionIntensity, exhaustSubmerged, coldFactor);
+        emitParticle(effectiveSpawnPos, effectiveDir, vehVel, emissionIntensity, exhaustSubmerged, coldFactor);
     }
 }
 

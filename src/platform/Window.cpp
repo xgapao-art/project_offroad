@@ -223,6 +223,8 @@ Window::Window(Window&& other) noexcept
     , scene_reset_requested_(std::exchange(other.scene_reset_requested_, false))
     , camera_mode_toggle_requested_(std::exchange(other.camera_mode_toggle_requested_, false))
     , handbrake_toggle_requested_(std::exchange(other.handbrake_toggle_requested_, false))
+    , four_wheel_drive_toggle_requested_(std::exchange(other.four_wheel_drive_toggle_requested_, false))
+    , diff_lock_toggle_requested_(std::exchange(other.diff_lock_toggle_requested_, false))
     , frame_pacing_diag_toggle_requested_(std::exchange(other.frame_pacing_diag_toggle_requested_, false))
     , precipitation_key_requested_(std::exchange(other.precipitation_key_requested_, std::nullopt))
     , focused_(std::exchange(other.focused_, false))
@@ -250,6 +252,8 @@ Window& Window::operator=(Window&& other) noexcept {
         scene_reset_requested_ = std::exchange(other.scene_reset_requested_, false);
         camera_mode_toggle_requested_ = std::exchange(other.camera_mode_toggle_requested_, false);
         handbrake_toggle_requested_ = std::exchange(other.handbrake_toggle_requested_, false);
+        four_wheel_drive_toggle_requested_ = std::exchange(other.four_wheel_drive_toggle_requested_, false);
+        diff_lock_toggle_requested_ = std::exchange(other.diff_lock_toggle_requested_, false);
         frame_pacing_diag_toggle_requested_ = std::exchange(other.frame_pacing_diag_toggle_requested_, false);
         precipitation_key_requested_ = std::exchange(other.precipitation_key_requested_, std::nullopt);
         focused_ = std::exchange(other.focused_, false);
@@ -391,6 +395,16 @@ void Window::processEvent(const SDL_Event& event) {
                            !SDL_TextInputActive(window_)) {
                     handbrake_toggle_requested_ = true;
                 } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_E &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    four_wheel_drive_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_Q &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    diff_lock_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
                            event.key.scancode == SDL_SCANCODE_F8) {
                     frame_pacing_diag_toggle_requested_ = true;
                 } else if (!event.key.repeat &&
@@ -495,6 +509,14 @@ bool Window::consumeCameraModeToggleRequested() noexcept {
 
 bool Window::consumeHandbrakeToggleRequested() noexcept {
     return std::exchange(handbrake_toggle_requested_, false);
+}
+
+bool Window::consumeFourWheelDriveToggleRequested() noexcept {
+    return std::exchange(four_wheel_drive_toggle_requested_, false);
+}
+
+bool Window::consumeDiffLockToggleRequested() noexcept {
+    return std::exchange(diff_lock_toggle_requested_, false);
 }
 
 bool Window::consumeFramePacingDiagToggleRequested() noexcept {

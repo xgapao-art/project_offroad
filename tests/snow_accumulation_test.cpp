@@ -1,0 +1,711 @@
+#include "physics/PhysicsWorld.hpp"
+#include "world/DirtClodSystem.hpp"
+#include "world/LagoonIceSystem.hpp"
+#include "world/SnowAccumulationSystem.hpp"
+#include "world/SurfaceMaterial.hpp"
+#include "world/TerrainGenerator.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <iostream>
+#include <string>
+
+int main() {
+    using namespace offroad::world;
+    using namespace offroad::physics;
+
+    TerrainConfig tCfg{};
+    std::string err;
+    const auto terrain = generateTestTerrain(tCfg, err);
+    assert(terrain.has_value());
+
+    const auto& lagoon = terrain->config.lagoon;
+    assert(lagoon.enabled);
+
+    // Locate deep lagoon water point and dry flat land point
+    float waterX = lagoon.center_x;
+    float waterZ = lagoon.center_z;
+    for (int iz = 0; iz < 32; ++iz) {
+        const float z = lagoon.world_min_z + (static_cast<float>(iz) + 0.5f) * (lagoon.world_size_z / 32.0f);
+        for (int ix = 0; ix < 32; ++ix) {
+            const float x = lagoon.world_min_x + (static_cast<float>(ix) + 0.5f) * (lagoon.world_size_x / 32.0f);
+            if (lagoon.water_level_y - terrain->sampleHeight(x, z) > 0.35f) {
+                waterX = x;
+                waterZ = z;
+                break;
+            }
+        }
+    }
+    const float dryX = 8.0f;
+    const float dryZ = 8.0f;
+    assert(terrain->sampleHeight(dryX, dryZ) > lagoon.water_level_y + 0.05f);
+
+    // 1. Thermodynamic accumulation below 0 C, melting above 0 C, open water suppression vs intact ice
+    {
+        LagoonIceSystem ice;
+        ice.configure(lagoon, &(*terrain));
+
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), &ice);
+        assert(snow.depthMeters() == 0.0f);
+
+        // Snowing at -8 C (dry powder) accumulates smoothly
+        for (int i = 0; i < 120; ++i) {
+            snow.update(-8.0f, 1.0f, 0.0f, 0.05f); // 6s total -> ~7.2 cm
+        }
+        assert(snow.depthMeters() > 0.06f && snow.depthMeters() < 0.09f);
+        assert(snow.wetness() < 0.05f); // Dry powder well below -4 C
+
+        // Unfrozen open lagoon water retains zero snow, while dry land and low dry ditches outside the lagoon get full depth
+        const auto dryS = snow.sampleAt(dryX, dryZ);
+        const auto ditchS = snow.sampleAt(-30.0f, 60.0f);
+        assert(terrain->sampleHeight(-30.0f, 60.0f) < lagoon.water_level_y - 0.5f);
+        const auto openWaterS = snow.sampleAt(waterX, waterZ);
+        assert(!dryS.on_open_water && dryS.effective_depth_m > 0.06f);
+        assert(!ditchS.on_open_water && ditchS.effective_depth_m > 0.06f);
+        assert(openWaterS.on_open_water && openWaterS.effective_depth_m == 0.0f);
+
+        // Freeze lagoon ice (10 cm -> 800 kg capacity) -> snow sits on top of intact ice,
+        // then fracturing under 1900 kg creates open water where snow clears immediately
+        ice.setUniformThickness(0.10f);
+        const auto frozenIceS = snow.sampleAt(waterX, waterZ);
+        assert(!frozenIceS.on_open_water && frozenIceS.on_ice && frozenIceS.effective_depth_m > 0.06f);
+
+        // Fracture a wake hole in the ice -> open water clears snow there immediately
+        const bool broke = ice.fractureDisc(waterX, waterZ, 1.2f, 0.0f, -1.0f, 2.0f, 1900.0f);
+        assert(broke);
+        const auto wakeS = snow.sampleAt(waterX, waterZ);
+        assert(wakeS.on_open_water && wakeS.effective_depth_m == 0.0f);
+
+        // Warming to -0.5 C with light snowfall yields denser wet snow
+        for (int i = 0; i < 60; ++i) {
+            snow.update(-0.5f, 0.6f, 0.0f, 0.05f);
+        }
+        assert(snow.wetness() > 0.25f);
+
+        // Above 0 C melts snow progressively; rain accelerates melting
+        const float beforeMelt = snow.depthMeters();
+        for (int i = 0; i < 40; ++i) {
+            snow.update(5.0f, 0.0f, 0.0f, 0.05f); // 2s dry melt
+        }
+        const float dryMelted = beforeMelt - snow.depthMeters();
+        assert(dryMelted > 0.01f);
+
+        const float beforeRainMelt = snow.depthMeters();
+        for (int i = 0; i < 40; ++i) {
+            snow.update(5.0f, 0.0f, 1.0f, 0.05f); // 2s rainy melt
+        }
+        const float rainMelted = beforeRainMelt - snow.depthMeters();
+        assert(rainMelted > dryMelted * 1.5f || snow.depthMeters() == 0.0f);
+    }
+
+    // 2. carveWheelRut() clearing & compaction + GPU dirty batching
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.14f, 0.1f);
+        snow.clearGpuDirty();
+
+        const auto untouched = snow.sampleAt(dryX, dryZ);
+        assert(std::abs(untouched.effective_depth_m - 0.14f) < 1.0e-4f);
+        assert(untouched.compacted_ratio == 0.0f);
+
+        for (int s = 0; s < 10; ++s) {
+            snow.carveWheelRut(dryX, dryZ + static_cast<float>(s) * 0.18f, 0.389f, 0.26f, 475.0f);
+        }
+        assert(snow.gpuDirty());
+        snow.update(-6.0f, 0.0f, 0.0f, 0.016f);
+        const auto rect = snow.gpuDirtyRect();
+        assert(!rect.empty() && rect.width < 16u && rect.height < 24u);
+        std::vector<std::uint8_t> dirtyBytes;
+        snow.copyGpuDirtyRectBytes(dirtyBytes);
+        assert(dirtyBytes.size() == static_cast<std::size_t>(rect.width) * rect.height * 4u);
+        const auto& bytes = snow.gpuBytes();
+        assert(bytes.size() == static_cast<std::size_t>(snow.config().resolution) * snow.config().resolution * 4u);
+        snow.clearGpuDirty();
+        assert(!snow.gpuDirty() && snow.gpuDirtyRect().empty());
+
+        const auto rutted = snow.sampleAt(dryX, dryZ + 0.54f);
+        assert(rutted.effective_depth_m < untouched.effective_depth_m * 0.45f);
+        assert(rutted.cleared_factor > 0.55f);
+        assert(rutted.compacted_ratio > 0.60f);
+    }
+
+    // 3. sampleGroundSurfaceAt() snow debris blending & rut fallback
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.06f, 0.0f);
+
+        const SurfaceMaterialSample bareSoil = sampleGroundSurfaceAt(dryX, dryZ, &(*terrain), false, nullptr, nullptr);
+        const SurfaceMaterialSample snowCovered = sampleGroundSurfaceAt(dryX, dryZ, &(*terrain), false, nullptr, &snow);
+        // Bright cold powder lifts albedo toward off-white and increases air_drag
+        assert(snowCovered.base_color[0] > 0.85f && snowCovered.base_color[2] > 0.88f);
+        assert(snowCovered.air_drag > bareSoil.air_drag + 1.0f);
+        assert(snowCovered.bounce < bareSoil.bounce);
+
+        // Deeply cleared rut exposes more underlying soil (lower albedo & drag than virgin snow)
+        snow.carveWheelRut(dryX, dryZ, 0.389f, 0.28f, 600.0f);
+        const SurfaceMaterialSample insideRut = sampleGroundSurfaceAt(dryX, dryZ, &(*terrain), false, nullptr, &snow);
+        assert(insideRut.base_color[0] < snowCovered.base_color[0] - 0.12f);
+        assert(insideRut.air_drag < snowCovered.air_drag - 0.25f);
+    }
+
+    // 4. PhysicsWorld snow drag / grip & wheel rut carving response
+    {
+        auto runDriveScenario = [&](float snowDepthM, float snowWetness, SnowAccumulationSystem* snowPtr) -> float {
+            PhysicsConfig pCfg{};
+            pCfg.start_paused = false;
+            auto pwOpt = PhysicsWorld::create(pCfg, err);
+            assert(pwOpt.has_value());
+            PhysicsWorld& pw = *pwOpt;
+
+            assert(pw.createTerrainCollider(*terrain, err));
+
+            VehicleSuspensionConfig vCfg{};
+            vCfg.chassis.initial_position = {6.0f, terrain->sampleHeight(6.0f, 4.0f) + 0.08f, 4.0f};
+            assert(pw.createSuspendedVehicle(vCfg, err));
+            if (snowPtr) {
+                snowPtr->configure(&(*terrain), nullptr);
+                snowPtr->setUniformDepthForTest(snowDepthM, snowWetness);
+                pw.setSnowAccumulationSystem(snowPtr);
+            }
+
+            pw.setDriveTarget(1.0f);
+            for (int i = 0; i < 180; ++i) { // 3.0 seconds
+                assert(pw.stepFixed(1.0f / 60.0f));
+            }
+            return pw.vehicleTelemetry().chassis_speed_mps;
+        };
+
+        const float drySpeed = runDriveScenario(0.0f, 0.0f, nullptr);
+        SnowAccumulationSystem deepSnow;
+        const float deepWetSnowSpeed = runDriveScenario(0.26f, 0.85f, &deepSnow);
+
+        assert(drySpeed > 4.0f);
+        assert(deepWetSnowSpeed > 0.4f); // Keeps moving smoothly without abrupt dead stop
+        assert(deepWetSnowSpeed < drySpeed * 0.88f); // Deep wet snow imposes noticeable plowing drag & slip
+        // Driving across snow must have carved persistent ruts behind the vehicle
+        const auto startSample = deepSnow.sampleAt(5.24f, 2.82f);
+        const auto midPathSample = deepSnow.sampleAt(5.24f, 1.50f);
+        assert(startSample.compacted_ratio > 0.1f || midPathSample.compacted_ratio > 0.1f ||
+               startSample.cleared_factor > 0.1f || midPathSample.cleared_factor > 0.1f);
+    }
+
+    // 5. Stationary vehicle stability on 0.40 m deep snow (zero vertical jitter / rut flip-flopping)
+    {
+        PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        auto pwOpt = PhysicsWorld::create(pCfg, err);
+        assert(pwOpt.has_value());
+        PhysicsWorld& pw = *pwOpt;
+        assert(pw.createTerrainCollider(*terrain, err));
+
+        VehicleSuspensionConfig vCfg{};
+        vCfg.chassis.initial_position = {6.0f, terrain->sampleHeight(6.0f, 4.0f) + 0.08f, 4.0f};
+        assert(pw.createSuspendedVehicle(vCfg, err));
+
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.40f, 0.25f);
+        pw.setSnowAccumulationSystem(&snow);
+        pw.setHandBrakeTarget(1.0f);
+
+        for (int i = 0; i < 120; ++i) { // 2.0 s settle
+            assert(pw.stepFixed(1.0f / 60.0f));
+        }
+        snow.clearGpuDirty();
+
+        float maxAbsVy = 0.0f;
+        for (int i = 0; i < 120; ++i) { // 2.0 s stationary observation
+            assert(pw.stepFixed(1.0f / 60.0f));
+            const auto vt = pw.vehicleTelemetry();
+            maxAbsVy = std::max(maxAbsVy, std::abs(vt.chassis_vertical_velocity_mps));
+            for (std::size_t wi = 0; wi < 4; ++wi) {
+                assert(vt.wheels[wi].has_contact);
+                assert(vt.wheels[wi].snow_depth_m > 0.35f);
+                assert(vt.wheels[wi].wheel_sinkage_m < 0.005f);
+            }
+        }
+        assert(maxAbsVy < 0.03f);
+        assert(!snow.gpuDirty());
+    }
+
+    // 6. Temperature + intensity equilibrium caps, dry preservation, sub-zero settling
+    {
+        assert(std::abs(SnowAccumulationSystem::computeSnowEquilibriumCapMeters(0.0f, 1.0f) - 0.0f) < 1e-5f);
+        assert(std::abs(SnowAccumulationSystem::computeSnowEquilibriumCapMeters(-1.0f, 1.0f) - 0.106f) < 1e-4f);
+        assert(std::abs(SnowAccumulationSystem::computeSnowEquilibriumCapMeters(-5.0f, 1.0f) - 0.370f) < 1e-4f);
+        assert(std::abs(SnowAccumulationSystem::computeSnowEquilibriumCapMeters(-10.0f, 1.0f) - 0.700f) < 1e-4f);
+        assert(std::abs(SnowAccumulationSystem::computeSnowEquilibriumCapMeters(-20.0f, 1.0f) - 1.360f) < 1e-4f);
+        assert(std::abs(SnowAccumulationSystem::computeSnowEquilibriumCapMeters(-30.0f, 1.0f) - 2.000f) < 1e-4f);
+
+        SnowAccumulationSystem snowMild;
+        for (int i = 0; i < 600; ++i) {
+            snowMild.update(-1.0f, 1.0f, 0.0f, 0.10f);
+        }
+        assert(std::abs(snowMild.depthMeters() - 0.106f) < 0.002f);
+        assert(std::abs(snowMild.equilibriumCapMeters() - 0.106f) < 1e-4f);
+
+        SnowAccumulationSystem snowFive;
+        for (int i = 0; i < 600; ++i) {
+            snowFive.update(-5.0f, 1.0f, 0.0f, 0.10f);
+        }
+        assert(std::abs(snowFive.depthMeters() - 0.370f) < 0.002f);
+
+        SnowAccumulationSystem snowArctic;
+        for (int i = 0; i < 2000; ++i) {
+            snowArctic.update(-30.0f, 1.0f, 0.0f, 0.10f);
+        }
+        assert(std::abs(snowArctic.depthMeters() - 2.000f) < 0.002f);
+
+        SnowAccumulationSystem snowLight;
+        for (int i = 0; i < 2000; ++i) {
+            snowLight.update(-20.0f, 0.25f, 0.0f, 0.10f);
+        }
+        const float expectedLightCap = SnowAccumulationSystem::computeSnowEquilibriumCapMeters(-20.0f, 0.25f);
+        assert(std::abs(expectedLightCap - 0.340f) < 1e-4f);
+        assert(std::abs(snowLight.depthMeters() - expectedLightCap) < 0.003f);
+
+        snowLight.update(-10.0f, 0.0f, 0.0f, 0.10f);
+        const float preservedBefore = snowLight.depthMeters();
+        for (int i = 0; i < 300; ++i) {
+            snowLight.update(-10.0f, 0.0f, 0.0f, 0.10f);
+        }
+        assert(std::abs(snowLight.depthMeters() - preservedBefore) < 1e-5f);
+
+        SnowAccumulationSystem snowSettle;
+        snowSettle.setUniformDepthForTest(1.50f, 0.0f);
+        snowSettle.update(-1.0f, 1.0f, 0.0f, 0.10f);
+        assert(snowSettle.depthMeters() < 1.50f && snowSettle.depthMeters() > 1.40f);
+        for (int i = 0; i < 800; ++i) {
+            snowSettle.update(-1.0f, 1.0f, 0.0f, 0.10f);
+        }
+        assert(std::abs(snowSettle.depthMeters() - 0.106f) < 0.003f);
+
+        for (int i = 0; i < 200; ++i) {
+            snowSettle.update(4.0f, 0.0f, 0.0f, 0.10f);
+        }
+        assert(snowSettle.depthMeters() == 0.0f);
+    }
+
+    // 7. No parked levitation when snow grows 0 -> 2.00 m + vehicle footprint snow shadow
+    {
+        PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        auto pwOpt = PhysicsWorld::create(pCfg, err);
+        assert(pwOpt.has_value());
+        PhysicsWorld& pw = *pwOpt;
+        assert(pw.createTerrainCollider(*terrain, err));
+
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        const float bareGroundY = terrain->sampleHeight(6.0f, 4.0f);
+
+        VehicleSuspensionConfig vCfg{};
+        vCfg.chassis.initial_position = {6.0f, bareGroundY + 0.08f, 4.0f};
+        assert(pw.createSuspendedVehicle(vCfg, err));
+        pw.setSnowAccumulationSystem(&snow);
+        pw.setHandBrakeTarget(1.0f);
+
+        for (int i = 0; i < 120; ++i) {
+            assert(pw.stepFixed(1.0f / 60.0f));
+        }
+        const float parkedY0 = pw.chassisPosition()[1];
+
+        SnowVehicleFootprint fp{};
+        fp.valid = true;
+        fp.center_xz = {6.0f, 4.0f};
+        fp.forward_xz = {0.0f, -1.0f};
+        fp.right_xz = {1.0f, 0.0f};
+        fp.half_width_m = 0.935f;
+        fp.half_length_m = 2.02f;
+
+        float maxAbsVy = 0.0f;
+        for (int i = 0; i < 1800; ++i) { // Grow 0 -> ~2.00 m over 180 s
+            snow.update(-30.0f, 1.0f, 0.0f, 0.10f, &fp);
+            assert(pw.stepFixed(1.0f / 60.0f));
+            maxAbsVy = std::max(maxAbsVy, std::abs(pw.vehicleTelemetry().chassis_vertical_velocity_mps));
+        }
+        assert(snow.depthMeters() > 1.90f);
+        const float parkedYAfter = pw.chassisPosition()[1];
+        assert(std::abs(parkedYAfter - parkedY0) < 0.05f); // Zero levitation!
+        assert(maxAbsVy < 0.03f);
+
+        const auto underFootprint = snow.sampleAt(6.0f, 4.0f);
+        const auto outsideOpen = snow.sampleAt(6.0f + 4.0f, 4.0f);
+        assert(underFootprint.shelter_factor > 0.70f);
+        assert(underFootprint.effective_depth_m < outsideOpen.effective_depth_m * 0.25f);
+    }
+
+    // 8. Bumper snow plowing: clears swath, pushes bow wave berm ahead/sides, leaves mound when reversing away
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.50f, 0.0f);
+        snow.clearGpuDirty();
+
+        // Advance front bumper northward (-Z) from Z=10 to Z=6
+        BumperPlowResult lastRes{};
+        for (int step = 0; step < 25; ++step) {
+            const float bz = 10.0f - static_cast<float>(step) * 0.16f;
+            lastRes = snow.pushSnowBumper(8.0f, bz, 0.0f, -1.0f, 0.875f, 0.360f, 1.6f, false, 0.10f);
+        }
+        assert(lastRes.actively_plowing);
+        assert(lastRes.pile_volume_m3 > 0.12f);
+        assert(snow.gpuDirty());
+
+        // Swath behind bumper (e.g. Z=8) is cleared across bumper width
+        const auto swathMid = snow.sampleAt(8.0f, 8.0f);
+        const auto swathOuter = snow.sampleAt(8.6f, 8.0f);
+        assert(swathMid.cleared_factor > 0.25f);
+        assert(swathOuter.cleared_factor > 0.15f);
+
+        // Bow wave berm ahead of where bumper stopped (Z ~ 6.16 - 0.50 = 5.66) & side walls
+        const auto aheadMound = snow.sampleAt(8.0f, 5.66f);
+        const auto sideBerm = snow.sampleAt(8.0f + 1.24f, 6.20f);
+        assert(aheadMound.berm_height_m > 0.12f);
+        assert(sideBerm.berm_height_m > 0.04f);
+
+        // Reversing away detaches pile while leaving pushed mound intact on ground
+        snow.pushSnowBumper(8.0f, 6.80f, 0.0f, -1.0f, 0.875f, 0.360f, 1.2f, false, 0.10f);
+        const auto moundAfterReverse = snow.sampleAt(8.0f, 5.66f);
+        assert(moundAfterReverse.berm_height_m > 0.10f);
+    }
+
+    // 9. Flat-ground passability thresholds: ~0.45 m dry powder crawls vs 0.65/1.50 m dry & 0.42 m wet stall
+    {
+        auto driveThroughSnow = [&](float depthM, float wetness, float targetX, float targetZ) -> float {
+            PhysicsConfig pCfg{};
+            pCfg.start_paused = false;
+            auto pwOpt = PhysicsWorld::create(pCfg, err);
+            assert(pwOpt.has_value());
+            PhysicsWorld& pw = *pwOpt;
+            assert(pw.createTerrainCollider(*terrain, err));
+
+            const float groundY = terrain->sampleHeight(targetX, targetZ);
+            VehicleSuspensionConfig vCfg{};
+            vCfg.chassis.initial_position = {targetX, groundY + 0.08f, targetZ};
+            assert(pw.createSuspendedVehicle(vCfg, err));
+
+            SnowAccumulationSystem snow;
+            snow.configure(&(*terrain), nullptr);
+            snow.setUniformDepthForTest(depthM, wetness);
+            pw.setSnowAccumulationSystem(&snow);
+            pw.setFourWheelDrive(true);
+            pw.setLowRange(true);
+            pw.setDriveTarget(1.0f);
+
+            for (int i = 0; i < 240; ++i) { // 4.0 s
+                assert(pw.stepFixed(1.0f / 60.0f));
+            }
+            const auto pos = pw.chassisPosition();
+            return std::hypot(pos[0] - targetX, pos[2] - targetZ);
+        };
+
+        const float distDryPassable = driveThroughSnow(0.45f, 0.0f, 6.0f, 4.0f);
+        const float distDryStallMid = driveThroughSnow(0.65f, 0.0f, 6.0f, 4.0f);
+        const float distDryStallDeep = driveThroughSnow(1.50f, 0.0f, 6.0f, 4.0f);
+        const float distWetStall = driveThroughSnow(0.42f, 1.0f, 6.0f, 4.0f);
+
+        std::cout << "Snow passability travel (4s L1): 0.45m_dry=" << distDryPassable
+                  << "m, 0.65m_dry=" << distDryStallMid
+                  << "m, 1.50m_dry=" << distDryStallDeep
+                  << "m, 0.42m_wet=" << distWetStall << "m\n";
+        assert(distDryPassable > 2.0f);
+        assert(distDryStallMid < distDryPassable * 0.45f);
+        assert(distDryStallDeep < 0.8f);
+        assert(distWetStall < distDryPassable * 0.45f);
+    }
+
+    // 10. Combined bumper plow + wheel ruts keep tire tracks deeply cleared & low-berm + exact R8G8B8A8 dirty-rect copy
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.50f, 0.0f);
+        snow.clearGpuDirty();
+
+        BumperPlowResult plowOut{};
+        for (int step = 0; step < 25; ++step) {
+            const float bz = 12.0f - static_cast<float>(step) * 0.16f;
+            const float wheelZ = bz + 0.84f;
+            plowOut = snow.pushSnowBumper(10.0f, bz, 0.0f, -1.0f, 0.875f, 0.360f, 1.6f, false, 0.10f);
+            snow.carveWheelRut(10.0f - 0.76f, wheelZ, 0.389f, 0.26f, 475.0f);
+            snow.carveWheelRut(10.0f + 0.76f, wheelZ, 0.389f, 0.26f, 475.0f);
+        }
+        assert(plowOut.actively_plowing);
+
+        const auto leftRut = snow.sampleAt(10.0f - 0.76f, 10.0f);
+        const auto rightRut = snow.sampleAt(10.0f + 0.76f, 10.0f);
+        const auto centerSwath = snow.sampleAt(10.0f, 10.0f);
+        const auto outerWall = snow.sampleAt(10.0f + 1.24f, 9.20f);
+        const auto bowWave = snow.sampleAt(10.0f, 12.0f - 24.0f * 0.16f - 0.50f);
+
+        assert(leftRut.cleared_factor > 0.65f && leftRut.compacted_ratio > 0.65f && leftRut.berm_height_m < 0.03f);
+        assert(rightRut.cleared_factor > 0.65f && rightRut.compacted_ratio > 0.65f && rightRut.berm_height_m < 0.03f);
+        assert(leftRut.cleared_factor > centerSwath.cleared_factor + 0.20f);
+        assert(outerWall.berm_height_m > 0.04f);
+        assert(bowWave.berm_height_m > 0.12f);
+
+        // Verify 4-byte R8G8B8A8 dirty-rect packing matches gpuBytes() across every row & byte offset
+        const auto rect = snow.gpuDirtyRect();
+        assert(rect.x > 0u && rect.z > 0u && rect.width > 4u && rect.height > 4u);
+        std::vector<std::uint8_t> dirtyBytes;
+        snow.copyGpuDirtyRectBytes(dirtyBytes);
+        const std::size_t rowBytes = static_cast<std::size_t>(rect.width) * 4u;
+        assert(dirtyBytes.size() == rowBytes * static_cast<std::size_t>(rect.height));
+        const std::size_t fullStride = static_cast<std::size_t>(snow.config().resolution) * 4u;
+        const auto& fullBytes = snow.gpuBytes();
+        for (std::uint32_t row = 0; row < rect.height; ++row) {
+            const std::size_t fullRowOff =
+                static_cast<std::size_t>(rect.z + row) * fullStride + static_cast<std::size_t>(rect.x) * 4u;
+            const std::size_t dirtyRowOff = static_cast<std::size_t>(row) * rowBytes;
+            for (std::size_t colByte = 0; colByte < rowBytes; ++colByte) {
+                assert(dirtyBytes[dirtyRowOff + colByte] == fullBytes[fullRowOff + colByte]);
+            }
+        }
+    }
+
+    // 11. Curved & overlapping bumper passes satisfy angle-of-repose smoothness without wheel-rut spikes
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.55f, 0.0f);
+
+        const float centerX = 14.0f;
+        const float centerZ = 14.0f;
+        const float turnRadius = 6.5f;
+        const float dTheta = 0.025f; // ~0.16 m forward step along curve
+        const int totalSteps = 180;  // 4.5 rad curved overlap
+        for (int step = 0; step < totalSteps; ++step) {
+            const float theta = static_cast<float>(step) * dTheta;
+            const float dirX = -std::sin(theta);
+            const float dirZ = std::cos(theta);
+            const float rightX = std::cos(theta);
+            const float rightZ = std::sin(theta);
+            const float bx = centerX + rightX * turnRadius;
+            const float bz = centerZ + rightZ * turnRadius;
+            snow.pushSnowBumper(bx, bz, dirX, dirZ, 0.875f, 0.360f, 1.8f, false, 0.08f);
+
+            const float wx = bx - dirX * 0.82f;
+            const float wz = bz - dirZ * 0.82f;
+            snow.carveWheelRut(wx - rightX * 0.76f, wz - rightZ * 0.76f, 0.389f, 0.26f, 475.0f);
+            snow.carveWheelRut(wx + rightX * 0.76f, wz + rightZ * 0.76f, 0.389f, 0.26f, 475.0f);
+        }
+
+        const int res = static_cast<int>(snow.config().resolution);
+        const float cellSize = snow.config().world_size_x / static_cast<float>(res);
+        const float maxNeighborDelta = snow.config().max_repose_slope * cellSize + 0.045f;
+        const float halfExtent = snow.config().world_size_x * 0.5f;
+
+        float peakBermM = 0.0f;
+        float maxObservedDeltaM = 0.0f;
+        int checkedCells = 0;
+        for (float wz = 5.0f; wz <= 23.0f; wz += cellSize) {
+            for (float wx = 5.0f; wx <= 23.0f; wx += cellSize) {
+                if (wx <= -halfExtent + cellSize || wx >= halfExtent - cellSize ||
+                    wz <= -halfExtent + cellSize || wz >= halfExtent - cellSize) {
+                    continue;
+                }
+                const auto c = snow.sampleAt(wx, wz);
+                peakBermM = std::max(peakBermM, c.berm_height_m);
+                if (c.cleared_factor > 0.55f) {
+                    continue; // Tire rut walls intentionally drop cleanly below berm shoulder
+                }
+                const auto nx = snow.sampleAt(wx + cellSize, wz);
+                const auto nz = snow.sampleAt(wx, wz + cellSize);
+                if (nx.cleared_factor <= 0.55f) {
+                    maxObservedDeltaM = std::max(maxObservedDeltaM, std::abs(c.berm_height_m - nx.berm_height_m));
+                }
+                if (nz.cleared_factor <= 0.55f) {
+                    maxObservedDeltaM = std::max(maxObservedDeltaM, std::abs(c.berm_height_m - nz.berm_height_m));
+                }
+                ++checkedCells;
+            }
+        }
+        assert(checkedCells > 100);
+        assert(peakBermM > 0.08f);
+        assert(maxObservedDeltaM <= maxNeighborDelta);
+
+        // Fresh straight wheel tracks remain deeply cleared & low-berm even after curved repose relaxation
+        const float checkTheta = static_cast<float>(totalSteps - 4) * dTheta;
+        const float checkDirX = -std::sin(checkTheta);
+        const float checkDirZ = std::cos(checkTheta);
+        const float checkRightX = std::cos(checkTheta);
+        const float checkRightZ = std::sin(checkTheta);
+        const float checkBx = centerX + checkRightX * turnRadius - checkDirX * 0.82f;
+        const float checkBz = centerZ + checkRightZ * turnRadius - checkDirZ * 0.82f;
+        const auto outerRut = snow.sampleAt(checkBx + checkRightX * 0.76f, checkBz + checkRightZ * 0.76f);
+        assert(outerRut.cleared_factor > 0.65f);
+        assert(outerRut.berm_height_m < 0.04f);
+    }
+
+    // 12. PhysicsWorld plowing builds bumper pile/mound that stays parked and melts above 0 C
+    {
+        PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        auto pwOpt = PhysicsWorld::create(pCfg, err);
+        assert(pwOpt.has_value());
+        PhysicsWorld& pw = *pwOpt;
+        assert(pw.createTerrainCollider(*terrain, err));
+
+        const float startX = 6.0f;
+        const float startZ = 4.0f;
+        const float groundY = terrain->sampleHeight(startX, startZ);
+        VehicleSuspensionConfig vCfg{};
+        vCfg.chassis.initial_position = {startX, groundY + 0.08f, startZ};
+        assert(pw.createSuspendedVehicle(vCfg, err));
+
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.48f, 0.0f);
+        pw.setSnowAccumulationSystem(&snow);
+        pw.setLowRange(true);
+        pw.setDriveTarget(1.0f);
+
+        bool sawActivelyPlowing = false;
+        float peakBumperPileM3 = 0.0f;
+        for (int i = 0; i < 120; ++i) {
+            assert(pw.stepFixed(1.0f / 60.0f));
+            const auto& vt = pw.vehicleTelemetry();
+            sawActivelyPlowing = sawActivelyPlowing || vt.actively_plowing_snow;
+            peakBumperPileM3 = std::max(peakBumperPileM3, vt.bumper_snow_pile_m3);
+        }
+        assert(sawActivelyPlowing);
+        assert(peakBumperPileM3 > 0.05f);
+
+        // Brake to rest; mound ahead of bumper stays intact while air temp remains freezing
+        pw.setDriveTarget(0.0f);
+        for (int i = 0; i < 45; ++i) {
+            assert(pw.stepFixed(1.0f / 60.0f));
+        }
+        const auto posParked = pw.chassisPosition();
+        // Sample mound around stopped front area
+        float parkedBermMax = 0.0f;
+        for (float dz = -2.6f; dz <= 2.6f; dz += 0.35f) {
+            for (float dx = -2.0f; dx <= 2.0f; dx += 0.35f) {
+                parkedBermMax = std::max(parkedBermMax, snow.sampleAt(posParked[0] + dx, posParked[2] + dz).berm_height_m);
+            }
+        }
+        assert(parkedBermMax > 0.06f);
+
+        // Warm air temperature above 0 C melts both snowpack and parked berm down to 0
+        for (int s = 0; s < 300; ++s) {
+            snow.update(12.0f, 0.0f, 0.0f, 0.10f, nullptr);
+        }
+        assert(snow.depthMeters() < 0.005f);
+        assert(snow.sampleAt(posParked[0], posParked[2] - 2.0f).berm_height_m < 0.01f);
+    }
+
+    // 13. Two-regime snow spray: dry snow emits soft billboard powder plumes (minimal rigid flecks); wet snow adds zero-bounce clumps
+    {
+        auto runSpray = [&](float wetness, std::size_t& outPlumes, std::size_t& outFrags, float& outMaxBounce) {
+            DirtClodSystem clods;
+            DirtClodUpdateInput in{};
+            in.valid = true;
+            in.paused = false;
+            in.terrain = &(*terrain);
+            in.vehicle_obb.valid = true;
+            in.vehicle_obb.linear_velocity = {0.0f, 0.0f, -2.5f};
+
+            SurfaceMaterialSample snowMat{};
+            snowMat.base_color = {0.92f - 0.18f * wetness, 0.95f - 0.18f * wetness, 0.98f - 0.16f * wetness};
+            snowMat.color_jitter = 0.04f;
+            snowMat.size_scale = 0.65f;
+            snowMat.flatten_y = 0.68f;
+            snowMat.air_drag = 2.0f - 0.8f * wetness;
+            snowMat.bounce = 0.0f;
+            snowMat.spawn_rate_scale = 1.0f;
+            snowMat.roughness = 0.85f;
+            snowMat.snow_powder_factor = 1.0f;
+            snowMat.snow_wetness = wetness;
+
+            for (std::size_t w = 0; w < 4; ++w) {
+                in.wheels[w].has_contact = true;
+                in.wheels[w].world_pos = {((w % 2) == 0 ? -0.76f : 0.76f), terrain->sampleHeight(0.0f, 0.0f), (w < 2 ? -1.18f : 1.18f)};
+                in.wheels[w].angular_velocity_rad_s = 12.0f;
+                in.wheels[w].longitudinal_world = {0.0f, 0.0f, -1.0f};
+                in.wheels[w].wheel_velocity_mps = {0.0f, 0.0f, -2.5f};
+                in.wheels[w].surface = snowMat;
+            }
+            in.bumper_sprays[0] = {true, {-0.875f, terrain->sampleHeight(-0.875f, -1.9f) + 0.45f, -1.9f}, {-0.92f, 0.0f, -0.38f}, 2.5f, 0.25f, snowMat, 0.22f};
+            in.bumper_sprays[1] = {true, { 0.875f, terrain->sampleHeight( 0.875f, -1.9f) + 0.45f, -1.9f}, { 0.92f, 0.0f, -0.38f}, 2.5f, 0.25f, snowMat, 0.22f};
+
+            for (int step = 0; step < 30; ++step) {
+                clods.update(in, 0.03f);
+            }
+            outPlumes = clods.activeSnowPlumeCount();
+            outFrags = clods.activeFragmentCount();
+            outMaxBounce = 0.0f;
+            for (const auto& f : clods.fragments()) {
+                if (f.active) {
+                    outMaxBounce = std::max(outMaxBounce, f.bounce);
+                }
+            }
+            bool sawPowderBillboards = false;
+            for (const auto& p : clods.snowPlumes()) {
+                if (p.active && p.is_snow_plume && p.current_size_m > p.start_size_m) {
+                    sawPowderBillboards = true;
+                    break;
+                }
+            }
+            assert(sawPowderBillboards);
+        };
+
+        std::size_t dryPlumes = 0, dryFrags = 0;
+        float dryBounce = 1.0f;
+        runSpray(0.05f, dryPlumes, dryFrags, dryBounce);
+        assert(dryPlumes > 25u);
+        assert(dryPlumes >= dryFrags * 3u);
+        assert(dryBounce == 0.0f);
+
+        std::size_t wetPlumes = 0, wetFrags = 0;
+        float wetBounce = 1.0f;
+        runSpray(0.85f, wetPlumes, wetFrags, wetBounce);
+        assert(wetPlumes > 10u);
+        assert(wetFrags > dryFrags);
+        assert(wetBounce == 0.0f);
+    }
+
+    // 14. Progressive grille -> hood front-to-back snow wave, parked persistence, and above-0 C melt
+    {
+        VehicleFrontSnowState fs{};
+        // Initial deep forward plowing: grille packs up first before hood wave catches up
+        for (int s = 0; s < 15; ++s) {
+            stepVehicleFrontSnow(fs, 0.56f, 0.36f, 0.05f, 2.8f, true, 0.24f, 0.26f, -8.0f, 0.0f, 0.56f, 0.05f);
+        }
+        assert(fs.grille_snow_pack > 0.30f);
+        assert(fs.grille_snow_pack > fs.hood_snow_wave);
+
+        // Continued plowing pushes hood_snow_wave monotonically rearward + dry windshield dust
+        const float hoodMid = fs.hood_snow_wave;
+        for (int s = 0; s < 50; ++s) {
+            const float prevHood = fs.hood_snow_wave;
+            stepVehicleFrontSnow(fs, 0.56f, 0.36f, 0.05f, 2.8f, true, 0.24f, 0.26f, -8.0f, 0.0f, 0.56f, 0.05f);
+            assert(fs.hood_snow_wave >= prevHood);
+        }
+        assert(fs.hood_snow_wave > hoodMid + 0.15f);
+        assert(fs.hood_snow_wave > 0.65f);
+        assert(fs.windshield_snow_dust > 0.35f);
+
+        // Parking at sub-zero temperature keeps grille, hood, and windshield snow completely intact
+        const VehicleFrontSnowState parkedSnapshot = fs;
+        for (int s = 0; s < 60; ++s) {
+            stepVehicleFrontSnow(fs, 0.56f, 0.36f, 0.05f, 0.0f, false, 0.0f, 0.0f, -8.0f, 0.0f, 0.56f, 0.05f);
+        }
+        assert(std::abs(fs.grille_snow_pack - parkedSnapshot.grille_snow_pack) < 1.0e-5f);
+        assert(std::abs(fs.hood_snow_wave - parkedSnapshot.hood_snow_wave) < 1.0e-5f);
+        assert(std::abs(fs.windshield_snow_dust - parkedSnapshot.windshield_snow_dust) < 1.0e-5f);
+
+        // Above 0 C melts all three cleanly to zero
+        for (int s = 0; s < 300; ++s) {
+            stepVehicleFrontSnow(fs, 0.0f, 0.36f, 0.05f, 0.0f, false, 0.0f, 0.0f, 12.0f, 0.0f, 0.0f, 0.05f);
+        }
+        assert(fs.grille_snow_pack == 0.0f);
+        assert(fs.hood_snow_wave == 0.0f);
+        assert(fs.windshield_snow_dust == 0.0f);
+    }
+
+    std::cout << "SnowAccumulationSystem tests passed.\n";
+    return 0;
+}

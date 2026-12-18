@@ -34,9 +34,12 @@ struct SceneUniforms {
     float wheel_clean_inner_r[4]{1.0f, 1.0f, 1.0f, 1.0f};
     float wheel_center_local[4][4]{};
     float sand_dust[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float snow_params[4]{0.0f, 0.0f, 1.0f, -0.25f}; // x=depth_m, y=wetness, z=vehicle_snow_scale, w=water_level_y
+    float snow_coat[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float lagoon_bounds[4]{-50.0f, -12.0f, 14.0f, 52.0f}; // min_x, min_z, max_x, max_z
 };
 
-static_assert(sizeof(SceneUniforms) == 576);
+static_assert(sizeof(SceneUniforms) == 624);
 
 struct StaticMeshPushConstants {
     float model[16]{};

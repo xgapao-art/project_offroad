@@ -60,10 +60,22 @@ void buildSortedSmokeBillboardVertices(
     std::vector<std::pair<float, std::size_t>>& scratchSort,
     std::vector<SmokeVertex>& outVertices
 ) {
+    buildSortedSmokeBillboardVertices(particlesA, particlesB, {}, cameraPos, scratchSort, outVertices);
+}
+
+void buildSortedSmokeBillboardVertices(
+    std::span<const offroad::world::SmokeParticle> particlesA,
+    std::span<const offroad::world::SmokeParticle> particlesB,
+    std::span<const offroad::world::SmokeParticle> particlesC,
+    const std::array<float, 3>& cameraPos,
+    std::vector<std::pair<float, std::size_t>>& scratchSort,
+    std::vector<SmokeVertex>& outVertices
+) {
     scratchSort.clear();
     outVertices.clear();
 
     const std::size_t countA = particlesA.size();
+    const std::size_t countAB = countA + particlesB.size();
     auto pushActive = [&](std::span<const offroad::world::SmokeParticle> span, std::size_t baseOffset) {
         for (std::size_t i = 0; i < span.size(); ++i) {
             const auto& p = span[i];
@@ -79,6 +91,7 @@ void buildSortedSmokeBillboardVertices(
     };
     pushActive(particlesA, 0);
     pushActive(particlesB, countA);
+    pushActive(particlesC, countAB);
 
     if (scratchSort.empty()) {
         return;
@@ -103,7 +116,9 @@ void buildSortedSmokeBillboardVertices(
     for (const auto& entry : scratchSort) {
         const auto& p = (entry.second < countA)
             ? particlesA[entry.second]
-            : particlesB[entry.second - countA];
+            : ((entry.second < countAB)
+                   ? particlesB[entry.second - countA]
+                   : particlesC[entry.second - countAB]);
         float r = 0.0f;
         float g = 0.0f;
         float b = 0.0f;
@@ -123,6 +138,12 @@ void buildSortedSmokeBillboardVertices(
             b = kSurfB + (kDeepB - kSurfB) * tintMix;
             alpha = p.current_alpha * (0.08f + 0.92f * depthVisibility) * ageFade;
             encodedSeed = -(1.0f + p.seed);
+        } else if (p.is_snow_plume) {
+            const float wet = std::clamp(p.snow_wetness, 0.0f, 1.0f);
+            r = 0.93f - 0.17f * wet;
+            g = 0.96f - 0.16f * wet;
+            b = 1.00f - 0.15f * wet;
+            encodedSeed = 10.0f + p.seed;
         } else if (p.is_sand_dust) {
             r = 0.82f;
             g = 0.72f;

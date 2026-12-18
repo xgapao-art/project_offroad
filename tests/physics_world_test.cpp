@@ -1601,6 +1601,121 @@ void testWaterBuoyancyAndReset() {
     CHECK(maxWetVy < 0.02f);
 }
 
+void testDrivetrain2H4HAndDiffLocks() {
+    std::string error;
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 65;
+    flatCfg.sample_count_z = 65;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -32.0f;
+    flatCfg.origin_z = -32.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.resize(static_cast<std::size_t>(flatCfg.sample_count_x) * flatCfg.sample_count_z, 0.0f);
+
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+    VehicleSuspensionConfig vCfg{};
+    vCfg.chassis.initial_position = {0.0f, 0.0f, 4.0f};
+    CHECK(world->createSuspendedVehicle(vCfg, error));
+
+    // 1. Default state: 2H RWD (0.0 / 1.0) with open center, front, and rear differentials (FLT_MAX)
+    constexpr float kMaxF = std::numeric_limits<float>::max();
+    const auto s0 = world->drivetrainState();
+    CHECK(!s0.four_wheel_drive);
+    CHECK(!s0.diff_locks_enabled);
+    CHECK(s0.front_torque_ratio == 0.0f);
+    CHECK(s0.rear_torque_ratio == 1.0f);
+    CHECK(s0.center_limited_slip_ratio == kMaxF);
+    CHECK(s0.front_limited_slip_ratio == kMaxF);
+    CHECK(s0.rear_limited_slip_ratio == kMaxF);
+
+    // 2. Toggle 2H -> 4H -> 2H
+    world->toggleFourWheelDrive();
+    const auto s4H = world->drivetrainState();
+    CHECK(s4H.four_wheel_drive);
+    CHECK(s4H.front_torque_ratio == 0.5f);
+    CHECK(s4H.rear_torque_ratio == 0.5f);
+    CHECK(std::abs(s4H.center_limited_slip_ratio - 1.05f) < 1.0e-5f);
+    CHECK(s4H.front_limited_slip_ratio == kMaxF);
+    CHECK(s4H.rear_limited_slip_ratio == kMaxF);
+
+    world->toggleFourWheelDrive();
+    const auto s2HBack = world->drivetrainState();
+    CHECK(!s2HBack.four_wheel_drive);
+    CHECK(s2HBack.front_torque_ratio == 0.0f);
+    CHECK(s2HBack.rear_torque_ratio == 1.0f);
+    CHECK(s2HBack.center_limited_slip_ratio == kMaxF);
+
+    // 3. Toggle axle differential locks OPEN -> LOCKED -> OPEN and verify L1 keeps 2H/4H/LOCK state
+    world->toggleDiffLocks();
+    const auto sLocked = world->drivetrainState();
+    CHECK(sLocked.diff_locks_enabled);
+    CHECK(std::abs(sLocked.front_limited_slip_ratio - 1.05f) < 1.0e-5f);
+    CHECK(std::abs(sLocked.rear_limited_slip_ratio - 1.05f) < 1.0e-5f);
+
+    world->setLowRange(true);
+    const auto sLow = world->drivetrainState();
+    CHECK(world->isLowRange());
+    CHECK(!sLow.four_wheel_drive);
+    CHECK(sLow.diff_locks_enabled);
+    CHECK(std::abs(sLow.rear_limited_slip_ratio - 1.05f) < 1.0e-5f);
+    world->setLowRange(false);
+
+    world->toggleDiffLocks();
+    const auto sUnlocked = world->drivetrainState();
+    CHECK(!sUnlocked.diff_locks_enabled);
+    CHECK(sUnlocked.front_limited_slip_ratio == kMaxF);
+    CHECK(sUnlocked.rear_limited_slip_ratio == kMaxF);
+
+    // 4. Single-rear-wheel lifted over a deep trench in 2H: LOCKED diff drives forward while OPEN diff spins away torque
+    TerrainData trenchTerrain = flatTerrain;
+    for (std::size_t z = 0; z < trenchTerrain.config.sample_count_z; ++z) {
+        const float wz = trenchTerrain.config.origin_z + static_cast<float>(z) * trenchTerrain.config.cell_size;
+        for (std::size_t x = 0; x < trenchTerrain.config.sample_count_x; ++x) {
+            const float wx = trenchTerrain.config.origin_x + static_cast<float>(x) * trenchTerrain.config.cell_size;
+            if (wx < -0.25f && wz > 4.2f && wz < 6.4f) {
+                trenchTerrain.heights[z * trenchTerrain.config.sample_count_x + x] = -2.5f;
+            }
+        }
+    }
+    auto runTrench = [&](bool lockDiffs) -> float {
+        auto tw = PhysicsWorld::create(PhysicsConfig{}, error);
+        CHECK(tw.has_value());
+        CHECK(tw->createTerrainCollider(trenchTerrain, error));
+        VehicleSuspensionConfig tvCfg{};
+        tvCfg.chassis.initial_position = {0.0f, 0.0f, 4.0f};
+        CHECK(tw->createSuspendedVehicle(tvCfg, error));
+        tw->setPaused(false);
+        for (int i = 0; i < 45; ++i) {
+            CHECK(tw->stepFrame(1.0f / 60.0f).step_succeeded);
+        }
+        tw->setDiffLocks(lockDiffs);
+        tw->setDriveTarget(1.0f);
+        for (int i = 0; i < 90; ++i) {
+            CHECK(tw->stepFrame(1.0f / 60.0f).step_succeeded);
+        }
+        return 4.0f - tw->chassisPosition()[2];
+    };
+    const float openAdvance = runTrench(false);
+    const float lockedAdvance = runTrench(true);
+    CHECK(lockedAdvance > openAdvance + 0.5f);
+
+    // 5. resetScene() restores 2H and OPEN diffs
+    world->setFourWheelDrive(true);
+    world->setDiffLocks(true);
+    CHECK(world->resetScene(error));
+    const auto sReset = world->drivetrainState();
+    CHECK(!sReset.four_wheel_drive);
+    CHECK(!sReset.diff_locks_enabled);
+    CHECK(sReset.front_torque_ratio == 0.0f);
+    CHECK(sReset.rear_torque_ratio == 1.0f);
+    CHECK(sReset.center_limited_slip_ratio == kMaxF);
+    CHECK(sReset.front_limited_slip_ratio == kMaxF);
+    CHECK(sReset.rear_limited_slip_ratio == kMaxF);
+}
+
 } // namespace
 
 int main() {
@@ -1622,6 +1737,7 @@ int main() {
     testHighSpeedStepSteeringAndRolloverResistance();
     testProgressiveLateralGripAndSlipTracks();
     testWaterBuoyancyAndReset();
+    testDrivetrain2H4HAndDiffLocks();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

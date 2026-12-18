@@ -1,12 +1,15 @@
 #pragma once
 
 #include "assets/AssetModel.hpp"
+#include "world/ExhaustSmokeSystem.hpp"
 #include "world/SurfaceMaterial.hpp"
 #include "world/TerrainData.hpp"
+#include "world/WindSystem.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace offroad::world {
@@ -83,12 +86,24 @@ struct VehicleColliderOBB {
     std::array<float, 3> linear_velocity{0.0f, 0.0f, 0.0f};
 };
 
+struct DirtClodBumperSprayInput {
+    bool active = false;
+    std::array<float, 3> world_pos{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> eject_dir_xz{1.0f, 0.0f, 0.0f};
+    float speed_mps = 0.0f;
+    float pile_m3 = 0.0f;
+    SurfaceMaterialSample surface{};
+    float cutting_depth_m = 0.0f;
+};
+
 struct DirtClodUpdateInput {
     bool valid = true;
     bool paused = false;
     std::array<DirtClodWheelInput, 4> wheels{};
+    std::array<DirtClodBumperSprayInput, 2> bumper_sprays{};
     const TerrainData* terrain = nullptr;
     VehicleColliderOBB vehicle_obb{};
+    std::optional<WindState> wind{};
 };
 
 struct DirtClodShatterEvent {
@@ -106,6 +121,7 @@ class DirtClodSystem {
 public:
     static constexpr std::size_t kMeshVariantCount = 4;
     static constexpr std::size_t kMaxFragments = 512;
+    static constexpr std::size_t kMaxSnowPlumes = 384;
 
     explicit DirtClodSystem(DirtClodConfig config = {}) noexcept;
 
@@ -117,6 +133,8 @@ public:
     [[nodiscard]] std::size_t intactClodCount() const noexcept;
     [[nodiscard]] const std::array<DirtClodFragment, kMaxFragments>& fragments() const noexcept;
     [[nodiscard]] std::size_t activeFragmentCount() const noexcept;
+    [[nodiscard]] const std::array<SmokeParticle, kMaxSnowPlumes>& snowPlumes() const noexcept;
+    [[nodiscard]] std::size_t activeSnowPlumeCount() const noexcept;
     [[nodiscard]] const std::vector<DirtClodShatterEvent>& lastShatterEvents() const noexcept;
     [[nodiscard]] const DirtClodConfig& config() const noexcept;
 
@@ -131,6 +149,25 @@ private:
         const DirtClodWheelInput& wheel,
         float dt
     ) noexcept;
+    void emitBumperSnowSpray(
+        std::size_t cornerIndex,
+        const DirtClodBumperSprayInput& spray,
+        const std::array<float, 3>& vehicleVelMps,
+        float dt
+    ) noexcept;
+    void emitStagnationSnowPlume(
+        const DirtClodUpdateInput& input,
+        float dt
+    ) noexcept;
+    void spawnSnowPlumeParticle(
+        const std::array<float, 3>& pos,
+        const std::array<float, 3>& vel,
+        float sizeStartM,
+        float sizeEndM,
+        float alpha,
+        float lifetimeSec,
+        float wetness
+    ) noexcept;
     void spawnFragmentFromSurface(
         const std::array<float, 3>& originPos,
         float scatterRadius,
@@ -138,16 +175,24 @@ private:
         float baseScaleMin,
         float baseScaleMax,
         const std::array<float, 3>* overrideBaseColor = nullptr,
-        bool directionalTireEject = true
+        bool directionalTireEject = true,
+        bool groundSaltationOnly = false
     ) noexcept;
     std::size_t acquireFragmentSlot() noexcept;
+    std::size_t acquireSnowPlumeSlot() noexcept;
 
     DirtClodConfig config_{};
     std::vector<DirtClod> clods_;
     std::array<DirtClodFragment, kMaxFragments> fragments_{};
+    std::array<SmokeParticle, kMaxSnowPlumes> snow_plumes_{};
     std::vector<DirtClodShatterEvent> last_shatter_events_;
     std::array<float, 4> wheel_emit_accum_{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_plume_accum_{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 2> bumper_emit_accum_{0.0f, 0.0f};
+    std::array<float, 2> bumper_plume_accum_{0.0f, 0.0f};
+    float stagnation_plume_accum_ = 0.0f;
     std::size_t active_fragment_count_ = 0;
+    std::size_t active_snow_plume_count_ = 0;
     std::uint32_t prng_state_ = 0x434C4F44u;
 };
 

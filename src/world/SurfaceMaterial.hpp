@@ -1,6 +1,7 @@
 #pragma once
 
 #include "world/LagoonIceSystem.hpp"
+#include "world/SnowAccumulationSystem.hpp"
 #include "world/TerrainData.hpp"
 
 #include <algorithm>
@@ -19,6 +20,8 @@ struct SurfaceMaterialSample {
     float bounce = 0.25f;
     float spawn_rate_scale = 1.0f;
     float roughness = 0.92f;
+    float snow_powder_factor = 0.0f;
+    float snow_wetness = 0.0f;
 };
 
 [[nodiscard]]
@@ -42,6 +45,8 @@ inline SurfaceMaterialSample blend(
     out.bounce = a.bounce * inv + b.bounce * w;
     out.spawn_rate_scale = a.spawn_rate_scale * inv + b.spawn_rate_scale * w;
     out.roughness = a.roughness * inv + b.roughness * w;
+    out.snow_powder_factor = a.snow_powder_factor * inv + b.snow_powder_factor * w;
+    out.snow_wetness = a.snow_wetness * inv + b.snow_wetness * w;
     return out;
 }
 
@@ -52,7 +57,8 @@ inline SurfaceMaterialSample sampleGroundSurfaceAt(
     float z,
     const TerrainData* terrain,
     bool onIce,
-    const LagoonIceSystem* iceSystem = nullptr
+    const LagoonIceSystem* iceSystem = nullptr,
+    const SnowAccumulationSystem* snowSystem = nullptr
 ) noexcept {
     const SurfaceMaterialSample soil{
         {0.19f, 0.14f, 0.09f},
@@ -102,8 +108,44 @@ inline SurfaceMaterialSample sampleGroundSurfaceAt(
         out = ice;
     }
 
-    // 3. Future surface layers (e.g., accumulated snow cover, mud) blend on top via:
-    //    out = blend(out, snowSample, snowCoverFactor);
+    // 3. Accumulated snow layer on top of ground/ice (naturally reverts to underlying soil/ice inside deep ruts)
+    if (snowSystem != nullptr) {
+        const auto snowSample = snowSystem->sampleAt(x, z, iceSystem);
+        if (!snowSample.on_open_water && snowSample.effective_depth_m > 0.002f) {
+            const SurfaceMaterialSample drySnow{
+                {0.92f, 0.94f, 0.97f},
+                0.04f,
+                0.38f,
+                0.78f,
+                2.25f,
+                0.0f,
+                0.85f,
+                0.88f,
+                1.0f,
+                0.0f
+            };
+            const SurfaceMaterialSample wetSlush{
+                {0.74f, 0.77f, 0.82f},
+                0.05f,
+                0.68f,
+                0.62f,
+                1.25f,
+                0.0f,
+                0.95f,
+                0.60f,
+                1.0f,
+                1.0f
+            };
+            const SurfaceMaterialSample snowMat = blend(drySnow, wetSlush, snowSample.wetness);
+            float snowCover = std::clamp(snowSample.effective_depth_m / 0.035f, 0.0f, 1.0f);
+            if (snowSample.compacted_ratio > 0.25f && snowSample.global_depth_m > 0.12f &&
+                snowSample.effective_depth_m > 0.015f) {
+                // Deep compacted snow ruts still kick up snow/slush instead of dark bare soil specks
+                snowCover = std::max(snowCover, 0.88f);
+            }
+            out = blend(out, snowMat, snowCover);
+        }
+    }
     return out;
 }
 

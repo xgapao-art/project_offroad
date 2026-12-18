@@ -390,9 +390,17 @@ void DirtClodSystem::reset() noexcept {
     for (auto& frag : fragments_) {
         frag.active = false;
     }
+    for (auto& plume : snow_plumes_) {
+        plume = SmokeParticle{};
+    }
     last_shatter_events_.clear();
     wheel_emit_accum_.fill(0.0f);
+    wheel_plume_accum_.fill(0.0f);
+    bumper_emit_accum_.fill(0.0f);
+    bumper_plume_accum_.fill(0.0f);
+    stagnation_plume_accum_ = 0.0f;
     active_fragment_count_ = 0;
+    active_snow_plume_count_ = 0;
     prng_state_ = (config_.seed != 0u) ? config_.seed : 0x434C4F44u;
 }
 
@@ -417,6 +425,10 @@ void DirtClodSystem::update(const DirtClodUpdateInput& input, float deltaSeconds
             if (!wheel.has_contact || (wheel.frozen_in_ice && std::abs(wheel.angular_velocity_rad_s) < 1.0e-2f)) {
                 continue;
             }
+            // Buried dirt clods under deep snow/ice do not shatter into dark brown fragments
+            if (wheel.surface.base_color[0] > 0.72f && wheel.surface.base_color[2] > 0.74f) {
+                continue;
+            }
             const float dx = clod.pos[0] - wheel.world_pos[0];
             const float dz = clod.pos[2] - wheel.world_pos[2];
             const float dy = std::abs(clod.pos[1] - wheel.world_pos[1]);
@@ -427,12 +439,85 @@ void DirtClodSystem::update(const DirtClodUpdateInput& input, float deltaSeconds
         }
     }
 
-    // 1b. Emit surface-driven debris from spinning wheels
+    // 1b. Emit surface-driven debris & soft snow plumes from spinning wheels & plowing bumper
     for (std::size_t w = 0; w < 4; ++w) {
         emitSurfaceDebris(w, input.wheels[w], dt);
     }
+    for (std::size_t b = 0; b < 2; ++b) {
+        emitBumperSnowSpray(b, input.bumper_sprays[b], input.vehicle_obb.linear_velocity, dt);
+    }
+    emitStagnationSnowPlume(input, dt);
 
-    // 2. Step ballistic fragments
+    // 2. Step soft turbulent snow powder billboard plumes (aerodynamic drag, slow settling, zero bounce)
+    const std::array<float, 3> ambientWind = input.wind.has_value()
+        ? std::array<float, 3>{
+              std::isfinite(input.wind->effective_velocity_mps[0]) ? input.wind->effective_velocity_mps[0] : 0.0f,
+              std::isfinite(input.wind->effective_velocity_mps[1]) ? input.wind->effective_velocity_mps[1] : 0.0f,
+              std::isfinite(input.wind->effective_velocity_mps[2]) ? input.wind->effective_velocity_mps[2] : 0.0f
+          }
+        : std::array<float, 3>{0.25f, 0.0f, -0.10f};
+    const float windTime = input.wind.has_value() ? input.wind->accumulated_time_sec : 0.0f;
+    const float slipstreamGain = input.vehicle_obb.valid ? 0.14f : 0.0f;
+    const std::array<float, 3> slipWake{
+        ambientWind[0] - input.vehicle_obb.linear_velocity[0] * slipstreamGain,
+        ambientWind[1],
+        ambientWind[2] - input.vehicle_obb.linear_velocity[2] * slipstreamGain
+    };
+
+    std::size_t activePlumesNow = 0;
+    for (auto& plume : snow_plumes_) {
+        if (!plume.active) {
+            continue;
+        }
+        plume.age_sec += dt;
+        if (plume.age_sec >= plume.max_lifetime_sec) {
+            plume.active = false;
+            continue;
+        }
+
+        const float wetness = std::clamp(plume.snow_wetness, 0.0f, 1.0f);
+        // High aerodynamic drag pulls dry powder clouds quickly into turbulent airflow / wake
+        const float airDrag = 2.85f - 1.15f * wetness;
+        const float dragDecay = std::exp(-airDrag * dt);
+        const float turbPhase = windTime * 3.2f + plume.age_sec * 4.8f + plume.seed * 6.2831853f;
+        const float turbAmp = (1.15f - 0.60f * wetness);
+        const float targetVx = slipWake[0] + std::sin(turbPhase) * turbAmp;
+        const float targetVz = slipWake[2] + std::cos(turbPhase * 1.23f + 0.9f) * turbAmp;
+
+        const float settleGravity = 0.55f + 1.25f * wetness;
+        const float swirlLift = std::cos(turbPhase * 0.85f) * 0.22f * (1.0f - wetness);
+        plume.vel[0] = targetVx + (plume.vel[0] - targetVx) * dragDecay;
+        plume.vel[1] = plume.vel[1] * std::exp(-(1.95f - 0.55f * wetness) * dt) - settleGravity * dt + swirlLift * dt;
+        plume.vel[2] = targetVz + (plume.vel[2] - targetVz) * dragDecay;
+
+        plume.pos[0] += plume.vel[0] * dt;
+        plume.pos[1] += plume.vel[1] * dt;
+        plume.pos[2] += plume.vel[2] * dt;
+        plume.rotation_rad += plume.angular_vel_rad_s * dt;
+
+        if (input.terrain != nullptr && input.terrain->isValid()) {
+            const float groundY = input.terrain->sampleHeight(plume.pos[0], plume.pos[2]) + 0.04f;
+            if (plume.pos[1] <= groundY) {
+                // Softly settle / absorb into ground snow without hard rock rebound
+                plume.pos[1] = groundY;
+                plume.vel[1] = 0.0f;
+                const float groundSpreadDamp = std::exp(-6.5f * dt);
+                plume.vel[0] *= groundSpreadDamp;
+                plume.vel[2] *= groundSpreadDamp;
+                plume.age_sec += dt * 1.35f;
+            }
+        }
+
+        const float lifeNorm = std::clamp(plume.age_sec / std::max(0.05f, plume.max_lifetime_sec), 0.0f, 1.0f);
+        plume.current_size_m = plume.start_size_m + (plume.end_size_m - plume.start_size_m) * std::sqrt(lifeNorm);
+        const float fadeIn = std::clamp(lifeNorm / 0.10f, 0.0f, 1.0f);
+        const float fadeOut = std::pow(1.0f - lifeNorm, 1.35f);
+        plume.current_alpha = plume.initial_alpha * fadeIn * fadeOut;
+        ++activePlumesNow;
+    }
+    active_snow_plume_count_ = activePlumesNow;
+
+    // 3. Step ballistic fragments
     std::size_t activeNow = 0;
     for (auto& frag : fragments_) {
         if (!frag.active) {
@@ -521,7 +606,17 @@ void DirtClodSystem::update(const DirtClodUpdateInput& input, float deltaSeconds
             const float groundY = input.terrain->sampleHeight(frag.pos[0], frag.pos[2]) + frag.base_scale[1] * 0.65f;
             if (frag.pos[1] <= groundY) {
                 frag.pos[1] = groundY;
-                if (frag.vel[1] < -0.5f) {
+                if (frag.bounce <= 0.01f) {
+                    // Inelastic wet snow/saltation impact: crumble/absorb quickly with zero rebound
+                    frag.vel[1] = 0.0f;
+                    const float stickDecay = std::exp(-12.0f * dt);
+                    frag.vel[0] *= stickDecay;
+                    frag.vel[2] *= stickDecay;
+                    frag.angular_vel_rad_s[0] *= stickDecay;
+                    frag.angular_vel_rad_s[1] *= stickDecay;
+                    frag.angular_vel_rad_s[2] *= stickDecay;
+                    frag.max_lifetime_sec = std::min(frag.max_lifetime_sec, frag.age_sec + 0.18f);
+                } else if (frag.vel[1] < -0.5f) {
                     frag.vel[1] = -frag.vel[1] * frag.bounce;
                     frag.vel[0] *= 0.62f;
                     frag.vel[2] *= 0.62f;
@@ -585,6 +680,7 @@ void DirtClodSystem::emitSurfaceDebris(
     if (wheelIndex >= 4 || !wheel.has_contact || wheel.frozen_in_ice) {
         if (wheelIndex < 4) {
             wheel_emit_accum_[wheelIndex] = 0.0f;
+            wheel_plume_accum_[wheelIndex] = 0.0f;
         }
         return;
     }
@@ -592,6 +688,7 @@ void DirtClodSystem::emitSurfaceDebris(
     const float rateScale = std::max(0.0f, wheel.surface.spawn_rate_scale);
     if (angSpeed < 1.5f || rateScale <= 0.01f) {
         wheel_emit_accum_[wheelIndex] = 0.0f;
+        wheel_plume_accum_[wheelIndex] = 0.0f;
         return;
     }
 
@@ -602,18 +699,250 @@ void DirtClodSystem::emitSurfaceDebris(
         return;
     }
 
-    wheel_emit_accum_[wheelIndex] += std::min(slipActivity * 3.5f, 24.0f) * rateScale * dt;
+    const float snowFactor = std::clamp(wheel.surface.snow_powder_factor, 0.0f, 1.0f);
+    const float wetness = std::clamp(wheel.surface.snow_wetness, 0.0f, 1.0f);
+    if (snowFactor > 0.15f) {
+        const auto fwd = normalizeVec3({wheel.longitudinal_world[0], 0.0f, wheel.longitudinal_world[2]});
+        const float spinSign = (wheel.angular_velocity_rad_s >= 0.0f) ? 1.0f : -1.0f;
+        const std::array<float, 3> ejectDir{-fwd[0] * spinSign, 0.0f, -fwd[2] * spinSign};
+        const std::array<float, 3> latDir{fwd[2], 0.0f, -fwd[0]};
+
+        // Primary regime: billowing soft snow powder mist thrown behind spinning tires
+        const float powderFactor = 1.0f - 0.62f * wetness;
+        const float plumeRate = std::clamp(slipActivity * 4.2f, 2.0f, 26.0f) * snowFactor * (0.45f + 0.95f * powderFactor);
+        wheel_plume_accum_[wheelIndex] += plumeRate * dt;
+        while (wheel_plume_accum_[wheelIndex] >= 1.0f) {
+            wheel_plume_accum_[wheelIndex] -= 1.0f;
+            const float kickSpeed = std::clamp(slipActivity * nextRange(prng_state_, 0.32f, 0.68f), 1.1f, 5.2f);
+            const float latSpread = nextRange(prng_state_, -0.95f, 0.95f);
+            const std::array<float, 3> pPos{
+                wheel.world_pos[0] + ejectDir[0] * nextRange(prng_state_, 0.14f, 0.34f) + latDir[0] * nextRange(prng_state_, -0.14f, 0.14f),
+                wheel.world_pos[1] + nextRange(prng_state_, 0.08f, 0.28f),
+                wheel.world_pos[2] + ejectDir[2] * nextRange(prng_state_, 0.14f, 0.34f) + latDir[2] * nextRange(prng_state_, -0.14f, 0.14f)
+            };
+            const std::array<float, 3> pVel{
+                ejectDir[0] * kickSpeed + latDir[0] * latSpread + wheel.wheel_velocity_mps[0] * 0.25f,
+                nextRange(prng_state_, 0.75f, 1.85f) * (0.65f + 0.45f * powderFactor),
+                ejectDir[2] * kickSpeed + latDir[2] * latSpread + wheel.wheel_velocity_mps[2] * 0.25f
+            };
+            const float startSz = nextRange(prng_state_, 0.14f, 0.26f);
+            const float endSz = startSz * nextRange(prng_state_, 3.0f, 4.6f) * (0.70f + 0.45f * powderFactor);
+            const float alpha = nextRange(prng_state_, 0.26f, 0.44f) * (0.72f + 0.35f * powderFactor);
+            const float life = nextRange(prng_state_, 0.65f, 1.35f);
+            spawnSnowPlumeParticle(pPos, pVel, startSz, endSz, alpha, life, wetness);
+        }
+    } else {
+        wheel_plume_accum_[wheelIndex] = 0.0f;
+    }
+
+    // Secondary regime: dry snow reduces rigid chunks by >= 92% to tiny near-ground saltation flecks;
+    // wet cohesive snow emits occasional small inelastic slush clumps (bounce = 0).
+    float rigidRateMult = 1.0f;
+    bool saltationOnly = false;
+    if (snowFactor > 0.15f) {
+        if (wetness < 0.30f) {
+            rigidRateMult = 0.05f;
+            saltationOnly = true;
+        } else {
+            rigidRateMult = 0.12f + 0.45f * wetness;
+        }
+    }
+
+    wheel_emit_accum_[wheelIndex] += std::min(slipActivity * 3.5f, 24.0f) * rateScale * rigidRateMult * dt;
     while (wheel_emit_accum_[wheelIndex] >= 1.0f) {
         wheel_emit_accum_[wheelIndex] -= 1.0f;
         spawnFragmentFromSurface(
             wheel.world_pos,
             0.16f,
             wheel,
-            0.018f,
-            0.045f,
+            saltationOnly ? 0.012f : 0.018f,
+            saltationOnly ? 0.022f : 0.042f,
             nullptr,
-            true
+            true,
+            saltationOnly
         );
+    }
+}
+
+void DirtClodSystem::emitBumperSnowSpray(
+    std::size_t cornerIndex,
+    const DirtClodBumperSprayInput& spray,
+    const std::array<float, 3>& vehicleVelMps,
+    float dt
+) noexcept {
+    if (cornerIndex >= 2 || !spray.active || spray.speed_mps < 0.25f) {
+        if (cornerIndex < 2) {
+            bumper_emit_accum_[cornerIndex] = 0.0f;
+            bumper_plume_accum_[cornerIndex] = 0.0f;
+        }
+        return;
+    }
+    const auto ejectXZ = normalizeVec3({spray.eject_dir_xz[0], 0.0f, spray.eject_dir_xz[2]});
+    const auto perpXZ = std::array<float, 3>{-ejectXZ[2], 0.0f, ejectXZ[0]};
+    const float snowFactor = (spray.surface.snow_powder_factor > 0.01f) ? spray.surface.snow_powder_factor : 1.0f;
+    const float wetness = std::clamp(spray.surface.snow_wetness, 0.0f, 1.0f);
+    const float dryPowderScale = 1.0f - 0.65f * wetness;
+    const float depthLoad = std::clamp(spray.cutting_depth_m * 3.2f + spray.pile_m3 * 2.4f, 0.20f, 2.2f);
+
+    // 1. Primary soft turbulent powder cloud billowing out & upward from bumper corners
+    const float plumeRate = std::clamp((spray.speed_mps * 7.5f + depthLoad * 9.0f) * (0.45f + 0.85f * dryPowderScale), 3.0f, 38.0f) * snowFactor;
+    bumper_plume_accum_[cornerIndex] += plumeRate * dt;
+    while (bumper_plume_accum_[cornerIndex] >= 1.0f) {
+        bumper_plume_accum_[cornerIndex] -= 1.0f;
+        const float launch = std::clamp(spray.speed_mps * nextRange(prng_state_, 0.55f, 1.10f) + 0.9f + depthLoad * 0.85f, 1.0f, 5.4f);
+        const float sideSpray = nextRange(prng_state_, -0.75f, 0.75f);
+        const std::array<float, 3> pPos{
+            spray.world_pos[0] + nextRange(prng_state_, -0.14f, 0.14f),
+            spray.world_pos[1] + nextRange(prng_state_, -0.02f, 0.18f),
+            spray.world_pos[2] + nextRange(prng_state_, -0.14f, 0.14f)
+        };
+        const std::array<float, 3> pVel{
+            ejectXZ[0] * launch + perpXZ[0] * sideSpray + vehicleVelMps[0] * 0.22f,
+            nextRange(prng_state_, 0.95f, 2.45f) * (0.60f + 0.50f * dryPowderScale),
+            ejectXZ[2] * launch + perpXZ[2] * sideSpray + vehicleVelMps[2] * 0.22f
+        };
+        const float startSz = nextRange(prng_state_, 0.16f, 0.30f);
+        const float endSz = startSz * nextRange(prng_state_, 3.4f, 5.2f) * (0.72f + 0.40f * dryPowderScale);
+        const float alpha = nextRange(prng_state_, 0.32f, 0.52f) * (0.68f + 0.38f * dryPowderScale);
+        const float life = nextRange(prng_state_, 0.75f, 1.55f);
+        spawnSnowPlumeParticle(pPos, pVel, startSz, endSz, alpha, life, wetness);
+    }
+
+    // 2. Secondary regime: disabled in dry cold snow (wetness < 0.35); sparse soft inelastic wet clumps when slushy
+    if (wetness < 0.35f) {
+        bumper_emit_accum_[cornerIndex] = 0.0f;
+        return;
+    }
+
+    const float clumpDriveRate = std::clamp((spray.speed_mps * 2.2f + spray.pile_m3 * 12.0f) * wetness, 0.0f, 11.0f);
+    bumper_emit_accum_[cornerIndex] += clumpDriveRate * std::max(0.20f, spray.surface.spawn_rate_scale) * dt;
+    while (bumper_emit_accum_[cornerIndex] >= 1.0f) {
+        bumper_emit_accum_[cornerIndex] -= 1.0f;
+        const std::size_t slot = acquireFragmentSlot();
+        auto& frag = fragments_[slot];
+        frag.active = true;
+        frag.age_sec = 0.0f;
+        frag.max_lifetime_sec = nextRange(prng_state_, 0.45f, 0.95f);
+        frag.current_scale_factor = 1.0f;
+        frag.mesh_variant = static_cast<std::uint8_t>(nextU32(prng_state_) % kMeshVariantCount);
+
+        const float jitter = std::max(0.0f, spray.surface.color_jitter);
+        const float lumScale = 1.0f + ((jitter > 0.0f) ? nextRange(prng_state_, -jitter, jitter) : 0.0f);
+        frag.color = {
+            std::clamp(spray.surface.base_color[0] * lumScale, 0.0f, 1.0f),
+            std::clamp(spray.surface.base_color[1] * lumScale, 0.0f, 1.0f),
+            std::clamp(spray.surface.base_color[2] * lumScale, 0.0f, 1.0f)
+        };
+        frag.roughness = std::clamp(spray.surface.roughness, 0.05f, 1.0f);
+        frag.air_drag = std::max(1.25f, spray.surface.air_drag);
+        frag.bounce = 0.0f; // Inelastic wet slush never bounces like pebbles
+
+        const float sz = nextRange(prng_state_, 0.024f, 0.052f) * std::clamp(spray.surface.size_scale, 0.30f, 1.2f);
+        frag.base_scale = {sz, sz * 0.72f, sz};
+        frag.pos = {
+            spray.world_pos[0] + nextRange(prng_state_, -0.10f, 0.10f),
+            spray.world_pos[1] + nextRange(prng_state_, 0.02f, 0.12f),
+            spray.world_pos[2] + nextRange(prng_state_, -0.10f, 0.10f)
+        };
+        const float launch = std::clamp(spray.speed_mps * nextRange(prng_state_, 0.45f, 0.85f) + 0.8f, 0.7f, 3.6f);
+        frag.vel = {
+            ejectXZ[0] * launch + nextRange(prng_state_, -0.35f, 0.35f),
+            nextRange(prng_state_, 0.75f, 1.65f),
+            ejectXZ[2] * launch + nextRange(prng_state_, -0.35f, 0.35f)
+        };
+        frag.rotation_rad = {nextRange(prng_state_, 0.0f, 6.28f), nextRange(prng_state_, 0.0f, 6.28f), nextRange(prng_state_, 0.0f, 6.28f)};
+        frag.angular_vel_rad_s = {nextRange(prng_state_, -6.0f, 6.0f), nextRange(prng_state_, -6.0f, 6.0f), nextRange(prng_state_, -6.0f, 6.0f)};
+    }
+}
+
+void DirtClodSystem::emitStagnationSnowPlume(
+    const DirtClodUpdateInput& input,
+    float dt
+) noexcept {
+    const auto& left = input.bumper_sprays[0];
+    const auto& right = input.bumper_sprays[1];
+    if (!left.active || !right.active || left.speed_mps < 0.35f) {
+        stagnation_plume_accum_ = 0.0f;
+        return;
+    }
+    const float wetness = std::clamp(left.surface.snow_wetness, 0.0f, 1.0f);
+    const float dryPowder = 1.0f - 0.72f * wetness;
+    const float depthLoad = std::clamp(left.cutting_depth_m * 3.0f + left.pile_m3 * 2.2f, 0.15f, 2.0f);
+    const float rate = std::clamp((left.speed_mps * 4.5f + depthLoad * 6.5f) * dryPowder, 0.0f, 22.0f);
+    stagnation_plume_accum_ += rate * dt;
+
+    const auto midPos = std::array<float, 3>{
+        0.5f * (left.world_pos[0] + right.world_pos[0]),
+        0.5f * (left.world_pos[1] + right.world_pos[1]) + 0.16f,
+        0.5f * (left.world_pos[2] + right.world_pos[2])
+    };
+    const auto latAxis = normalizeVec3({
+        right.world_pos[0] - left.world_pos[0],
+        0.0f,
+        right.world_pos[2] - left.world_pos[2]
+    });
+    const auto outLeft = normalizeVec3({left.eject_dir_xz[0], 0.0f, left.eject_dir_xz[2]});
+    const auto outRight = normalizeVec3({right.eject_dir_xz[0], 0.0f, right.eject_dir_xz[2]});
+    const auto backDir = normalizeVec3({
+        -input.vehicle_obb.linear_velocity[0],
+        0.0f,
+        -input.vehicle_obb.linear_velocity[2]
+    });
+
+    while (stagnation_plume_accum_ >= 1.0f) {
+        stagnation_plume_accum_ -= 1.0f;
+        const float u = nextRange(prng_state_, -0.78f, 0.78f);
+        const auto& sideDir = (u < 0.0f) ? outLeft : outRight;
+        const std::array<float, 3> pPos{
+            midPos[0] + latAxis[0] * u,
+            midPos[1] + nextRange(prng_state_, 0.0f, 0.24f),
+            midPos[2] + latAxis[2] * u
+        };
+        const float curlSpeed = std::clamp(left.speed_mps * nextRange(prng_state_, 0.35f, 0.75f) + 0.5f, 0.5f, 3.2f);
+        const std::array<float, 3> pVel{
+            sideDir[0] * curlSpeed * 0.55f + backDir[0] * curlSpeed * 0.65f,
+            nextRange(prng_state_, 0.85f, 2.05f),
+            sideDir[2] * curlSpeed * 0.55f + backDir[2] * curlSpeed * 0.65f
+        };
+        const float startSz = nextRange(prng_state_, 0.14f, 0.25f);
+        const float endSz = startSz * nextRange(prng_state_, 3.2f, 4.8f);
+        const float alpha = nextRange(prng_state_, 0.22f, 0.38f) * (0.45f + 0.55f * dryPowder);
+        const float life = nextRange(prng_state_, 0.60f, 1.25f);
+        spawnSnowPlumeParticle(pPos, pVel, startSz, endSz, alpha, life, wetness);
+    }
+}
+
+void DirtClodSystem::spawnSnowPlumeParticle(
+    const std::array<float, 3>& pos,
+    const std::array<float, 3>& vel,
+    float sizeStartM,
+    float sizeEndM,
+    float alpha,
+    float lifetimeSec,
+    float wetness
+) noexcept {
+    const std::size_t slot = acquireSnowPlumeSlot();
+    const bool wasActive = snow_plumes_[slot].active;
+    SmokeParticle& p = snow_plumes_[slot];
+    p = SmokeParticle{};
+    p.active = true;
+    p.is_snow_plume = true;
+    p.snow_wetness = std::clamp(wetness, 0.0f, 1.0f);
+    p.pos = pos;
+    p.vel = vel;
+    p.age_sec = 0.0f;
+    p.max_lifetime_sec = std::max(0.25f, lifetimeSec);
+    p.start_size_m = std::max(0.05f, sizeStartM);
+    p.end_size_m = std::max(p.start_size_m, sizeEndM);
+    p.current_size_m = p.start_size_m;
+    p.darkness = 0.0f;
+    p.initial_alpha = std::clamp(alpha, 0.02f, 0.85f);
+    p.current_alpha = 0.0f;
+    p.rotation_rad = nextRange(prng_state_, 0.0f, 2.0f * kPi);
+    p.angular_vel_rad_s = nextRange(prng_state_, -2.4f, 2.4f);
+    p.seed = nextFloat01(prng_state_);
+    if (!wasActive) {
+        ++active_snow_plume_count_;
     }
 }
 
@@ -624,7 +953,8 @@ void DirtClodSystem::spawnFragmentFromSurface(
     float baseScaleMin,
     float baseScaleMax,
     const std::array<float, 3>* overrideBaseColor,
-    bool directionalTireEject
+    bool directionalTireEject,
+    bool groundSaltationOnly
 ) noexcept {
     const auto fwd = normalizeVec3({wheel.longitudinal_world[0], 0.0f, wheel.longitudinal_world[2]});
     const float spinSign = (wheel.angular_velocity_rad_s >= 0.0f) ? 1.0f : -1.0f;
@@ -694,9 +1024,12 @@ void DirtClodSystem::spawnFragmentFromSurface(
         0.0f,
         ejectDir[2] * cosYaw + latDir[2] * sinYaw
     });
-    const float pitchRad = nextRange(prng_state_, 0.21f, 0.56f); // 12..32 deg upward loft
-    const float horizSpeed = launchSpeed * std::cos(pitchRad);
-    const float upSpeed = launchSpeed * std::sin(pitchRad);
+    const float pitchRad = groundSaltationOnly
+        ? nextRange(prng_state_, 0.06f, 0.18f)
+        : nextRange(prng_state_, 0.21f, 0.56f); // 12..32 deg upward loft
+    const float effectiveLaunch = groundSaltationOnly ? std::min(launchSpeed * 0.45f, 2.4f) : launchSpeed;
+    const float horizSpeed = effectiveLaunch * std::cos(pitchRad);
+    const float upSpeed = effectiveLaunch * std::sin(pitchRad);
 
     const float velCarry = directionalTireEject ? 0.10f : 0.20f;
     frag.vel = {
@@ -733,6 +1066,22 @@ std::size_t DirtClodSystem::acquireFragmentSlot() noexcept {
     return oldestIdx;
 }
 
+std::size_t DirtClodSystem::acquireSnowPlumeSlot() noexcept {
+    std::size_t oldestIdx = 0;
+    float maxRelAge = -1.0f;
+    for (std::size_t i = 0; i < kMaxSnowPlumes; ++i) {
+        if (!snow_plumes_[i].active) {
+            return i;
+        }
+        const float relAge = snow_plumes_[i].age_sec / std::max(0.05f, snow_plumes_[i].max_lifetime_sec);
+        if (relAge > maxRelAge) {
+            maxRelAge = relAge;
+            oldestIdx = i;
+        }
+    }
+    return oldestIdx;
+}
+
 const std::vector<DirtClod>& DirtClodSystem::clods() const noexcept {
     return clods_;
 }
@@ -753,6 +1102,14 @@ const std::array<DirtClodFragment, DirtClodSystem::kMaxFragments>& DirtClodSyste
 
 std::size_t DirtClodSystem::activeFragmentCount() const noexcept {
     return active_fragment_count_;
+}
+
+const std::array<SmokeParticle, DirtClodSystem::kMaxSnowPlumes>& DirtClodSystem::snowPlumes() const noexcept {
+    return snow_plumes_;
+}
+
+std::size_t DirtClodSystem::activeSnowPlumeCount() const noexcept {
+    return active_snow_plume_count_;
 }
 
 const std::vector<DirtClodShatterEvent>& DirtClodSystem::lastShatterEvents() const noexcept {

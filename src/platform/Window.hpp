@@ -88,6 +88,12 @@ public:
     bool consumeHandbrakeToggleRequested() noexcept;
 
     [[nodiscard]]
+    bool consumeFourWheelDriveToggleRequested() noexcept;
+
+    [[nodiscard]]
+    bool consumeDiffLockToggleRequested() noexcept;
+
+    [[nodiscard]]
     bool consumeFramePacingDiagToggleRequested() noexcept;
 
     /// Returns 0..4 for SDL_SCANCODE_1..5 (Auto levels 0-4), 5 for SDL_SCANCODE_6 (Hail mode).
@@ -142,6 +148,8 @@ private:
     bool vehicle_recover_requested_ = false;
     bool camera_mode_toggle_requested_ = false;
     bool handbrake_toggle_requested_ = false;
+    bool four_wheel_drive_toggle_requested_ = false;
+    bool diff_lock_toggle_requested_ = false;
     bool frame_pacing_diag_toggle_requested_ = false;
     std::optional<int> precipitation_key_requested_{};
     bool focused_ = true;

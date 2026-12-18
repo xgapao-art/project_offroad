@@ -42,6 +42,10 @@ namespace offroad::physics {
 
 namespace {
 
+constexpr float kBaseFirstGearRatio = 3.50f;
+constexpr float kBaseReverseGearRatio = -2.80f;
+constexpr float kLowRangeRatio = 4.0f;
+
 namespace Layers {
 static constexpr JPH::ObjectLayer NON_MOVING = 0;
 static constexpr JPH::ObjectLayer MOVING = 1;
@@ -396,6 +400,8 @@ struct PhysicsWorld::Impl {
     float target_hand_brake_input = 0.0f;
     float current_hand_brake_input = 0.0f;
     bool low_range_enabled = false;
+    bool four_wheel_drive_enabled = false;
+    bool diff_locks_enabled = false;
     float reverse_throttle_scale = 0.55f;
     float throttle_rise_rate_per_sec = 2.5f;
     float throttle_release_rate_per_sec = 4.0f;
@@ -418,6 +424,22 @@ struct PhysicsWorld::Impl {
     std::array<float, 4> wheel_base_attachment_y{0.670f, 0.670f, 0.670f, 0.670f};
     std::array<float, 4> wheel_base_damping_ratio{0.78f, 0.78f, 0.78f, 0.78f};
     std::array<float, 4> wheel_sand_factor{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_snow_depth_m{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_snow_compaction{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_snow_wetness{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_belly_unload{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<bool, 4> wheel_has_last_snow_carve{false, false, false, false};
+    std::array<std::array<float, 2>, 4> wheel_last_snow_carve_xz{{{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
+    bool snow_actively_plowing = false;
+    bool snow_reverse_plowing = false;
+    bool snow_underbody_stuck = false;
+    float snow_bumper_pile_m3 = 0.0f;
+    float snow_bumper_cutting_m = 0.0f;
+    float snow_spray_speed_mps = 0.0f;
+    std::array<float, 3> snow_corner_left_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> snow_corner_right_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> snow_spray_dir_left_xz{-0.85f, 0.0f, -0.52f};
+    std::array<float, 3> snow_spray_dir_right_xz{0.85f, 0.0f, -0.52f};
     std::array<float, 4> wheel_extra_sinkage_m{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_own_sinkage_m{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_sinkage_m{0.0f, 0.0f, 0.0f, 0.0f};
@@ -432,6 +454,7 @@ struct PhysicsWorld::Impl {
     bool chassis_submerged = false;
     float ice_entrapment = 0.0f;
     offroad::world::LagoonIceSystem* ice_system = nullptr;
+    offroad::world::SnowAccumulationSystem* snow_system = nullptr;
     std::array<JPH::BodyID, 5> ice_support_pad_ids{};
     bool has_pending_ice_break = false;
     std::array<float, 2> pending_ice_break_xz{0.0f, 0.0f};
@@ -444,6 +467,17 @@ struct PhysicsWorld::Impl {
         }
         water_interaction = WaterInteractionSample{};
         wheel_sand_factor.fill(0.0f);
+        wheel_snow_depth_m.fill(0.0f);
+        wheel_snow_compaction.fill(0.0f);
+        wheel_snow_wetness.fill(0.0f);
+        wheel_belly_unload.fill(0.0f);
+        wheel_has_last_snow_carve.fill(false);
+        snow_actively_plowing = false;
+        snow_reverse_plowing = false;
+        snow_underbody_stuck = false;
+        snow_bumper_pile_m3 = 0.0f;
+        snow_bumper_cutting_m = 0.0f;
+        snow_spray_speed_mps = 0.0f;
         wheel_extra_sinkage_m.fill(0.0f);
         wheel_own_sinkage_m.fill(0.0f);
         wheel_sinkage_m.fill(0.0f);
@@ -458,6 +492,8 @@ struct PhysicsWorld::Impl {
         ice_entrapment = 0.0f;
         has_pending_ice_break = false;
         low_range_enabled = false;
+        four_wheel_drive_enabled = false;
+        diff_locks_enabled = false;
         prev_wheel_lengths.fill(0.0f);
         last_wheel_velocities.fill(0.0f);
         last_wheel_forces.fill(0.0f);
@@ -517,6 +553,7 @@ struct PhysicsWorld::Impl {
         // Non-owning observer pointers must not be dereferenced during destruction.
         tire_track_system = nullptr;
         ice_system = nullptr;
+        snow_system = nullptr;
         if (physics_system) {
             destroyVehicleAndChassis();
             destroyStaticPropColliders();
@@ -911,27 +948,28 @@ bool PhysicsWorld::createSuspendedVehicle(
     controllerSettings->mEngine.mNormalizedTorque.AddPoint(0.45f, 1.0f);
     controllerSettings->mEngine.mNormalizedTorque.AddPoint(1.0f, 0.70f);
     controllerSettings->mTransmission.mMode = JPH::ETransmissionMode::Auto;
-    controllerSettings->mTransmission.mGearRatios = { 3.50f, 2.20f, 1.45f, 1.00f, 0.78f };
-    controllerSettings->mTransmission.mReverseGearRatios = { -2.80f };
+    controllerSettings->mTransmission.mGearRatios = { kBaseFirstGearRatio, 2.20f, 1.45f, 1.00f, 0.78f };
+    controllerSettings->mTransmission.mReverseGearRatios = { kBaseReverseGearRatio };
     controllerSettings->mTransmission.mSwitchTime = 0.25f;
     controllerSettings->mTransmission.mClutchReleaseTime = 0.20f;
     controllerSettings->mTransmission.mSwitchLatency = 0.40f;
     controllerSettings->mTransmission.mShiftUpRPM = 3400.0f;
     controllerSettings->mTransmission.mShiftDownRPM = 1400.0f;
     controllerSettings->mTransmission.mClutchStrength = 10.0f;
+    // Default 2H RWD with open front & rear differentials
+    constexpr float kOpenDiffSlip = std::numeric_limits<float>::max();
     controllerSettings->mDifferentials.resize(2);
     controllerSettings->mDifferentials[0].mLeftWheel = 0;
     controllerSettings->mDifferentials[0].mRightWheel = 1;
     controllerSettings->mDifferentials[0].mLeftRightSplit = 0.5f;
-    controllerSettings->mDifferentials[0].mLimitedSlipRatio = 3.0f;
-    controllerSettings->mDifferentials[0].mEngineTorqueRatio = 0.5f;
+    controllerSettings->mDifferentials[0].mLimitedSlipRatio = kOpenDiffSlip;
+    controllerSettings->mDifferentials[0].mEngineTorqueRatio = 0.0f;
     controllerSettings->mDifferentials[1].mLeftWheel = 2;
     controllerSettings->mDifferentials[1].mRightWheel = 3;
     controllerSettings->mDifferentials[1].mLeftRightSplit = 0.5f;
-    controllerSettings->mDifferentials[1].mLimitedSlipRatio = 3.0f;
-    controllerSettings->mDifferentials[1].mEngineTorqueRatio = 0.5f;
-    // Higher limited-slip threshold prevents low-speed 100% <-> 0% axle torque ping-pong
-    controllerSettings->mDifferentialLimitedSlipRatio = 3.0f;
+    controllerSettings->mDifferentials[1].mLimitedSlipRatio = kOpenDiffSlip;
+    controllerSettings->mDifferentials[1].mEngineTorqueRatio = 1.0f;
+    controllerSettings->mDifferentialLimitedSlipRatio = kOpenDiffSlip;
     vehicleSettings.mController = controllerSettings;
 
     JPH::VehicleConstraint* constraint = nullptr;
@@ -972,8 +1010,12 @@ bool PhysicsWorld::createSuspendedVehicle(
                     return;
                 }
                 const bool onIce = (implRaw && inWheelIndex < 4) ? implRaw->wheel_on_ice[inWheelIndex] : false;
-                if (onIce) {
-                    // Low tire-to-ice friction for realistic sliding/drifting on frozen lagoon
+                const float snowDepth = (implRaw && inWheelIndex < 4) ? implRaw->wheel_snow_depth_m[inWheelIndex] : 0.0f;
+                const float snowComp = (implRaw && inWheelIndex < 4) ? implRaw->wheel_snow_compaction[inWheelIndex] : 0.0f;
+                const float snowWet = (implRaw && inWheelIndex < 4) ? implRaw->wheel_snow_wetness[inWheelIndex] : 0.0f;
+
+                if (onIce && snowDepth <= 0.008f) {
+                    // Low tire-to-ice friction for realistic sliding/drifting on bare frozen lagoon
                     outLongitudinalImpulse = 0.19f * inSuspensionImpulse;
                     outLateralImpulse = 0.17f * inSuspensionImpulse;
                     return;
@@ -984,8 +1026,41 @@ bool PhysicsWorld::createSuspendedVehicle(
                 const float longGripMul = 1.0f + sand * (sandLongCurve - 1.0f);
                 const float latGripMul = 1.0f - 0.22f * sand;
                 const float effectiveLongFriction = std::max(inLongitudinalFriction, sand * 0.42f);
-                outLongitudinalImpulse = effectiveLongFriction * inSuspensionImpulse * longGripMul;
-                outLateralImpulse = inLateralFriction * inSuspensionImpulse * latGripMul;
+                float baseLongImpulse = effectiveLongFriction * inSuspensionImpulse * longGripMul;
+                float baseLatImpulse = inLateralFriction * inSuspensionImpulse * latGripMul;
+                if (onIce) {
+                    baseLongImpulse = 0.19f * inSuspensionImpulse;
+                    baseLatImpulse = 0.17f * inSuspensionImpulse;
+                }
+
+                if (snowDepth > 0.004f) {
+                    const float snowCover = std::clamp(snowDepth / 0.030f, 0.0f, 1.0f);
+                    // Powder gives moderate grip; packed ruts polish slicker; wet slush is most slippery
+                    const float powderLong = 0.62f;
+                    const float packedLong = 0.38f;
+                    const float snowLongMu = std::max(
+                        0.26f,
+                        (powderLong + (packedLong - powderLong) * snowComp) * (1.0f - 0.32f * snowWet)
+                    );
+                    const float powderLat = 0.58f;
+                    const float packedLat = 0.34f;
+                    const float snowLatMu = std::max(
+                        0.22f,
+                        (powderLat + (packedLat - powderLat) * snowComp) * (1.0f - 0.34f * snowWet)
+                    );
+                    const float snowLongImpulse = snowLongMu * inSuspensionImpulse;
+                    const float snowLatImpulse = snowLatMu * inSuspensionImpulse;
+                    const float bellyUnload = (implRaw && inWheelIndex < 4)
+                        ? std::clamp(implRaw->wheel_belly_unload[inWheelIndex], 0.0f, 0.90f)
+                        : 0.0f;
+                    const float tractionRemain = 1.0f - bellyUnload;
+                    outLongitudinalImpulse = (baseLongImpulse + (snowLongImpulse - baseLongImpulse) * snowCover) * tractionRemain;
+                    outLateralImpulse = (baseLatImpulse + (snowLatImpulse - baseLatImpulse) * snowCover) * tractionRemain;
+                    return;
+                }
+
+                outLongitudinalImpulse = baseLongImpulse;
+                outLateralImpulse = baseLatImpulse;
             }
         );
 
@@ -1029,6 +1104,39 @@ bool PhysicsWorld::createSuspendedVehicle(
                     wheels[wi]->SetRotationAngle(implRaw->wheel_locked_angle_rad[wi]);
                     // Keep the wheel on Jolt's locked-brake constraint branch so ground slip never restarts spin.
                     static_cast<JPH::WheelWV*>(wheels[wi])->mBrakeImpulse = 1.0f;
+                }
+
+                // Mechanical shaft coupling for locked axle differentials and locked 4H center transfer case
+                // (prevents single unloaded wheels from spiking above redline and rebounding opposite wheels).
+                if (wheels.size() == 4 && ctx.mDeltaTime > 0.0f) {
+                    if (implRaw->diff_locks_enabled) {
+                        const float axleAlpha = 1.0f - std::exp(-ctx.mDeltaTime / 0.025f);
+                        for (std::size_t axle = 0; axle < 2; ++axle) {
+                            const std::size_t wiL = axle * 2;
+                            const std::size_t wiR = axle * 2 + 1;
+                            if (!implRaw->wheel_frozen[wiL] && !implRaw->wheel_frozen[wiR]) {
+                                const float wL = wheels[wiL]->GetAngularVelocity();
+                                const float wR = wheels[wiR]->GetAngularVelocity();
+                                const float avg = 0.5f * (wL + wR);
+                                wheels[wiL]->SetAngularVelocity(wL + (avg - wL) * axleAlpha);
+                                wheels[wiR]->SetAngularVelocity(wR + (avg - wR) * axleAlpha);
+                            }
+                        }
+                    }
+                    if (implRaw->four_wheel_drive_enabled && frozenCount == 0) {
+                        const float centerAlpha = 1.0f - std::exp(-ctx.mDeltaTime / 0.045f);
+                        const float w0 = wheels[0]->GetAngularVelocity();
+                        const float w1 = wheels[1]->GetAngularVelocity();
+                        const float w2 = wheels[2]->GetAngularVelocity();
+                        const float w3 = wheels[3]->GetAngularVelocity();
+                        const float frontAvg = 0.5f * (w0 + w1);
+                        const float rearAvg = 0.5f * (w2 + w3);
+                        const float shift = 0.5f * (rearAvg - frontAvg) * centerAlpha;
+                        wheels[0]->SetAngularVelocity(w0 + shift);
+                        wheels[1]->SetAngularVelocity(w1 + shift);
+                        wheels[2]->SetAngularVelocity(w2 - shift);
+                        wheels[3]->SetAngularVelocity(w3 - shift);
+                    }
                 }
 
                 if (frozenCount > 0) {
@@ -1411,6 +1519,10 @@ bool PhysicsWorld::stepFixed(float dt) {
                         const float sinkSmoothAlpha = 1.0f - std::exp(-dt / 0.28f);
                         if (!w->HasContact()) {
                             impl_->wheel_sand_factor[i] = 0.0f;
+                            impl_->wheel_snow_depth_m[i] = 0.0f;
+                            impl_->wheel_snow_compaction[i] = 0.0f;
+                            impl_->wheel_snow_wetness[i] = 0.0f;
+                            impl_->wheel_has_last_snow_carve[i] = false;
                             impl_->wheel_dig_rate_mps[i] = 0.0f;
                             impl_->wheel_extra_sinkage_m[i] = std::max(0.0f, impl_->wheel_extra_sinkage_m[i] - 0.25f * dt);
                             impl_->wheel_own_sinkage_m[i] = std::max(0.0f, impl_->wheel_own_sinkage_m[i] - 0.25f * dt);
@@ -1425,6 +1537,14 @@ bool PhysicsWorld::stepFixed(float dt) {
                         const float cpZ = static_cast<float>(cp.GetZ());
                         const float sandFactor = offroad::world::getSandFactor(cpX, cpZ);
                         impl_->wheel_sand_factor[i] = sandFactor;
+
+                        offroad::world::SnowSample snowSample{};
+                        if (impl_->snow_system) {
+                            snowSample = impl_->snow_system->sampleAt(cpX, cpZ, impl_->ice_system);
+                        }
+                        impl_->wheel_snow_depth_m[i] = snowSample.effective_depth_m;
+                        impl_->wheel_snow_compaction[i] = snowSample.compacted_ratio;
+                        impl_->wheel_snow_wetness[i] = snowSample.wetness;
 
                         const JPH::Vec3 longDir = w->GetContactLongitudinal();
                         const JPH::Vec3 ptVel = bodyInterface.GetPointVelocity(impl_->chassis_body_id, cp);
@@ -1469,8 +1589,11 @@ bool PhysicsWorld::stepFixed(float dt) {
                             impl_->wheel_extra_sinkage_m[i] = std::max(0.0f, impl_->wheel_extra_sinkage_m[i] - 0.25f * dt);
                             impl_->wheel_own_sinkage_m[i] = std::max(0.0f, impl_->wheel_own_sinkage_m[i] - 0.25f * dt);
                         }
-                        // Smoothly filter effective support drop (tau = 0.28 s) to prevent suspension bounce/oscillation in sand/ruts
-                        const float targetEffectiveSinkage = std::min(0.32f, std::max(impl_->wheel_own_sinkage_m[i], existingRutDepth));
+                        // Smoothly filter effective support drop (tau = 0.28 s) for sand/dirt ruts (tires sit physically on ground inside raised visual snow)
+                        const float targetEffectiveSinkage = std::min(
+                            0.32f,
+                            std::max(impl_->wheel_own_sinkage_m[i], existingRutDepth)
+                        );
                         impl_->wheel_sinkage_m[i] += (targetEffectiveSinkage - impl_->wheel_sinkage_m[i]) * sinkSmoothAlpha;
                         // Shift Jolt suspension attachment up by wheel_sinkage_m and boost damping in sand
                         {
@@ -1492,19 +1615,45 @@ bool PhysicsWorld::stepFixed(float dt) {
                             0.07f * (1.0f - rutCompactionRelief) +
                             0.65f * (impl_->wheel_sinkage_m[i] / 0.32f)
                         );
+                        // Deep snow plowing resistance scales with loose un-cleared snow depth & wetness (slush is heavier than dry powder)
+                        const float snowDepthNorm = std::clamp(snowSample.effective_depth_m / 0.28f, 0.0f, 1.8f);
+                        const float snowDrag = snowDepthNorm * (0.09f + 0.16f * snowSample.wetness);
 
-                        // Smooth sand rolling & sinkage resistance purely opposing actual wheel angular velocity,
-                        // with linear ramp around 0 rad/s and strict anti-stop/anti-reversal cap per physics step.
+                        // Smooth sand & snow rolling/plowing resistance purely opposing actual wheel angular velocity,
+                        // zeroed cleanly when stationary (< 0.05 m/s / rad/s) to prevent static vertical jitter.
                         const float wheelOmega = w->GetAngularVelocity();
                         const float absWheelOmega = std::abs(wheelOmega);
                         const float omegaRamp = std::clamp(absWheelOmega / 4.0f, 0.0f, 1.0f);
-                        if (sandDrag > 0.0f && absWheelOmega > 1.0e-4f) {
+                        const float snowMovingWeight = (absWheelOmega > 0.05f || groundSpeed > 0.05f) ? 1.0f : 0.0f;
+                        const float combinedWheelDrag = sandDrag + snowDrag * snowMovingWeight;
+                        if (combinedWheelDrag > 0.0f && absWheelOmega > 0.05f) {
                             const float wheelInertia = std::max(wv->GetSettings()->mInertia, 0.5f);
-                            float sandResistTorque = sandDrag * normalForceN * impl_->wheel_radii[i] * omegaRamp;
+                            float resistTorque = combinedWheelDrag * normalForceN * impl_->wheel_radii[i] * omegaRamp;
                             const float maxNoStopTorque = (0.35f * absWheelOmega * wheelInertia) / dt;
-                            sandResistTorque = std::min(sandResistTorque, maxNoStopTorque);
+                            resistTorque = std::min(resistTorque, maxNoStopTorque);
                             const float omegaSign = (wheelOmega > 0.0f) ? 1.0f : -1.0f;
-                            const_cast<JPH::WheelWV*>(wv)->ApplyTorque(-omegaSign * sandResistTorque, dt);
+                            const_cast<JPH::WheelWV*>(wv)->ApplyTorque(-omegaSign * resistTorque, dt);
+                        }
+
+                        if (impl_->snow_system && snowSample.global_depth_m > 0.004f &&
+                            !snowSample.on_open_water &&
+                            (groundSpeed > 0.12f || absWheelOmega > 0.80f)) {
+                            const bool hasPrev = impl_->wheel_has_last_snow_carve[i];
+                            const float dxCarve = cpX - impl_->wheel_last_snow_carve_xz[i][0];
+                            const float dzCarve = cpZ - impl_->wheel_last_snow_carve_xz[i][1];
+                            const float distSq = dxCarve * dxCarve + dzCarve * dzCarve;
+                            if (!hasPrev || distSq >= (0.05f * 0.05f) ||
+                                (absWheelOmega > 1.5f && snowSample.cleared_factor < 0.70f)) {
+                                impl_->snow_system->carveWheelRut(
+                                    cpX,
+                                    cpZ,
+                                    impl_->wheel_radii[i],
+                                    w->GetSettings()->mWidth,
+                                    normalForceN / 9.81f
+                                );
+                                impl_->wheel_last_snow_carve_xz[i] = {cpX, cpZ};
+                                impl_->wheel_has_last_snow_carve[i] = true;
+                            }
                         }
 
                         if (absVLong <= 1e-4f) {
@@ -1536,10 +1685,14 @@ bool PhysicsWorld::stepFixed(float dt) {
                             }
                         }
 
-                        // Base chassis rolling resistance + gentle moving-chassis sand plowing drag (smoothly zeroed near rest)
+                        // Base chassis rolling resistance + gentle moving-chassis sand/snow plowing drag (smoothly zeroed near rest)
                         const float sandChassisMoveScale = std::clamp(absVLong / 0.8f, 0.0f, 1.0f) * omegaRamp;
+                        const float snowChassisMoveScale = (absVLong > 0.05f)
+                            ? std::clamp((absVLong - 0.05f) / 0.5f, 0.0f, 1.0f)
+                            : 0.0f;
                         float rrForceMag = (impl_->rolling_resistance_coeff * speedRatio +
-                                            0.35f * sandDrag * sandChassisMoveScale) * normalForceN;
+                                            0.35f * sandDrag * sandChassisMoveScale +
+                                            0.48f * snowDrag * snowChassisMoveScale) * normalForceN;
                         const float maxAntiReversalForce = (0.45f * maxWheelImpulsePerContact * absVLong) / dt;
                         rrForceMag = std::min(rrForceMag, maxAntiReversalForce);
                         const JPH::Vec3 rrForce = longDir * (vLong > 0.0f ? -rrForceMag : rrForceMag);
@@ -1937,12 +2090,14 @@ bool PhysicsWorld::stepFixed(float dt) {
         const bool wasFrontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
 
         float maxEngTorque = 360.0f;
-        float gearRatioAbs = 3.50f;
+        float gearRatioAbs = kBaseFirstGearRatio;
         if (auto* wvc = static_cast<JPH::WheeledVehicleController*>(
                 impl_->vehicle_constraint->GetController())) {
             maxEngTorque = wvc->GetEngine().mMaxTorque;
             const float curRatio = std::abs(wvc->GetTransmission().GetCurrentRatio());
-            const float intendedFirstRatio = impl_->low_range_enabled ? (3.50f * 3.35f) : 3.50f;
+            const float intendedFirstRatio = impl_->low_range_enabled
+                ? (kBaseFirstGearRatio * kLowRangeRatio)
+                : kBaseFirstGearRatio;
             gearRatioAbs = (curRatio > 0.1f)
                 ? curRatio
                 : ((std::abs(impl_->current_forward_input) > 0.05f || std::abs(impl_->target_drive_input) > 0.05f)
@@ -2079,6 +2234,130 @@ bool PhysicsWorld::stepFixed(float dt) {
     } else {
         impl_->wheel_frozen.fill(false);
         impl_->wheel_ice_entrapment.fill(0.0f);
+    }
+
+    // Bumper snow plowing, underbody high-centering drag, and passability limits (no vertical levitation!)
+    if (impl_->snow_system && impl_->vehicle_constraint && !impl_->chassis_body_id.IsInvalid()) {
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        JPH::RVec3 rootPos = JPH::RVec3::sZero();
+        JPH::Quat rootRot = JPH::Quat::sIdentity();
+        bodyInterface.GetPositionAndRotation(impl_->chassis_body_id, rootPos, rootRot);
+        rootRot = rootRot.Normalized();
+        const JPH::Vec3 chassisVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+        const float groundSpeed = std::hypot(chassisVel.GetX(), chassisVel.GetZ());
+
+        const JPH::Vec3 fwdVec = rootRot * JPH::Vec3(0.0f, 0.0f, -1.0f);
+        float fwdLen = std::hypot(fwdVec.GetX(), fwdVec.GetZ());
+        const float fwdX = (fwdLen > 1.0e-4f) ? (fwdVec.GetX() / fwdLen) : 0.0f;
+        const float fwdZ = (fwdLen > 1.0e-4f) ? (fwdVec.GetZ() / fwdLen) : -1.0f;
+        const float rightX = -fwdZ;
+        const float rightZ = fwdX;
+
+        const float signedFwdSpeed = chassisVel.GetX() * fwdX + chassisVel.GetZ() * fwdZ;
+        const bool reverseMode = (signedFwdSpeed < -0.05f);
+        const float travelDirX = reverseMode ? -fwdX : fwdX;
+        const float travelDirZ = reverseMode ? -fwdZ : fwdZ;
+
+        const auto& cfg = impl_->chassis_config;
+        const float activeZLocal = reverseMode ? cfg.rear_bumper_z_offset_m : -cfg.front_bumper_z_offset_m;
+        const float activeBumperBottom = reverseMode ? cfg.rear_bumper_bottom_y : cfg.front_bumper_bottom_y;
+        const JPH::RVec3 activeBumperWorld = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, activeBumperBottom, activeZLocal));
+        const float bx = static_cast<float>(activeBumperWorld.GetX());
+        const float bz = static_cast<float>(activeBumperWorld.GetZ());
+
+        offroad::world::BumperPlowResult plowRes{};
+        if (impl_->snow_system->depthMeters() > 0.004f) {
+            plowRes = impl_->snow_system->pushSnowBumper(
+                bx,
+                bz,
+                travelDirX,
+                travelDirZ,
+                cfg.bumper_half_width_m,
+                activeBumperBottom,
+                groundSpeed,
+                reverseMode,
+                dt
+            );
+        } else {
+            impl_->snow_system->resetPlowState();
+        }
+
+        const float cx = static_cast<float>(rootPos.GetX());
+        const float cz = static_cast<float>(rootPos.GetZ());
+        const auto centerSnow = impl_->snow_system->sampleAt(cx, cz, impl_->ice_system);
+        const float snowWet = centerSnow.wetness;
+        const float effBellyClearance = std::max(0.20f, cfg.underbody_clearance_m + 0.11f - 0.14f * snowWet);
+
+        // Compute belly snow load/drag from center & wheel path snow above underbody clearance
+        const float avgWheelSnow = 0.25f * (
+            impl_->wheel_snow_depth_m[0] + impl_->wheel_snow_depth_m[1] +
+            impl_->wheel_snow_depth_m[2] + impl_->wheel_snow_depth_m[3]
+        );
+        const float underbellySnow = centerSnow.on_open_water
+            ? 0.0f
+            : std::max(centerSnow.effective_depth_m, avgWheelSnow);
+        const float bellyExcess = std::max(0.0f, underbellySnow - effBellyClearance);
+        const float scaledBellyExcess = bellyExcess * (1.0f + 1.45f * snowWet);
+
+        // High-centering traction unloading: above passability limit (~0.50 m dry, ~0.32 m wet),
+        // packed snow beneath the skidplate supports weight and reduces tire bite.
+        const float bellyUnload = (impl_->snow_system->depthMeters() > 0.004f && !centerSnow.on_open_water)
+            ? std::clamp((scaledBellyExcess - 0.08f) / 0.16f, 0.0f, 0.92f)
+            : 0.0f;
+        for (std::size_t wi = 0; wi < 4; ++wi) {
+            const float wBellyEx = std::max(0.0f, impl_->wheel_snow_depth_m[wi] - effBellyClearance) * (1.0f + 1.45f * snowWet);
+            const float wUnload = std::clamp((wBellyEx - 0.08f) / 0.16f, 0.0f, 0.92f);
+            impl_->wheel_belly_unload[wi] = std::max(bellyUnload, wUnload);
+        }
+
+        const bool stuckNow = (bellyUnload >= 0.72f) ||
+            (plowRes.pile_volume_m3 > 0.50f && groundSpeed < 0.25f &&
+             std::abs(impl_->current_forward_input) > 0.20f);
+        impl_->snow_actively_plowing = plowRes.actively_plowing;
+        impl_->snow_reverse_plowing = reverseMode && plowRes.actively_plowing;
+        impl_->snow_bumper_pile_m3 = plowRes.pile_volume_m3;
+        impl_->snow_bumper_cutting_m = plowRes.cutting_depth_m;
+        impl_->snow_underbody_stuck = stuckNow;
+        impl_->snow_spray_speed_mps = groundSpeed;
+
+        const float hw = cfg.bumper_half_width_m;
+        const float bumperY = static_cast<float>(activeBumperWorld.GetY()) + 0.10f;
+        impl_->snow_corner_left_world = {bx - rightX * hw, bumperY, bz - rightZ * hw};
+        impl_->snow_corner_right_world = {bx + rightX * hw, bumperY, bz + rightZ * hw};
+        impl_->snow_spray_dir_left_xz = {-rightX * 0.92f + travelDirX * 0.38f, 0.0f, -rightZ * 0.92f + travelDirZ * 0.38f};
+        impl_->snow_spray_dir_right_xz = {rightX * 0.92f + travelDirX * 0.38f, 0.0f, rightZ * 0.92f + travelDirZ * 0.38f};
+
+        // Horizontal belly + bumper plow drag strictly when moving (zero forces when stationary < 0.05 m/s)
+        if (groundSpeed >= 0.05f && !centerSnow.on_open_water && impl_->snow_system->depthMeters() > 0.004f) {
+            const float speedRamp = std::clamp((groundSpeed - 0.05f) / 0.14f, 0.0f, 1.0f);
+            const float bellyDragN = std::clamp(scaledBellyExcess / 0.18f, 0.0f, 4.0f) * 3600.0f;
+            const float plowDragN =
+                plowRes.cutting_depth_m * (3400.0f + 3600.0f * snowWet) +
+                plowRes.pile_volume_m3 * (4200.0f + 3800.0f * snowWet);
+            const float rawDragN = (bellyDragN + plowDragN) * speedRamp;
+            if (rawDragN > 1.0f) {
+                const float maxStepForceN = (0.65f * impl_->chassis_mass_kg * groundSpeed) / dt;
+                const float clampedDragN = std::min(rawDragN, maxStepForceN);
+                const JPH::Vec3 horizDir(chassisVel.GetX() / groundSpeed, 0.0f, chassisVel.GetZ() / groundSpeed);
+                const JPH::RVec3 forcePos = (plowDragN > bellyDragN)
+                    ? JPH::RVec3(bx, bumperY, bz)
+                    : JPH::RVec3(cx, static_cast<float>(rootPos.GetY()) + cfg.underbody_clearance_m, cz);
+                bodyInterface.AddForce(
+                    impl_->chassis_body_id,
+                    horizDir * (-clampedDragN),
+                    forcePos,
+                    JPH::EActivation::DontActivate
+                );
+            }
+        }
+    } else {
+        impl_->wheel_belly_unload.fill(0.0f);
+        impl_->snow_actively_plowing = false;
+        impl_->snow_reverse_plowing = false;
+        impl_->snow_underbody_stuck = false;
+        impl_->snow_bumper_pile_m3 = 0.0f;
+        impl_->snow_bumper_cutting_m = 0.0f;
+        impl_->snow_spray_speed_mps = 0.0f;
     }
 
     constexpr int cCollisionSteps = 2;
@@ -2250,6 +2529,42 @@ float PhysicsWorld::handBrakeInput() const noexcept {
     return impl_ ? impl_->current_hand_brake_input : 0.0f;
 }
 
+namespace {
+
+void applyDrivetrainSettings(
+    JPH::VehicleConstraint* constraint,
+    bool fourWheelDrive,
+    bool diffLocksEnabled
+) noexcept {
+    if (!constraint) {
+        return;
+    }
+    auto* controller = static_cast<JPH::WheeledVehicleController*>(constraint->GetController());
+    if (!controller) {
+        return;
+    }
+    constexpr float kOpenSlip = std::numeric_limits<float>::max();
+    constexpr float kLockedSlip = 1.05f; // Strictly > 1.0f per Jolt requirements
+
+    const float frontTorque = fourWheelDrive ? 0.5f : 0.0f;
+    const float rearTorque = fourWheelDrive ? 0.5f : 1.0f;
+    const float centerSlip = fourWheelDrive ? kLockedSlip : kOpenSlip;
+    const float axleSlip = diffLocksEnabled ? kLockedSlip : kOpenSlip;
+
+    controller->SetDifferentialLimitedSlipRatio(centerSlip);
+    auto& diffs = controller->GetDifferentials();
+    if (diffs.size() >= 2) {
+        diffs[0].mEngineTorqueRatio = frontTorque;
+        diffs[0].mLeftRightSplit = 0.5f;
+        diffs[0].mLimitedSlipRatio = axleSlip;
+        diffs[1].mEngineTorqueRatio = rearTorque;
+        diffs[1].mLeftRightSplit = 0.5f;
+        diffs[1].mLimitedSlipRatio = axleSlip;
+    }
+}
+
+} // namespace
+
 void PhysicsWorld::setLowRange(bool enabled) noexcept {
     if (!impl_) {
         return;
@@ -2263,47 +2578,34 @@ void PhysicsWorld::setLowRange(bool enabled) noexcept {
             const float baseMaxTorque = impl_->initial_vehicle_config.has_value()
                 ? impl_->initial_vehicle_config->engine_max_torque_nm
                 : 560.0f;
-            constexpr float kLowRangeRatio = 3.35f;
-            auto& diffs = controller->GetDifferentials();
-            constexpr float kOpenFixedSplit = std::numeric_limits<float>::max();
             if (enabled) {
                 if (!trans.mGearRatios.empty()) {
-                    trans.mGearRatios[0] = 3.50f * kLowRangeRatio;
+                    trans.mGearRatios[0] = kBaseFirstGearRatio * kLowRangeRatio;
                 }
                 if (!trans.mReverseGearRatios.empty()) {
-                    trans.mReverseGearRatios[0] = -2.80f * kLowRangeRatio;
+                    trans.mReverseGearRatios[0] = kBaseReverseGearRatio * kLowRangeRatio;
                 }
                 trans.mShiftUpRPM = 100000.0f;
                 engine.mMaxTorque = baseMaxTorque;
-                // Lock fixed 50:50 front/rear torque split in Low Range so the center differential
-                // never ping-pongs 100% <-> 0% torque between axles, while keeping moderate axle LSD (2.2)
-                // so left/right wheels on uneven dunes share drive smoothly without lifting a corner.
-                controller->SetDifferentialLimitedSlipRatio(kOpenFixedSplit);
-                for (auto& d : diffs) {
-                    d.mEngineTorqueRatio = 0.5f;
-                    d.mLeftRightSplit = 0.5f;
-                    d.mLimitedSlipRatio = 2.2f;
-                }
                 if (trans.GetCurrentGear() > 1) {
                     trans.Set(1, 1.0f);
                 }
             } else {
                 if (!trans.mGearRatios.empty()) {
-                    trans.mGearRatios[0] = 3.50f;
+                    trans.mGearRatios[0] = kBaseFirstGearRatio;
                 }
                 if (!trans.mReverseGearRatios.empty()) {
-                    trans.mReverseGearRatios[0] = -2.80f;
+                    trans.mReverseGearRatios[0] = kBaseReverseGearRatio;
                 }
                 trans.mShiftUpRPM = 3400.0f;
                 engine.mMaxTorque = baseMaxTorque;
-                controller->SetDifferentialLimitedSlipRatio(3.0f);
-                for (auto& d : diffs) {
-                    d.mEngineTorqueRatio = 0.5f;
-                    d.mLeftRightSplit = 0.5f;
-                    d.mLimitedSlipRatio = 3.0f;
-                }
             }
         }
+        applyDrivetrainSettings(
+            impl_->vehicle_constraint.GetPtr(),
+            impl_->four_wheel_drive_enabled,
+            impl_->diff_locks_enabled
+        );
     }
 }
 
@@ -2316,6 +2618,82 @@ void PhysicsWorld::toggleLowRange() noexcept {
 
 bool PhysicsWorld::isLowRange() const noexcept {
     return impl_ ? impl_->low_range_enabled : false;
+}
+
+void PhysicsWorld::setFourWheelDrive(bool enabled) noexcept {
+    if (!impl_) {
+        return;
+    }
+    impl_->four_wheel_drive_enabled = enabled;
+    applyDrivetrainSettings(
+        impl_->vehicle_constraint.GetPtr(),
+        impl_->four_wheel_drive_enabled,
+        impl_->diff_locks_enabled
+    );
+}
+
+void PhysicsWorld::toggleFourWheelDrive() noexcept {
+    if (!impl_) {
+        return;
+    }
+    setFourWheelDrive(!impl_->four_wheel_drive_enabled);
+}
+
+bool PhysicsWorld::isFourWheelDrive() const noexcept {
+    return impl_ ? impl_->four_wheel_drive_enabled : false;
+}
+
+void PhysicsWorld::setDiffLocks(bool enabled) noexcept {
+    if (!impl_) {
+        return;
+    }
+    impl_->diff_locks_enabled = enabled;
+    applyDrivetrainSettings(
+        impl_->vehicle_constraint.GetPtr(),
+        impl_->four_wheel_drive_enabled,
+        impl_->diff_locks_enabled
+    );
+}
+
+void PhysicsWorld::toggleDiffLocks() noexcept {
+    if (!impl_) {
+        return;
+    }
+    setDiffLocks(!impl_->diff_locks_enabled);
+}
+
+bool PhysicsWorld::isDiffLocksEnabled() const noexcept {
+    return impl_ ? impl_->diff_locks_enabled : false;
+}
+
+DrivetrainState PhysicsWorld::drivetrainState() const noexcept {
+    DrivetrainState state{};
+    if (!impl_) {
+        return state;
+    }
+    state.four_wheel_drive = impl_->four_wheel_drive_enabled;
+    state.diff_locks_enabled = impl_->diff_locks_enabled;
+    constexpr float kOpenSlip = std::numeric_limits<float>::max();
+    constexpr float kLockedSlip = 1.05f;
+    state.front_torque_ratio = impl_->four_wheel_drive_enabled ? 0.5f : 0.0f;
+    state.rear_torque_ratio = impl_->four_wheel_drive_enabled ? 0.5f : 1.0f;
+    state.center_limited_slip_ratio = impl_->four_wheel_drive_enabled ? kLockedSlip : kOpenSlip;
+    state.front_limited_slip_ratio = impl_->diff_locks_enabled ? kLockedSlip : kOpenSlip;
+    state.rear_limited_slip_ratio = impl_->diff_locks_enabled ? kLockedSlip : kOpenSlip;
+    if (impl_->vehicle_constraint) {
+        if (const auto* controller = static_cast<const JPH::WheeledVehicleController*>(
+                impl_->vehicle_constraint->GetController())) {
+            state.center_limited_slip_ratio = controller->GetDifferentialLimitedSlipRatio();
+            const auto& diffs = controller->GetDifferentials();
+            if (diffs.size() >= 2) {
+                state.front_torque_ratio = diffs[0].mEngineTorqueRatio;
+                state.front_limited_slip_ratio = diffs[0].mLimitedSlipRatio;
+                state.rear_torque_ratio = diffs[1].mEngineTorqueRatio;
+                state.rear_limited_slip_ratio = diffs[1].mLimitedSlipRatio;
+            }
+        }
+    }
+    return state;
 }
 
 void PhysicsWorld::recoverVehicleInPlace() noexcept {
@@ -2346,6 +2724,20 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
 
     // Reset sand sinkage & restore Jolt wheel attachment/radius so wheels are freed from dug ruts
     impl_->wheel_sand_factor.fill(0.0f);
+    impl_->wheel_snow_depth_m.fill(0.0f);
+    impl_->wheel_snow_compaction.fill(0.0f);
+    impl_->wheel_snow_wetness.fill(0.0f);
+    impl_->wheel_belly_unload.fill(0.0f);
+    impl_->wheel_has_last_snow_carve.fill(false);
+    impl_->snow_actively_plowing = false;
+    impl_->snow_reverse_plowing = false;
+    impl_->snow_underbody_stuck = false;
+    impl_->snow_bumper_pile_m3 = 0.0f;
+    impl_->snow_bumper_cutting_m = 0.0f;
+    impl_->snow_spray_speed_mps = 0.0f;
+    if (impl_->snow_system) {
+        impl_->snow_system->resetPlowState();
+    }
     impl_->wheel_extra_sinkage_m.fill(0.0f);
     impl_->wheel_own_sinkage_m.fill(0.0f);
     impl_->wheel_sinkage_m.fill(0.0f);
@@ -2369,19 +2761,27 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
         }
     }
 
-    // Sample maximum terrain height under center and all 4 wheel footprints under targetRot
+    // Sample maximum terrain (+ load-bearing ice) height under center and all 4 wheel footprints under targetRot
     const float cx = static_cast<float>(pos.GetX());
     const float cz = static_cast<float>(pos.GetZ());
-    float maxGroundY = static_cast<float>(pos.GetY());
-    if (impl_->terrain_data.has_value() && impl_->terrain_data->isValid()) {
-        maxGroundY = impl_->terrain_data->sampleHeight(cx, cz);
-        if (impl_->initial_vehicle_config.has_value()) {
-            for (std::size_t i = 0; i < 4; ++i) {
-                const auto& ap = impl_->initial_vehicle_config->wheels[i].attachment_position;
-                const JPH::Vec3 wOff = targetRot * JPH::Vec3(ap[0], 0.0f, ap[2]);
-                const float wy = impl_->terrain_data->sampleHeight(cx + wOff.GetX(), cz + wOff.GetZ());
-                maxGroundY = std::max(maxGroundY, wy);
+    auto sampleSupportY = [&](float x, float z) noexcept -> float {
+        float h = (impl_->terrain_data.has_value() && impl_->terrain_data->isValid())
+            ? impl_->terrain_data->sampleHeight(x, z)
+            : static_cast<float>(pos.GetY());
+        if (impl_->ice_system && impl_->water_config.enabled) {
+            const auto iceS = impl_->ice_system->sampleAt(x, z);
+            if (iceS.supportsLoadKg(impl_->chassis_mass_kg)) {
+                h = std::max(h, impl_->water_config.water_level_y);
             }
+        }
+        return h;
+    };
+    float maxGroundY = sampleSupportY(cx, cz);
+    if (impl_->initial_vehicle_config.has_value()) {
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto& ap = impl_->initial_vehicle_config->wheels[i].attachment_position;
+            const JPH::Vec3 wOff = targetRot * JPH::Vec3(ap[0], 0.0f, ap[2]);
+            maxGroundY = std::max(maxGroundY, sampleSupportY(cx + wOff.GetX(), cz + wOff.GetZ()));
         }
     }
 
@@ -2703,6 +3103,7 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         wt.longitudinal_slip = wv->mLongitudinalSlip;
         wt.lateral_slip_deg = JPH::RadiansToDegrees(wv->mLateralSlip);
         wt.sand_factor = impl_->wheel_sand_factor[i];
+        wt.snow_depth_m = impl_->wheel_snow_depth_m[i];
         wt.wheel_sinkage_m = impl_->wheel_sinkage_m[i];
         wt.wheel_dig_rate_mps = impl_->wheel_dig_rate_mps[i];
         wt.has_contact = w->HasContact();
@@ -2747,6 +3148,8 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
     out.brake_lights_on = (out.brake_input > 0.05f) || (out.hand_brake_input > 0.5f);
     out.reverse_lights_on = (out.current_gear < 0);
     out.low_range_enabled = impl_->low_range_enabled;
+    out.four_wheel_drive_enabled = impl_->four_wheel_drive_enabled;
+    out.diff_locks_enabled = impl_->diff_locks_enabled;
     out.chassis_speed_mps = vel.Length();
     out.chassis_vertical_velocity_mps = vel.GetY();
     out.chassis_pitch_deg = std::asin(std::clamp(fwd.GetY(), -1.0f, 1.0f)) * kRadToDeg;
@@ -2754,6 +3157,16 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
     out.roll_angular_velocity_deg_s = angVel.Dot(fwd) * kRadToDeg;
     out.lateral_acceleration_mps2 = impl_->last_lateral_accel_mps2;
     out.lateral_acceleration_g = impl_->last_lateral_accel_mps2 / kGravity;
+    out.actively_plowing_snow = impl_->snow_actively_plowing;
+    out.reverse_plowing_snow = impl_->snow_reverse_plowing;
+    out.underbody_stuck_in_snow = impl_->snow_underbody_stuck;
+    out.bumper_snow_pile_m3 = impl_->snow_bumper_pile_m3;
+    out.bumper_cutting_depth_m = impl_->snow_bumper_cutting_m;
+    out.bumper_spray_speed_mps = impl_->snow_spray_speed_mps;
+    out.bumper_corner_left_world = impl_->snow_corner_left_world;
+    out.bumper_corner_right_world = impl_->snow_corner_right_world;
+    out.bumper_spray_dir_left_xz = impl_->snow_spray_dir_left_xz;
+    out.bumper_spray_dir_right_xz = impl_->snow_spray_dir_right_xz;
 
     double contactYSum = 0.0;
     int contactCount = 0;
@@ -2989,6 +3402,23 @@ void PhysicsWorld::setLagoonIceSystem(offroad::world::LagoonIceSystem* iceSystem
             }
         }
         impl_->physics_system->OptimizeBroadPhase();
+    }
+}
+
+void PhysicsWorld::setSnowAccumulationSystem(offroad::world::SnowAccumulationSystem* snowSystem) noexcept {
+    if (impl_) {
+        impl_->snow_system = snowSystem;
+        impl_->wheel_snow_depth_m.fill(0.0f);
+        impl_->wheel_snow_compaction.fill(0.0f);
+        impl_->wheel_snow_wetness.fill(0.0f);
+        impl_->wheel_belly_unload.fill(0.0f);
+        impl_->wheel_has_last_snow_carve.fill(false);
+        impl_->snow_actively_plowing = false;
+        impl_->snow_reverse_plowing = false;
+        impl_->snow_underbody_stuck = false;
+        impl_->snow_bumper_pile_m3 = 0.0f;
+        impl_->snow_bumper_cutting_m = 0.0f;
+        impl_->snow_spray_speed_mps = 0.0f;
     }
 }
 

@@ -712,6 +712,22 @@ add_test(
     COMMAND precipitation_tests
 )
 
+add_executable(snow_accumulation_tests
+    snow_accumulation_test.cpp
+)
+
+target_link_libraries(snow_accumulation_tests
+    PRIVATE
+        project_offroad_physics
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.SnowAccumulation"
+    COMMAND snow_accumulation_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

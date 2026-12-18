@@ -64,11 +64,20 @@ void buildSortedSmokeBillboardVertices(
     std::vector<SmokeVertex>& outVertices
 );
 
+void buildSortedSmokeBillboardVertices(
+    std::span<const offroad::world::SmokeParticle> particlesA,
+    std::span<const offroad::world::SmokeParticle> particlesB,
+    std::span<const offroad::world::SmokeParticle> particlesC,
+    const std::array<float, 3>& cameraPos,
+    std::vector<std::pair<float, std::size_t>>& scratchSort,
+    std::vector<SmokeVertex>& outVertices
+);
+
 class VulkanSmokePipeline {
 public:
     static constexpr std::size_t kVerticesPerParticle = 6;
     static constexpr std::size_t kMaxSmokeVertices =
-        (offroad::world::ExhaustSmokeSystem::kMaxParticles + 256u) * kVerticesPerParticle;
+        (offroad::world::ExhaustSmokeSystem::kMaxParticles + 256u + 384u) * kVerticesPerParticle;
 
     [[nodiscard]]
     static std::optional<VulkanSmokePipeline> create(
