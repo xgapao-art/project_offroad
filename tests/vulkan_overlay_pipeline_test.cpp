@@ -267,6 +267,51 @@ void testVehicleInstrumentHudFormattingAndLayout() {
     CHECK(redLeftCount > 100);
 }
 
+void testAmbientTemperatureHudPlacementAndColors() {
+    std::array<char, 24> buf{};
+    CHECK(offroad::renderer::formatAmbientTemperatureLabel(10.0f, buf) == "+10.0 C");
+    CHECK(offroad::renderer::formatAmbientTemperatureLabel(0.0f, buf) == "0.0 C");
+    CHECK(offroad::renderer::formatAmbientTemperatureLabel(-0.02f, buf) == "0.0 C");
+    CHECK(offroad::renderer::formatAmbientTemperatureLabel(-5.5f, buf) == "-5.5 C");
+
+    std::vector<offroad::renderer::OverlayVertex> verts(4096);
+    std::size_t warmIdx = 0;
+    offroad::renderer::appendAmbientTemperatureHudVertices(10.0f, 1920.0f, 1080.0f, verts, warmIdx);
+    CHECK(warmIdx > 30);
+    CHECK((warmIdx % 6) == 0);
+    std::size_t darkRedCount = 0;
+    for (std::size_t i = 0; i < warmIdx; ++i) {
+        CHECK(verts[i].x >= 1700.0f && verts[i].x <= 1920.0f);
+        CHECK(verts[i].y >= 0.0f && verts[i].y <= 80.0f);
+        if (verts[i].r > 0.70f && verts[i].g < 0.25f && verts[i].b < 0.25f) {
+            ++darkRedCount;
+        }
+    }
+    CHECK(darkRedCount > 30);
+
+    std::size_t zeroIdx = 0;
+    offroad::renderer::appendAmbientTemperatureHudVertices(0.0f, 1920.0f, 1080.0f, verts, zeroIdx);
+    std::size_t blueZeroCount = 0;
+    for (std::size_t i = 0; i < zeroIdx; ++i) {
+        if (verts[i].b > 0.85f && verts[i].r < 0.30f) {
+            ++blueZeroCount;
+        }
+    }
+    CHECK(blueZeroCount > 30);
+
+    std::size_t coldIdx = 0;
+    offroad::renderer::appendAmbientTemperatureHudVertices(-5.0f, 1280.0f, 720.0f, verts, coldIdx);
+    std::size_t blueColdCount = 0;
+    for (std::size_t i = 0; i < coldIdx; ++i) {
+        CHECK(verts[i].x >= 1060.0f && verts[i].x <= 1280.0f);
+        CHECK(verts[i].y >= 0.0f && verts[i].y <= 80.0f);
+        if (verts[i].b > 0.85f && verts[i].r < 0.30f) {
+            ++blueColdCount;
+        }
+    }
+    CHECK(blueColdCount > 30);
+}
+
 } // namespace
 
 int main() {
@@ -274,6 +319,7 @@ int main() {
     testOverlayPipelineStateAndLifetime();
     testLongDiagnosticOverlayColorsAreConsistent();
     testVehicleInstrumentHudFormattingAndLayout();
+    testAmbientTemperatureHudPlacementAndColors();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

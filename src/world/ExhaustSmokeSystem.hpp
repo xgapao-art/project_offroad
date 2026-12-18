@@ -51,6 +51,7 @@ struct ExhaustSmokeInput {
     };
     std::array<float, 3> vehicle_velocity_mps{0.0f, 0.0f, 0.0f};
     std::optional<WindState> wind;
+    float air_temperature_c = 10.0f;
     bool water_enabled = false;
     float water_level_y = -0.25f;
     float water_min_x = 0.0f;
@@ -114,7 +115,8 @@ private:
         const std::array<float, 3>& worldDir,
         const std::array<float, 3>& vehicleVel,
         float intensity,
-        bool isBubble
+        bool isBubble,
+        float coldFactor = 0.0f
     ) noexcept;
 
     std::size_t acquireSlot() noexcept;

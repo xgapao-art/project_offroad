@@ -9,6 +9,7 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
 } scene;
 
 layout(set = 0, binding = 2) uniform sampler2D waterWaveMap;
+layout(set = 0, binding = 4) uniform sampler2D iceStateMap;
 
 layout(push_constant) uniform WaterPushConstants {
     vec4 waterParams;   // x = water_level_y, y = world_min_x, z = world_min_z, w = inv_world_size_x
@@ -29,7 +30,9 @@ void main() {
     vec2 uv = (inWorldXZ - pc.waterParams.yz) * vec2(pc.waterParams.w, pc.domainAndTime.x);
     float rawDepth = max(0.0, pc.waterParams.x - inTerrainY);
     float shoreMask = smoothstep(0.0, 0.15, rawDepth);
-    float waveH = textureLod(waterWaveMap, uv, 0.0).r * shoreMask;
+    vec2 iceSample = textureLod(iceStateMap, uv, 0.0).rg;
+    float iceCover = smoothstep(0.004, 0.025, iceSample.r * 0.25) * iceSample.g;
+    float waveH = textureLod(waterWaveMap, uv, 0.0).r * shoreMask * (1.0 - iceCover);
 
     vec3 worldPos = vec3(inWorldXZ.x, pc.waterParams.x + waveH, inWorldXZ.y);
     gl_Position = scene.viewProj * vec4(worldPos, 1.0);

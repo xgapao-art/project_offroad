@@ -122,12 +122,34 @@ using AssetTransform = std::variant<TrsTransform, MatrixTransform>;
 [[nodiscard]]
 std::array<float, 16> toLocalMatrix(const AssetTransform& transform) noexcept;
 
+enum class ColliderShapeKind {
+    None,
+    ConvexHull,
+    Box,
+    Capsule,
+    Mesh
+};
+
+struct AssetColliderPart {
+    std::string node_name;
+    ColliderShapeKind kind = ColliderShapeKind::None;
+    std::vector<std::array<float, 3>> vertices;
+    std::vector<std::uint32_t> indices;
+    BoundingBox bounds;
+};
+
 struct AssetNode {
     std::string name;
     std::optional<std::size_t> parent;
     std::vector<std::size_t> children;
     std::optional<std::size_t> mesh_index;
     AssetTransform transform{TrsTransform{}};
+    ColliderShapeKind collider_kind = ColliderShapeKind::None;
+
+    [[nodiscard]]
+    bool isCollisionOnly() const noexcept {
+        return collider_kind != ColliderShapeKind::None;
+    }
 };
 
 struct Asset {

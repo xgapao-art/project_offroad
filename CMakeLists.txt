@@ -203,6 +203,8 @@ add_library(project_offroad_world STATIC
     src/world/TireMudSystem.hpp
     src/world/GrassSystem.cpp
     src/world/GrassSystem.hpp
+    src/world/LagoonIceSystem.cpp
+    src/world/LagoonIceSystem.hpp
     src/world/TerrainData.cpp
     src/world/TerrainData.hpp
     src/world/TerrainGenerator.cpp

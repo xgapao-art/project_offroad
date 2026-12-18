@@ -11,6 +11,7 @@ layout(set = 0, binding = 2) uniform sampler2D waterWaveMap;
 layout(set = 0, binding = 3) uniform WaterBubbleRings {
     vec4 rings[24]; // x = posX, y = posZ, z = spawnTimeSec, w = bubbleRadiusM
 } bubbleRings;
+layout(set = 0, binding = 4) uniform sampler2D iceStateMap;
 
 layout(push_constant) uniform WaterPushConstants {
     vec4 waterParams;   // x = water_level_y, y = world_min_x, z = world_min_z, w = inv_world_size_x
@@ -246,14 +247,20 @@ void main() {
     float hT = texture(waterWaveMap, inWaveUV + vec2(0.0, texel.y)).r;
     float waveVel = texture(waterWaveMap, inWaveUV).g;
 
+    vec2 iceSample = texture(iceStateMap, inWaveUV).rg;
+    float iceThickCm = iceSample.r * 25.0;
+    float iceIntact = iceSample.g;
+    float iceCover = smoothstep(0.004, 0.025, iceSample.r * 0.25) * iceIntact;
+    float waveDamp = 1.0 - iceCover;
+
     float t = pc.domainAndTime.y;
-    vec2 windGrad = windRippleGradient(inWorldPos.xz, depth);
-    vec2 bubbleGrad = bubbleRippleGradient(inWorldPos.xz, pc.domainAndTime.w, depth);
+    vec2 windGrad = windRippleGradient(inWorldPos.xz, depth) * waveDamp;
+    vec2 bubbleGrad = bubbleRippleGradient(inWorldPos.xz, pc.domainAndTime.w, depth) * waveDamp;
 
     vec3 n = normalize(vec3(
-        (hL - hR) / (2.0 * worldStepX) + windGrad.x + bubbleGrad.x,
+        ((hL - hR) / (2.0 * worldStepX)) * waveDamp + windGrad.x + bubbleGrad.x,
         1.0,
-        (hB - hT) / (2.0 * worldStepZ) + windGrad.y + bubbleGrad.y
+        ((hB - hT) / (2.0 * worldStepZ)) * waveDamp + windGrad.y + bubbleGrad.y
     ));
 
     vec3 lightDir = normalize(pc.sunDir.xyz);
@@ -306,5 +313,35 @@ void main() {
 
     float shoreAlpha = smoothstep(0.0, 0.06, depth);
     float alpha = clamp(mix(0.42, 0.90, max(absorb, fresnel * 0.6)) + foam * 0.28, 0.0, 0.96) * shoreAlpha;
+
+    // Lagoon Ice overlay (R = normalized thickness [0..25cm], G = intact_mask)
+    float iceMask = smoothstep(0.004, 0.025, iceSample.r * 0.25) * smoothstep(0.18, 0.48, iceIntact);
+    if (iceMask > 0.001) {
+        float thickT = clamp((iceThickCm - 1.5) / 14.5, 0.0, 1.0);
+        float frostNoise = fbmNoise(inWorldPos.xz * 1.65);
+        float crackNoise = 1.0 - abs(valueNoise(inWorldPos.xz * 4.2 + vec2(frostNoise * 1.4)) * 2.0 - 1.0);
+        float crackLine = smoothstep(0.86, 0.98, crackNoise);
+
+        vec3 thinGlazeCol = mix(waterBody * 1.35 + vec3(0.12, 0.18, 0.22), vec3(0.54, 0.68, 0.78), 0.55);
+        vec3 thickIceCol = mix(vec3(0.72, 0.81, 0.88), vec3(0.89, 0.93, 0.96), frostNoise * 0.65 + 0.25);
+        vec3 iceAlbedo = mix(thinGlazeCol, thickIceCol, thickT);
+        iceAlbedo = mix(iceAlbedo, vec3(0.95, 0.97, 0.99), crackLine * (0.20 + 0.30 * thickT));
+
+        // Crisp fractured edge rim around broken vehicle wakes (intact_mask 0.18..0.72)
+        float edgeRim = smoothstep(0.18, 0.36, iceIntact) * (1.0 - smoothstep(0.45, 0.72, iceIntact));
+        iceAlbedo = mix(iceAlbedo, vec3(0.92, 0.96, 0.99), edgeRim * 0.80);
+
+        vec3 flatUp = normalize(vec3((frostNoise - 0.5) * 0.06, 1.0, (crackNoise - 0.5) * 0.06));
+        float iceNdotL = max(dot(flatUp, lightDir), 0.0);
+        float iceShadow = (iceNdotL > 0.0) ? computeShadowFactor(inShadowCoord, flatUp, lightDir) : 1.0;
+        float iceSpec = pow(max(dot(flatUp, halfVec), 0.0), mix(96.0, 28.0, thickT)) * iceShadow * mix(0.55, 0.18, thickT);
+        vec3 litIce = iceAlbedo * (vec3(0.28, 0.33, 0.38) + vec3(0.92, 0.90, 0.86) * (0.78 * iceNdotL * iceShadow))
+                    + vec3(1.0, 0.98, 0.95) * iceSpec;
+
+        float iceAlpha = mix(0.68, 0.98, thickT) * shoreAlpha;
+        color = mix(color, litIce, iceMask);
+        alpha = mix(alpha, iceAlpha, iceMask);
+    }
+
     outColor = vec4(color, alpha);
 }

@@ -1000,6 +1000,7 @@ bool extractNodesAndScene(
         const auto& src = gltf.nodes[i];
         auto& dst = outNodes[i];
         dst.name = src.name;
+        dst.collider_kind = classifyColliderNodeName(dst.name);
 
         if (src.meshIndex.has_value()) {
             if (*src.meshIndex >= gltf.meshes.size()) {
@@ -1236,6 +1237,149 @@ std::optional<Asset> loadAssetFromMemory(
         error = std::string("Asset loading failed: ") + ex.what();
         return std::nullopt;
     }
+}
+
+namespace {
+
+bool startsWithCaseInsensitive(std::string_view str, std::string_view prefix) noexcept {
+    if (str.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(str[i]);
+        const unsigned char b = static_cast<unsigned char>(prefix[i]);
+        const char la = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : static_cast<char>(a);
+        const char lb = (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : static_cast<char>(b);
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::array<float, 16> mulColumnMajorMat4(
+    const std::array<float, 16>& a,
+    const std::array<float, 16>& b
+) noexcept {
+    std::array<float, 16> out{};
+    for (std::size_t col = 0; col < 4; ++col) {
+        for (std::size_t row = 0; row < 4; ++row) {
+            out[col * 4 + row] =
+                a[0 * 4 + row] * b[col * 4 + 0] +
+                a[1 * 4 + row] * b[col * 4 + 1] +
+                a[2 * 4 + row] * b[col * 4 + 2] +
+                a[3 * 4 + row] * b[col * 4 + 3];
+        }
+    }
+    return out;
+}
+
+std::array<float, 3> transformPointMat4(
+    const std::array<float, 16>& m,
+    const float p[3]
+) noexcept {
+    return {
+        m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]
+    };
+}
+
+void collectCollidersRecursive(
+    const Asset& asset,
+    std::size_t nodeIdx,
+    const std::array<float, 16>& parentWorld,
+    std::vector<AssetColliderPart>& outParts
+) {
+    if (nodeIdx >= asset.nodes.size()) {
+        return;
+    }
+    const auto& node = asset.nodes[nodeIdx];
+    const auto worldMat = mulColumnMajorMat4(parentWorld, toLocalMatrix(node.transform));
+
+    if (node.isCollisionOnly() &&
+        node.mesh_index.has_value() &&
+        *node.mesh_index < asset.meshes.size()) {
+        const auto& mesh = asset.meshes[*node.mesh_index];
+        AssetColliderPart part;
+        part.node_name = node.name;
+        part.kind = node.collider_kind;
+
+        for (const auto& prim : mesh.primitives) {
+            if (prim.topology != PrimitiveTopology::Triangles ||
+                prim.vertices.empty() || prim.indices.empty()) {
+                continue;
+            }
+            const std::uint32_t baseVertex = static_cast<std::uint32_t>(part.vertices.size());
+            part.vertices.reserve(part.vertices.size() + prim.vertices.size());
+            for (const auto& v : prim.vertices) {
+                const auto wp = transformPointMat4(worldMat, v.position);
+                if (!part.bounds.valid) {
+                    part.bounds.valid = true;
+                    part.bounds.min[0] = part.bounds.max[0] = wp[0];
+                    part.bounds.min[1] = part.bounds.max[1] = wp[1];
+                    part.bounds.min[2] = part.bounds.max[2] = wp[2];
+                } else {
+                    for (int k = 0; k < 3; ++k) {
+                        part.bounds.min[k] = std::min(part.bounds.min[k], wp[static_cast<std::size_t>(k)]);
+                        part.bounds.max[k] = std::max(part.bounds.max[k], wp[static_cast<std::size_t>(k)]);
+                    }
+                }
+                part.vertices.push_back(wp);
+            }
+            part.indices.reserve(part.indices.size() + prim.indices.size());
+            for (std::uint32_t idx : prim.indices) {
+                part.indices.push_back(baseVertex + idx);
+            }
+        }
+
+        if (!part.vertices.empty()) {
+            outParts.push_back(std::move(part));
+        }
+    }
+
+    for (std::size_t childIdx : node.children) {
+        collectCollidersRecursive(asset, childIdx, worldMat, outParts);
+    }
+}
+
+} // namespace
+
+ColliderShapeKind classifyColliderNodeName(std::string_view name) noexcept {
+    if (startsWithCaseInsensitive(name, "COL_CONVEX_")) {
+        return ColliderShapeKind::ConvexHull;
+    }
+    if (startsWithCaseInsensitive(name, "COL_CAPSULE_")) {
+        return ColliderShapeKind::Capsule;
+    }
+    if (startsWithCaseInsensitive(name, "COL_BOX_")) {
+        return ColliderShapeKind::Box;
+    }
+    if (startsWithCaseInsensitive(name, "COL_MESH_")) {
+        return ColliderShapeKind::Mesh;
+    }
+    if (startsWithCaseInsensitive(name, "COL_")) {
+        return ColliderShapeKind::ConvexHull;
+    }
+    return ColliderShapeKind::None;
+}
+
+std::vector<AssetColliderPart> extractAssetColliders(const Asset& asset) {
+    static constexpr std::array<float, 16> kIdentity{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    std::vector<AssetColliderPart> parts;
+    if (!asset.root_nodes.empty()) {
+        for (std::size_t rootIdx : asset.root_nodes) {
+            collectCollidersRecursive(asset, rootIdx, kIdentity, parts);
+        }
+    } else if (!asset.nodes.empty()) {
+        collectCollidersRecursive(asset, 0, kIdentity, parts);
+    }
+    return parts;
 }
 
 } // namespace offroad::assets

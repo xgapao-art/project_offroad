@@ -7,8 +7,16 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace offroad::assets {
+
+[[nodiscard]]
+ColliderShapeKind classifyColliderNodeName(std::string_view name) noexcept;
+
+[[nodiscard]]
+std::vector<AssetColliderPart> extractAssetColliders(const Asset& asset);
 
 [[nodiscard]]
 bool canRepresentVertexCountAsUint32Indices(std::size_t vertexCount) noexcept;

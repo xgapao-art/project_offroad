@@ -146,7 +146,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const MudDrawData* mud,
     const SsrSceneCopyData* ssr,
     const EnvCubemapPassData* envCubemap,
-    const VehicleWetnessUploadData* vehicleWetness
+    const VehicleWetnessUploadData* vehicleWetness,
+    const VehicleWetnessUploadData* lagoonIce
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -172,7 +173,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         mud,
         ssr,
         envCubemap,
-        vehicleWetness
+        vehicleWetness,
+        lagoonIce
     );
 }
 
@@ -226,7 +228,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const MudDrawData* mud,
     const SsrSceneCopyData* ssr,
     const EnvCubemapPassData* envCubemap,
-    const VehicleWetnessUploadData* vehicleWetness
+    const VehicleWetnessUploadData* vehicleWetness,
+    const VehicleWetnessUploadData* lagoonIce
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -620,11 +623,14 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         shadow_initialized_ = true;
     }
 
-    if (vehicleWetness != nullptr &&
-        vehicleWetness->image != VK_NULL_HANDLE &&
-        frameIndex < vehicleWetness->frame_staging_buffers.size() &&
-        vehicleWetness->frame_staging_buffers[frameIndex].handle() != VK_NULL_HANDLE &&
-        ops_.cmd_copy_buffer_to_image != nullptr) {
+    auto uploadStagingImage = [&](const VehicleWetnessUploadData* upload) {
+        if (upload == nullptr ||
+            upload->image == VK_NULL_HANDLE ||
+            frameIndex >= upload->frame_staging_buffers.size() ||
+            upload->frame_staging_buffers[frameIndex].handle() == VK_NULL_HANDLE ||
+            ops_.cmd_copy_buffer_to_image == nullptr) {
+            return;
+        }
         VkImageMemoryBarrier toTransferDst{};
         toTransferDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         toTransferDst.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -633,7 +639,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         toTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         toTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toTransferDst.image = vehicleWetness->image;
+        toTransferDst.image = upload->image;
         toTransferDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         ops_.cmd_pipeline_barrier(
             cmd,
@@ -648,11 +654,11 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         region.bufferImageHeight = 0;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageOffset = {0, 0, 0};
-        region.imageExtent = vehicleWetness->extent;
+        region.imageExtent = upload->extent;
         ops_.cmd_copy_buffer_to_image(
             cmd,
-            vehicleWetness->frame_staging_buffers[frameIndex].handle(),
-            vehicleWetness->image,
+            upload->frame_staging_buffers[frameIndex].handle(),
+            upload->image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1,
             &region
@@ -666,7 +672,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         toShaderRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         toShaderRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toShaderRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toShaderRead.image = vehicleWetness->image;
+        toShaderRead.image = upload->image;
         toShaderRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         ops_.cmd_pipeline_barrier(
             cmd,
@@ -674,7 +680,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &toShaderRead
         );
-    }
+    };
+    uploadStagingImage(vehicleWetness);
+    uploadStagingImage(lagoonIce);
 
     if (envCubemap != nullptr &&
         envCubemap->color_image != VK_NULL_HANDLE &&

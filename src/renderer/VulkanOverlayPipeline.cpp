@@ -437,6 +437,84 @@ void appendVehicleInstrumentHudVertices(
     emitTextPass(unitLabel, rightEdge - unitWidth, panelY + kSubY, kSubScale, kSubCol, outVertices, inOutWriteIndex);
 }
 
+std::string_view formatAmbientTemperatureLabel(
+    float temperatureC,
+    std::span<char> outBuf
+) noexcept {
+    if (outBuf.empty()) {
+        return {};
+    }
+    const float clean = std::isfinite(temperatureC) ? temperatureC : 0.0f;
+    float rounded = std::round(clean * 10.0f) * 0.1f;
+    if (std::abs(rounded) < 0.05f) {
+        rounded = 0.0f;
+    }
+    int n = 0;
+    if (rounded > 0.0f) {
+        n = std::snprintf(outBuf.data(), outBuf.size(), "+%.1f C", rounded);
+    } else if (rounded < 0.0f) {
+        n = std::snprintf(outBuf.data(), outBuf.size(), "%.1f C", rounded);
+    } else {
+        n = std::snprintf(outBuf.data(), outBuf.size(), "0.0 C");
+    }
+    if (n <= 0) {
+        return {};
+    }
+    const std::size_t len = std::min(static_cast<std::size_t>(n), outBuf.size() - 1);
+    return std::string_view(outBuf.data(), len);
+}
+
+void appendAmbientTemperatureHudVertices(
+    float temperatureC,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept {
+    if (viewportWidth < 240.0f || viewportHeight < 120.0f || inOutWriteIndex + 30 > outVertices.size()) {
+        return;
+    }
+
+    constexpr float kPanelW = 164.0f;
+    constexpr float kPanelH = 42.0f;
+    constexpr float kMargin = 20.0f;
+    const float panelX = viewportWidth - kPanelW - kMargin;
+    const float panelY = 16.0f;
+
+    constexpr std::array<float, 4> kBgColor{0.04f, 0.05f, 0.07f, 0.64f};
+    constexpr std::array<float, 4> kBorderColor{0.78f, 0.82f, 0.86f, 0.28f};
+    emitQuad(panelX, panelY, panelX + kPanelW, panelY + kPanelH, kBgColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY, panelX + kPanelW, panelY + 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY + kPanelH - 1.0f, panelX + kPanelW, panelY + kPanelH, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX, panelY + 1.0f, panelX + 1.0f, panelY + kPanelH - 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+    emitQuad(panelX + kPanelW - 1.0f, panelY + 1.0f, panelX + kPanelW, panelY + kPanelH - 1.0f, kBorderColor, outVertices, inOutWriteIndex);
+
+    std::array<char, 24> tempBuf{};
+    const float cleanTemp = std::isfinite(temperatureC) ? temperatureC : 0.0f;
+    const std::string_view tempLabel = formatAmbientTemperatureLabel(cleanTemp, tempBuf);
+
+    constexpr std::array<float, 4> kWarmDarkRed{0.78f, 0.14f, 0.14f, 1.0f};
+    constexpr std::array<float, 4> kColdBlue{0.20f, 0.58f, 0.96f, 1.0f};
+    constexpr std::array<float, 4> kShadowCol{0.0f, 0.0f, 0.0f, 0.85f};
+    constexpr std::array<float, 4> kSubCol{0.68f, 0.72f, 0.78f, 0.94f};
+    const std::array<float, 4>& tempColor = (cleanTemp > 0.0f) ? kWarmDarkRed : kColdBlue;
+
+    constexpr float kSubScale = 1.5f;
+    constexpr float kValScale = 2.4f;
+    constexpr float kPadX = 12.0f;
+    const float textY = panelY + 13.0f;
+    const float subY = panelY + 16.0f;
+
+    emitTextPass("AIR", panelX + kPadX + 1.0f, subY + 1.0f, kSubScale, kShadowCol, outVertices, inOutWriteIndex);
+    emitTextPass("AIR", panelX + kPadX, subY, kSubScale, kSubCol, outVertices, inOutWriteIndex);
+
+    const float valAdvance = 6.0f * kValScale;
+    const float valWidth = tempLabel.empty() ? 0.0f : (static_cast<float>(tempLabel.size()) * valAdvance - kValScale);
+    const float valX = panelX + kPanelW - kPadX - valWidth;
+    emitTextPass(tempLabel, valX + 1.5f, textY + 1.5f, kValScale, kShadowCol, outVertices, inOutWriteIndex);
+    emitTextPass(tempLabel, valX, textY, kValScale, tempColor, outVertices, inOutWriteIndex);
+}
+
 std::optional<VulkanOverlayPipeline> VulkanOverlayPipeline::create(
     VkDevice device,
     std::span<const std::uint8_t> vertexSpirv,

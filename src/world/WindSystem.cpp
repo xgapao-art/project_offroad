@@ -45,6 +45,48 @@ void WindSystem::reset() noexcept {
         state_.effective_velocity_mps[2]
     };
     state_.plant_speed_mps = state_.effective_speed_mps;
+    prev_plus_down_ = false;
+    prev_minus_down_ = false;
+    temp_hold_timer_sec_ = 0.0f;
+    setAirTemperatureC(config_.default_air_temperature_c);
+}
+
+void WindSystem::setAirTemperatureC(float tempC) noexcept {
+    const float minT = sanitizeFinite(config_.min_air_temperature_c, -40.0f);
+    const float maxT = std::max(minT, sanitizeFinite(config_.max_air_temperature_c, 55.0f));
+    const float clean = sanitizeFinite(tempC, config_.default_air_temperature_c);
+    state_.air_temperature_c = std::clamp(clean, minT, maxT);
+}
+
+void WindSystem::updateTemperatureInput(bool plusDown, bool minusDown, float deltaSeconds) noexcept {
+    if (plusDown == minusDown) {
+        temp_hold_timer_sec_ = 0.0f;
+        prev_plus_down_ = plusDown;
+        prev_minus_down_ = minusDown;
+        return;
+    }
+
+    const float maxDt = std::max(1.0e-4f, sanitizeFinite(config_.max_delta_seconds, 0.10f));
+    const float cleanDt = sanitizeFinite(deltaSeconds, 0.0f);
+    const float dt = std::clamp(cleanDt, 0.0f, maxDt);
+    const float tapStep = std::max(0.0f, sanitizeFinite(config_.temperature_tap_step_c, 1.0f));
+    const float holdDelay = std::max(0.0f, sanitizeFinite(config_.temperature_hold_delay_sec, 0.30f));
+    const float holdRate = std::max(0.0f, sanitizeFinite(config_.temperature_hold_rate_c_per_sec, 3.0f));
+
+    const float dir = plusDown ? 1.0f : -1.0f;
+    const bool wasDown = plusDown ? prev_plus_down_ : prev_minus_down_;
+    if (!wasDown) {
+        setAirTemperatureC(state_.air_temperature_c + dir * tapStep);
+        temp_hold_timer_sec_ = 0.0f;
+    } else if (dt > 0.0f) {
+        temp_hold_timer_sec_ += dt;
+        if (temp_hold_timer_sec_ >= holdDelay) {
+            setAirTemperatureC(state_.air_temperature_c + dir * holdRate * dt);
+        }
+    }
+
+    prev_plus_down_ = plusDown;
+    prev_minus_down_ = minusDown;
 }
 
 void WindSystem::update(float deltaSeconds) noexcept {

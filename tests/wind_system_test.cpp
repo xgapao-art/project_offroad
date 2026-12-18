@@ -153,6 +153,64 @@ void testAsymmetricPlantAttackAndRecovery() {
     check(sawLaggingRecovery, "Plant wind recovers more slowly than wind drops");
 }
 
+void testAirTemperatureTapHoldClampAndReset() {
+    offroad::world::WindSystem wind;
+    check(std::abs(wind.state().air_temperature_c - 10.0f) < 1e-5f,
+          "Default ambient air temperature starts at 10.0 C");
+
+    // Simultaneous press is ignored
+    wind.updateTemperatureInput(true, true, 0.05f);
+    check(std::abs(wind.state().air_temperature_c - 10.0f) < 1e-5f,
+          "Simultaneous + and - presses do not change temperature");
+    wind.updateTemperatureInput(false, false, 0.05f);
+
+    // Single tap +1 C, release, then single tap -1 C
+    wind.updateTemperatureInput(true, false, 0.016f);
+    check(std::abs(wind.state().air_temperature_c - 11.0f) < 1e-5f,
+          "Single + tap increments temperature by +1.0 C");
+    wind.updateTemperatureInput(true, false, 0.10f); // still within 0.30s delay
+    check(std::abs(wind.state().air_temperature_c - 11.0f) < 1e-5f,
+          "Short hold before 0.30s repeat delay does not drift");
+    wind.updateTemperatureInput(false, false, 0.016f);
+
+    wind.updateTemperatureInput(false, true, 0.016f);
+    check(std::abs(wind.state().air_temperature_c - 10.0f) < 1e-5f,
+          "Single - tap decrements temperature by -1.0 C");
+    wind.updateTemperatureInput(false, false, 0.016f);
+
+    // Continuous hold past 0.30s at 3.0 C/s for 1.0s after delay
+    wind.updateTemperatureInput(true, false, 0.016f); // +1 -> 11 C
+    for (int i = 0; i < 2; ++i) { // 0.20s within delay
+        wind.updateTemperatureInput(true, false, 0.10f);
+    }
+    check(std::abs(wind.state().air_temperature_c - 11.0f) < 1e-5f,
+          "Hold within 0.30s delay does not ramp yet");
+    for (int i = 0; i < 11; ++i) { // crosses 0.30s on first step (+0.3C) + 10 more steps = 11 * 0.10s * 3.0 C/s = +3.3 C
+        wind.updateTemperatureInput(true, false, 0.10f);
+    }
+    check(std::abs(wind.state().air_temperature_c - 14.3f) < 0.05f,
+          "Holding + past 0.30s ramps at 3.0 C/s");
+    wind.updateTemperatureInput(false, false, 0.016f);
+
+    // Clamping upper/lower bounds
+    for (int i = 0; i < 300; ++i) {
+        wind.updateTemperatureInput(true, false, 0.10f);
+    }
+    check(std::abs(wind.state().air_temperature_c - 55.0f) < 1e-4f,
+          "Temperature clamps to upper bound 55.0 C");
+    wind.updateTemperatureInput(false, false, 0.016f);
+
+    for (int i = 0; i < 400; ++i) {
+        wind.updateTemperatureInput(false, true, 0.10f);
+    }
+    check(std::abs(wind.state().air_temperature_c - (-40.0f)) < 1e-4f,
+          "Temperature clamps to lower bound -40.0 C");
+
+    wind.reset();
+    check(std::abs(wind.state().air_temperature_c - 10.0f) < 1e-5f,
+          "Scene reset restores temperature to 10.0 C");
+}
+
 } // namespace
 
 int main() {
@@ -161,6 +219,7 @@ int main() {
     testLargeDeltaClampingAndZeroWind();
     testPauseFreezeAndSmoothResume();
     testAsymmetricPlantAttackAndRecovery();
+    testAirTemperatureTapHoldClampAndReset();
 
     if (gFailures == 0) {
         std::cout << "ALL WIND SYSTEM TESTS PASSED\n";

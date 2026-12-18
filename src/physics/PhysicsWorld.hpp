@@ -1,5 +1,7 @@
 #pragma once
 
+#include "assets/AssetModel.hpp"
+#include "world/LagoonIceSystem.hpp"
 #include "world/TerrainData.hpp"
 #include "world/TireTrackSystem.hpp"
 
@@ -8,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace offroad::physics {
 
@@ -30,6 +33,9 @@ struct ChassisBodyConfig {
     float friction = 0.7f;
     float restitution = 0.0f;
     std::array<float, 3> initial_position{0.0f, 0.0f, 0.0f};
+    /// Optional data-driven COL_* shapes extracted from a GLB asset (root space).
+    /// When empty, falls back to the single BoxShape defined by half_extents / center_offset_y.
+    std::vector<offroad::assets::AssetColliderPart> colliders;
 };
 
 struct WheelConfig {
@@ -110,6 +116,7 @@ struct WheelTelemetry {
     float wheel_sinkage_m = 0.0f;
     float wheel_dig_rate_mps = 0.0f;
     bool has_contact = false;
+    bool frozen_in_ice = false;
     std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
     std::array<float, 3> contact_normal_world{0.0f, 1.0f, 0.0f};
     std::array<float, 3> contact_longitudinal_world{0.0f, 0.0f, -1.0f};
@@ -227,6 +234,30 @@ public:
         const VehicleSuspensionConfig& config,
         std::string& error
     );
+
+    [[nodiscard]]
+    bool createStaticPropCollider(
+        const std::vector<offroad::assets::AssetColliderPart>& colliders,
+        const std::array<float, 3>& worldPosition,
+        const std::array<float, 4>& worldRotationQuat,
+        std::string& error,
+        float friction = 0.7f,
+        float restitution = 0.0f
+    );
+
+    void clearStaticPropColliders() noexcept;
+
+    [[nodiscard]]
+    std::size_t staticPropColliderCount() const noexcept;
+
+    /// Casts a ray through the physics scene and returns true if any body is hit,
+    /// outputting normalized hit fraction in [0, 1].
+    [[nodiscard]]
+    bool raycast(
+        const std::array<float, 3>& origin,
+        const std::array<float, 3>& directionAndLength,
+        float& outFraction
+    ) const noexcept;
 
     /// Advances simulation using a fixed timestep accumulator, clamping frameDeltaSeconds
     /// and capping substeps per frame to handle frame-time spikes safely.
@@ -358,6 +389,17 @@ public:
 
     [[nodiscard]]
     WaterInteractionSample waterInteractionSample() const noexcept;
+
+    void setLagoonIceSystem(offroad::world::LagoonIceSystem* iceSystem) noexcept;
+
+    [[nodiscard]]
+    bool isWheelOnIce(std::size_t wheelIndex) const noexcept;
+
+    [[nodiscard]]
+    float iceEntrapment() const noexcept;
+
+    [[nodiscard]]
+    bool consumeIceBreakImpulseXZ(std::array<float, 2>& outXZ) noexcept;
 
     [[nodiscard]]
     std::array<offroad::world::WheelContactSample, 4> wheelContactSamples() const noexcept;

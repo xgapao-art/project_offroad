@@ -10,10 +10,17 @@
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/ObjectLayerPairFilterTable.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
@@ -176,6 +183,133 @@ std::array<float, 16> toColumnMajorArray(const JPH::RMat44& mat) noexcept {
     return out;
 }
 
+bool buildJoltShapeFromColliders(
+    const std::vector<offroad::assets::AssetColliderPart>& colliders,
+    bool allowMeshShape,
+    JPH::RefConst<JPH::Shape>& outShape,
+    std::string& error
+) {
+    if (colliders.empty()) {
+        error = "Collider list is empty.";
+        return false;
+    }
+
+    std::vector<JPH::Ref<JPH::ShapeSettings>> subSettings;
+    subSettings.reserve(colliders.size());
+
+    for (const auto& part : colliders) {
+        using Kind = offroad::assets::ColliderShapeKind;
+        switch (part.kind) {
+            case Kind::ConvexHull: {
+                if (part.vertices.size() < 4) {
+                    error = "COL_CONVEX '" + part.node_name + "' requires at least 4 vertices.";
+                    return false;
+                }
+                JPH::Array<JPH::Vec3> pts;
+                pts.reserve(part.vertices.size());
+                for (const auto& v : part.vertices) {
+                    pts.push_back(JPH::Vec3(v[0], v[1], v[2]));
+                }
+                auto* hull = new JPH::ConvexHullShapeSettings(pts, 0.03f);
+                subSettings.emplace_back(hull);
+                break;
+            }
+            case Kind::Box: {
+                if (!part.bounds.valid) {
+                    error = "COL_BOX '" + part.node_name + "' has invalid bounds.";
+                    return false;
+                }
+                const JPH::Vec3 bmin(part.bounds.min[0], part.bounds.min[1], part.bounds.min[2]);
+                const JPH::Vec3 bmax(part.bounds.max[0], part.bounds.max[1], part.bounds.max[2]);
+                const JPH::Vec3 center = 0.5f * (bmin + bmax);
+                const JPH::Vec3 halfExtents(
+                    std::max(0.5f * (bmax.GetX() - bmin.GetX()), 1.0e-3f),
+                    std::max(0.5f * (bmax.GetY() - bmin.GetY()), 1.0e-3f),
+                    std::max(0.5f * (bmax.GetZ() - bmin.GetZ()), 1.0e-3f)
+                );
+                auto* box = new JPH::BoxShapeSettings(halfExtents);
+                auto* translated = new JPH::RotatedTranslatedShapeSettings(
+                    center, JPH::Quat::sIdentity(), box
+                );
+                subSettings.emplace_back(translated);
+                break;
+            }
+            case Kind::Capsule: {
+                if (!part.bounds.valid) {
+                    error = "COL_CAPSULE '" + part.node_name + "' has invalid bounds.";
+                    return false;
+                }
+                const JPH::Vec3 bmin(part.bounds.min[0], part.bounds.min[1], part.bounds.min[2]);
+                const JPH::Vec3 bmax(part.bounds.max[0], part.bounds.max[1], part.bounds.max[2]);
+                const JPH::Vec3 center = 0.5f * (bmin + bmax);
+                const float sizeX = std::max(bmax.GetX() - bmin.GetX(), 2.0e-3f);
+                const float sizeY = std::max(bmax.GetY() - bmin.GetY(), 2.0e-3f);
+                const float sizeZ = std::max(bmax.GetZ() - bmin.GetZ(), 2.0e-3f);
+                const float radius = std::max(0.25f * (sizeX + sizeZ), 1.0e-3f);
+                const float halfHeight = std::max(0.5f * sizeY - radius, 1.0e-4f);
+                auto* cap = new JPH::CapsuleShapeSettings(halfHeight, radius);
+                auto* translated = new JPH::RotatedTranslatedShapeSettings(
+                    center, JPH::Quat::sIdentity(), cap
+                );
+                subSettings.emplace_back(translated);
+                break;
+            }
+            case Kind::Mesh: {
+                if (!allowMeshShape) {
+                    error = "COL_MESH '" + part.node_name + "' is only supported for static bodies.";
+                    return false;
+                }
+                if (part.vertices.empty() || part.indices.size() < 3) {
+                    error = "COL_MESH '" + part.node_name + "' has insufficient geometry.";
+                    return false;
+                }
+                JPH::VertexList verts;
+                verts.reserve(part.vertices.size());
+                for (const auto& v : part.vertices) {
+                    verts.push_back(JPH::Float3(v[0], v[1], v[2]));
+                }
+                JPH::IndexedTriangleList tris;
+                tris.reserve(part.indices.size() / 3);
+                for (std::size_t k = 0; k + 2 < part.indices.size(); k += 3) {
+                    tris.push_back(JPH::IndexedTriangle(
+                        part.indices[k], part.indices[k + 1], part.indices[k + 2]
+                    ));
+                }
+                auto* mesh = new JPH::MeshShapeSettings(std::move(verts), std::move(tris));
+                subSettings.emplace_back(mesh);
+                break;
+            }
+            case Kind::None:
+            default:
+                error = "Unsupported collider kind for '" + part.node_name + "'.";
+                return false;
+        }
+    }
+
+    if (subSettings.size() == 1) {
+        const JPH::ShapeSettings::ShapeResult res = subSettings[0]->Create();
+        if (res.HasError()) {
+            error = std::string("Jolt collider shape creation failed: ") + res.GetError().c_str();
+            return false;
+        }
+        outShape = res.Get();
+        return true;
+    }
+
+    JPH::StaticCompoundShapeSettings compound;
+    compound.SetEmbedded();
+    for (const auto& sub : subSettings) {
+        compound.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), sub.GetPtr());
+    }
+    const JPH::ShapeSettings::ShapeResult res = compound.Create();
+    if (res.HasError()) {
+        error = std::string("Jolt StaticCompoundShape creation failed: ") + res.GetError().c_str();
+        return false;
+    }
+    outShape = res.Get();
+    return true;
+}
+
 } // namespace
 
 struct PhysicsWorld::Impl {
@@ -194,6 +328,7 @@ struct PhysicsWorld::Impl {
 
     JPH::BodyID terrain_body_id;
     JPH::BodyID chassis_body_id;
+    std::vector<JPH::BodyID> static_prop_body_ids;
     JPH::Ref<JPH::VehicleCollisionTester> vehicle_collision_tester;
     JPH::Ref<JPH::VehicleConstraint> vehicle_constraint;
 
@@ -287,6 +422,18 @@ struct PhysicsWorld::Impl {
     std::array<float, 4> wheel_own_sinkage_m{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_sinkage_m{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_dig_rate_mps{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<bool, 4> wheel_on_ice{false, false, false, false};
+    std::array<bool, 4> wheel_submerged{false, false, false, false};
+    std::array<bool, 4> wheel_frozen{false, false, false, false};
+    std::array<float, 4> wheel_base_max_steer_rad{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_locked_steer_rad{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_locked_angle_rad{0.0f, 0.0f, 0.0f, 0.0f};
+    bool chassis_submerged = false;
+    float ice_entrapment = 0.0f;
+    offroad::world::LagoonIceSystem* ice_system = nullptr;
+    std::array<JPH::BodyID, 5> ice_support_pad_ids{};
+    bool has_pending_ice_break = false;
+    std::array<float, 2> pending_ice_break_xz{0.0f, 0.0f};
     WaterPhysicsConfig water_config{};
     WaterInteractionSample water_interaction{};
 
@@ -300,6 +447,14 @@ struct PhysicsWorld::Impl {
         wheel_own_sinkage_m.fill(0.0f);
         wheel_sinkage_m.fill(0.0f);
         wheel_dig_rate_mps.fill(0.0f);
+        wheel_on_ice.fill(false);
+        wheel_submerged.fill(false);
+        wheel_frozen.fill(false);
+        wheel_locked_steer_rad.fill(0.0f);
+        wheel_locked_angle_rad.fill(0.0f);
+        chassis_submerged = false;
+        ice_entrapment = 0.0f;
+        has_pending_ice_break = false;
         low_range_enabled = false;
         prev_wheel_lengths.fill(0.0f);
         last_wheel_velocities.fill(0.0f);
@@ -334,14 +489,43 @@ struct PhysicsWorld::Impl {
             bodyInterface.DestroyBody(chassis_body_id);
             chassis_body_id = JPH::BodyID();
         }
+        for (const JPH::BodyID padId : ice_support_pad_ids) {
+            if (!padId.IsInvalid()) {
+                bodyInterface.SetPosition(padId, JPH::RVec3(0.0, -1000.0, 0.0), JPH::EActivation::DontActivate);
+            }
+        }
+    }
+
+    void destroyStaticPropColliders() noexcept {
+        if (!physics_system || static_prop_body_ids.empty()) {
+            static_prop_body_ids.clear();
+            return;
+        }
+        JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
+        for (const JPH::BodyID id : static_prop_body_ids) {
+            if (!id.IsInvalid()) {
+                bodyInterface.RemoveBody(id);
+                bodyInterface.DestroyBody(id);
+            }
+        }
+        static_prop_body_ids.clear();
     }
 
     ~Impl() {
-        // Non-owning observer pointer must not be dereferenced during destruction.
+        // Non-owning observer pointers must not be dereferenced during destruction.
         tire_track_system = nullptr;
+        ice_system = nullptr;
         if (physics_system) {
             destroyVehicleAndChassis();
+            destroyStaticPropColliders();
             JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
+            for (JPH::BodyID& padId : ice_support_pad_ids) {
+                if (!padId.IsInvalid()) {
+                    bodyInterface.RemoveBody(padId);
+                    bodyInterface.DestroyBody(padId);
+                    padId = JPH::BodyID();
+                }
+            }
             if (!terrain_body_id.IsInvalid()) {
                 bodyInterface.RemoveBody(terrain_body_id);
                 bodyInterface.DestroyBody(terrain_body_id);
@@ -512,28 +696,47 @@ bool PhysicsWorld::createChassisBody(
     impl_->destroyVehicleAndChassis();
     JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
 
-    auto* boxSettings = new JPH::BoxShapeSettings(
-        JPH::Vec3(config.half_extents[0], config.half_extents[1], config.half_extents[2])
-    );
-    auto* translatedSettings = new JPH::RotatedTranslatedShapeSettings(
-        JPH::Vec3(0.0f, config.center_offset_y, 0.0f),
-        JPH::Quat::sIdentity(),
-        boxSettings
-    );
-    JPH::OffsetCenterOfMassShapeSettings shapeSettings(
-        JPH::Vec3(0.0f, config.com_offset_y - config.center_offset_y, 0.0f),
-        translatedSettings
-    );
-    shapeSettings.SetEmbedded();
+    JPH::RefConst<JPH::Shape> finalShape;
+    if (!config.colliders.empty()) {
+        JPH::RefConst<JPH::Shape> compoundOrSingle;
+        if (!buildJoltShapeFromColliders(config.colliders, false, compoundOrSingle, error)) {
+            return false;
+        }
+        const JPH::Vec3 innerCom = compoundOrSingle->GetCenterOfMass();
+        const JPH::Vec3 targetCom(0.0f, config.com_offset_y, 0.0f);
+        JPH::OffsetCenterOfMassShapeSettings comSettings(targetCom - innerCom, compoundOrSingle.GetPtr());
+        comSettings.SetEmbedded();
+        const JPH::ShapeSettings::ShapeResult comResult = comSettings.Create();
+        if (comResult.HasError()) {
+            error = std::string("Jolt chassis CoM shape creation failed: ") + comResult.GetError().c_str();
+            return false;
+        }
+        finalShape = comResult.Get();
+    } else {
+        auto* boxSettings = new JPH::BoxShapeSettings(
+            JPH::Vec3(config.half_extents[0], config.half_extents[1], config.half_extents[2])
+        );
+        auto* translatedSettings = new JPH::RotatedTranslatedShapeSettings(
+            JPH::Vec3(0.0f, config.center_offset_y, 0.0f),
+            JPH::Quat::sIdentity(),
+            boxSettings
+        );
+        JPH::OffsetCenterOfMassShapeSettings shapeSettings(
+            JPH::Vec3(0.0f, config.com_offset_y - config.center_offset_y, 0.0f),
+            translatedSettings
+        );
+        shapeSettings.SetEmbedded();
 
-    const JPH::ShapeSettings::ShapeResult shapeResult = shapeSettings.Create();
-    if (shapeResult.HasError()) {
-        error = std::string("Jolt chassis shape creation failed: ") + shapeResult.GetError().c_str();
-        return false;
+        const JPH::ShapeSettings::ShapeResult shapeResult = shapeSettings.Create();
+        if (shapeResult.HasError()) {
+            error = std::string("Jolt chassis shape creation failed: ") + shapeResult.GetError().c_str();
+            return false;
+        }
+        finalShape = shapeResult.Get();
     }
 
     JPH::BodyCreationSettings bodySettings(
-        shapeResult.Get(),
+        finalShape,
         JPH::RVec3(config.initial_position[0], config.initial_position[1], config.initial_position[2]),
         JPH::Quat::sIdentity(),
         JPH::EMotionType::Dynamic,
@@ -758,6 +961,21 @@ bool PhysicsWorld::createSuspendedVehicle(
                 float /*inDeltaTime*/
             ) {
                 const float sand = (implRaw && inWheelIndex < 4) ? implRaw->wheel_sand_factor[inWheelIndex] : 0.0f;
+                const bool frozen = (implRaw && inWheelIndex < 4) ? implRaw->wheel_frozen[inWheelIndex] : false;
+                if (frozen) {
+                    // Wheel is encased in solid ice: zero tire-ground constraint impulse so
+                    // Jolt keeps the wheel locked without bottom-contact kicks.
+                    outLongitudinalImpulse = 0.0f;
+                    outLateralImpulse = 0.0f;
+                    return;
+                }
+                const bool onIce = (implRaw && inWheelIndex < 4) ? implRaw->wheel_on_ice[inWheelIndex] : false;
+                if (onIce) {
+                    // Low tire-to-ice friction for realistic sliding/drifting on frozen lagoon
+                    outLongitudinalImpulse = 0.19f * inSuspensionImpulse;
+                    outLateralImpulse = 0.17f * inSuspensionImpulse;
+                    return;
+                }
                 const float absSlip = std::isfinite(inLongitudinalSlip) ? std::abs(inLongitudinalSlip) : 0.0f;
                 // Smooth, continuous sand traction curve across slip (no threshold cutoffs or zero-slip launch hole)
                 const float sandLongCurve = 0.85f - 0.13f * (absSlip / (absSlip + 0.85f));
@@ -766,6 +984,76 @@ bool PhysicsWorld::createSuspendedVehicle(
                 const float effectiveLongFriction = std::max(inLongitudinalFriction, sand * 0.42f);
                 outLongitudinalImpulse = effectiveLongFriction * inSuspensionImpulse * longGripMul;
                 outLateralImpulse = inLateralFriction * inSuspensionImpulse * latGripMul;
+            }
+        );
+
+        constraint->SetPostCollideCallback(
+            [implRaw](JPH::VehicleConstraint& vc, const JPH::PhysicsStepListenerContext& /*ctx*/) {
+                if (!implRaw) {
+                    return;
+                }
+                auto& wheels = vc.GetWheels();
+                const bool frontLocked = implRaw->wheel_frozen[0] || implRaw->wheel_frozen[1];
+                for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+                    if (wi < 2 && frontLocked) {
+                        wheels[wi]->SetSteerAngle(implRaw->wheel_locked_steer_rad[wi]);
+                    }
+                    if (!implRaw->wheel_frozen[wi]) {
+                        continue;
+                    }
+                    wheels[wi]->SetAngularVelocity(0.0f);
+                    wheels[wi]->SetRotationAngle(implRaw->wheel_locked_angle_rad[wi]);
+                }
+            }
+        );
+
+        constraint->SetPostStepCallback(
+            [implRaw](JPH::VehicleConstraint& vc, const JPH::PhysicsStepListenerContext& ctx) {
+                if (!implRaw) {
+                    return;
+                }
+                auto& wheels = vc.GetWheels();
+                const bool frontLocked = implRaw->wheel_frozen[0] || implRaw->wheel_frozen[1];
+                int frozenCount = 0;
+                for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+                    if (wi < 2 && frontLocked) {
+                        wheels[wi]->SetSteerAngle(implRaw->wheel_locked_steer_rad[wi]);
+                    }
+                    if (!implRaw->wheel_frozen[wi]) {
+                        continue;
+                    }
+                    ++frozenCount;
+                    wheels[wi]->SetAngularVelocity(0.0f);
+                    wheels[wi]->SetRotationAngle(implRaw->wheel_locked_angle_rad[wi]);
+                    // Keep the wheel on Jolt's locked-brake constraint branch so ground slip never restarts spin.
+                    static_cast<JPH::WheelWV*>(wheels[wi])->mBrakeImpulse = 1.0f;
+                }
+
+                if (frozenCount > 0) {
+                    if (auto* wvc = static_cast<JPH::WheeledVehicleController*>(vc.GetController())) {
+                        auto& engine = wvc->GetEngine();
+                        const int gear = wvc->GetTransmission().GetCurrentGear();
+                        const float throttle = std::abs(implRaw->current_forward_input);
+                        if (gear != 0 && throttle > 0.01f) {
+                            const float stallTargetRpm = implRaw->low_range_enabled
+                                ? (960.0f + throttle * 270.0f)
+                                : (940.0f + throttle * 210.0f);
+                            const float fraction = static_cast<float>(frozenCount) / 4.0f;
+                            const float maxAllowedRpm = stallTargetRpm + (1.0f - fraction) * (engine.mMaxRPM - stallTargetRpm);
+                            const float alpha = 1.0f - std::exp(-std::max(0.0f, ctx.mDeltaTime) / 0.08f);
+                            const float curRpm = engine.GetCurrentRPM();
+                            float boggedRpm = curRpm + (stallTargetRpm - curRpm) * (alpha * fraction);
+                            if (frozenCount == 4) {
+                                boggedRpm = std::min(boggedRpm, stallTargetRpm + 25.0f);
+                            } else {
+                                boggedRpm = std::min(boggedRpm, maxAllowedRpm);
+                            }
+                            engine.SetCurrentRPM(boggedRpm);
+                        } else if (gear == 0 && throttle > 0.01f && frozenCount == 4) {
+                            engine.SetCurrentRPM(std::min(engine.GetCurrentRPM(), 1250.0f));
+                        }
+                    }
+                }
             }
         );
     }
@@ -810,7 +1098,11 @@ bool PhysicsWorld::createSuspendedVehicle(
         impl_->wheel_radii[i] = config.wheels[i].radius;
         impl_->wheel_base_attachment_y[i] = config.wheels[i].attachment_position[1];
         impl_->wheel_base_damping_ratio[i] = config.wheels[i].spring_damping_ratio;
+        impl_->wheel_base_max_steer_rad[i] = JPH::DegreesToRadians(config.wheels[i].max_steer_angle_deg);
     }
+    impl_->wheel_frozen.fill(false);
+    impl_->wheel_locked_steer_rad.fill(0.0f);
+    impl_->wheel_locked_angle_rad.fill(0.0f);
     impl_->has_started_simulation = false;
     impl_->placement_mode_active = impl_->paused;
     impl_->initial_vehicle_config = config;
@@ -823,6 +1115,87 @@ bool PhysicsWorld::createSuspendedVehicle(
 
     error.clear();
     return true;
+}
+
+bool PhysicsWorld::createStaticPropCollider(
+    const std::vector<offroad::assets::AssetColliderPart>& colliders,
+    const std::array<float, 3>& worldPosition,
+    const std::array<float, 4>& worldRotationQuat,
+    std::string& error,
+    float friction,
+    float restitution
+) {
+    if (!impl_ || !impl_->physics_system) {
+        error = "Cannot create static prop collider: PhysicsWorld is not initialized.";
+        return false;
+    }
+    JPH::RefConst<JPH::Shape> shape;
+    if (!buildJoltShapeFromColliders(colliders, true, shape, error)) {
+        return false;
+    }
+    JPH::Quat rot(worldRotationQuat[0], worldRotationQuat[1], worldRotationQuat[2], worldRotationQuat[3]);
+    if (rot.LengthSq() < 1.0e-8f) {
+        rot = JPH::Quat::sIdentity();
+    } else {
+        rot = rot.Normalized();
+    }
+    JPH::BodyCreationSettings bodySettings(
+        shape,
+        JPH::RVec3(worldPosition[0], worldPosition[1], worldPosition[2]),
+        rot,
+        JPH::EMotionType::Static,
+        Layers::NON_MOVING
+    );
+    bodySettings.mFriction = friction;
+    bodySettings.mRestitution = restitution;
+
+    JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+    const JPH::Body* body = bodyInterface.CreateBody(bodySettings);
+    if (!body) {
+        error = "Jolt CreateBody failed for static prop collider.";
+        return false;
+    }
+    const JPH::BodyID id = body->GetID();
+    bodyInterface.AddBody(id, JPH::EActivation::DontActivate);
+    impl_->static_prop_body_ids.push_back(id);
+    impl_->physics_system->OptimizeBroadPhase();
+    error.clear();
+    return true;
+}
+
+void PhysicsWorld::clearStaticPropColliders() noexcept {
+    if (!impl_) {
+        return;
+    }
+    impl_->destroyStaticPropColliders();
+    if (impl_->physics_system) {
+        impl_->physics_system->OptimizeBroadPhase();
+    }
+}
+
+std::size_t PhysicsWorld::staticPropColliderCount() const noexcept {
+    return impl_ ? impl_->static_prop_body_ids.size() : 0;
+}
+
+bool PhysicsWorld::raycast(
+    const std::array<float, 3>& origin,
+    const std::array<float, 3>& directionAndLength,
+    float& outFraction
+) const noexcept {
+    outFraction = 1.0f;
+    if (!impl_ || !impl_->physics_system) {
+        return false;
+    }
+    const JPH::RRayCast ray(
+        JPH::RVec3(origin[0], origin[1], origin[2]),
+        JPH::Vec3(directionAndLength[0], directionAndLength[1], directionAndLength[2])
+    );
+    JPH::RayCastResult hit;
+    if (impl_->physics_system->GetNarrowPhaseQuery().CastRay(ray, hit)) {
+        outFraction = hit.mFraction;
+        return true;
+    }
+    return false;
 }
 
 PhysicsStepResult PhysicsWorld::stepFrame(float frameDeltaSeconds) {
@@ -879,22 +1252,30 @@ bool PhysicsWorld::stepFixed(float dt) {
     if (impl_->vehicle_constraint) {
         const float current = impl_->current_steering_input;
         const float target = impl_->target_steering_input;
+        const bool frontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
+        const float steerMobility = frontLocked
+            ? 0.0f
+            : std::clamp(1.0f - impl_->ice_entrapment, 0.0f, 1.0f);
         float next = current;
-        if (current * target < 0.0f) {
-            const float timeToZero = std::abs(current) / impl_->steering_return_rate_per_sec;
+        if (steerMobility <= 0.0f) {
+            next = current;
+        } else if (current * target < 0.0f) {
+            const float effReturnRate = impl_->steering_return_rate_per_sec * steerMobility;
+            const float effRiseRate = impl_->steering_rise_rate_per_sec * steerMobility;
+            const float timeToZero = std::abs(current) / effReturnRate;
             if (dt <= timeToZero) {
-                const float step = impl_->steering_return_rate_per_sec * dt;
+                const float step = effReturnRate * dt;
                 next = current + (current > 0.0f ? -step : step);
             } else {
                 const float remDt = dt - timeToZero;
-                const float maxRise = impl_->steering_rise_rate_per_sec * remDt;
+                const float maxRise = effRiseRate * remDt;
                 next = (target > 0.0f) ? std::min(target, maxRise) : std::max(target, -maxRise);
             }
         } else {
             const bool isReturning = std::abs(target) < std::abs(current);
-            const float rate = isReturning
+            const float rate = (isReturning
                 ? impl_->steering_return_rate_per_sec
-                : impl_->steering_rise_rate_per_sec;
+                : impl_->steering_rise_rate_per_sec) * steerMobility;
             const float maxDelta = rate * dt;
             const float diff = target - current;
             if (std::abs(diff) <= maxDelta) {
@@ -1247,6 +1628,10 @@ bool PhysicsWorld::stepFixed(float dt) {
                         if (!inWaterDomain(px, pz)) {
                             continue;
                         }
+                        if (impl_->ice_system &&
+                            impl_->ice_system->sampleAt(px, pz).supportsLoadKg(impl_->chassis_mass_kg)) {
+                            continue;
+                        }
                         const float sub = std::clamp(
                             (wc.water_level_y - (py - cellHalfY)) / (2.0f * cellHalfY),
                             0.0f,
@@ -1328,7 +1713,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                     const float radius = impl_->wheel_radii[wi];
 
                     sample.wheels[wi].world_pos = {wx, wy, wz};
-                    if (inWaterDomain(wx, wz) && radius > 0.0f) {
+                    if (!impl_->wheel_on_ice[wi] && inWaterDomain(wx, wz) && radius > 0.0f) {
                         const float treadDepthM = wc.water_level_y - (wy - radius);
                         const float subW = std::clamp(treadDepthM / (2.0f * radius), 0.0f, 1.0f);
                         const float treadT = std::clamp(
@@ -1388,6 +1773,244 @@ bool PhysicsWorld::stepFixed(float dt) {
         }
     }
 
+    // Update Lagoon Ice support pads, weak-ice fracture, freeze-in entrapment, and low-grip wheel flags before Jolt step
+    if (impl_->ice_system && impl_->water_config.enabled &&
+        impl_->vehicle_constraint && !impl_->chassis_body_id.IsInvalid()) {
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        JPH::RVec3 rootPos = JPH::RVec3::sZero();
+        JPH::Quat rootRot = JPH::Quat::sIdentity();
+        bodyInterface.GetPositionAndRotation(impl_->chassis_body_id, rootPos, rootRot);
+        rootRot = rootRot.Normalized();
+        const JPH::Vec3 chassisVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+        const float groundSpeed = std::hypot(chassisVel.GetX(), chassisVel.GetZ());
+        const JPH::Vec3 fwd = rootRot * JPH::Vec3(0.0f, 0.0f, -1.0f);
+        const float iceSurfaceY = impl_->water_config.water_level_y;
+
+        const auto& wheels = impl_->vehicle_constraint->GetWheels();
+        bool anyWheelOnIce = false;
+        bool brokeAnyIceThisStep = false;
+        std::array<float, 4> wheelIceThickM{0.0f, 0.0f, 0.0f, 0.0f};
+        std::array<std::array<float, 2>, 4> wheelXZ{};
+
+        for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+            const bool wasOnIce = impl_->wheel_on_ice[wi];
+            const JPH::Vec3 ap = wheels[wi]->GetSettings()->mPosition;
+            const JPH::RVec3 wAttach = rootPos + JPH::RVec3(rootRot * ap);
+            const float wx = static_cast<float>(wAttach.GetX());
+            const float wz = static_cast<float>(wAttach.GetZ());
+            wheelXZ[wi] = {wx, wz};
+            const float wy = static_cast<float>(wAttach.GetY()) - impl_->wheel_radii[wi] - 0.29f;
+            const auto iceSample = impl_->ice_system->sampleAt(wx, wz);
+
+            const bool currentlySubmerged = !wasOnIce && iceSample.in_domain &&
+                (iceSample.water_depth_m > 0.01f) && (wy < iceSurfaceY - 0.04f);
+
+            if (!currentlySubmerged && iceSample.supportsLoadKg(impl_->chassis_mass_kg)) {
+                impl_->wheel_on_ice[wi] = true;
+                impl_->wheel_submerged[wi] = false;
+                anyWheelOnIce = true;
+                const float ratio = iceSample.capacity_kg / std::max(1.0f, impl_->chassis_mass_kg);
+                // Pre-failure deflection (sag up to 4 cm) as floating ice approaches 1.0x capacity
+                const float sag = (!iceSample.grounded && ratio < 1.20f)
+                    ? (0.04f * std::clamp(1.0f - (ratio - 1.0f) / 0.20f, 0.0f, 1.0f))
+                    : 0.0f;
+                if (!impl_->ice_support_pad_ids[wi].IsInvalid()) {
+                    bodyInterface.SetPosition(
+                        impl_->ice_support_pad_ids[wi],
+                        JPH::RVec3(wx, iceSurfaceY - 0.05f - sag, wz),
+                        JPH::EActivation::DontActivate
+                    );
+                }
+            } else {
+                impl_->wheel_on_ice[wi] = false;
+                impl_->wheel_submerged[wi] = currentlySubmerged;
+                if (!impl_->ice_support_pad_ids[wi].IsInvalid()) {
+                    bodyInterface.SetPosition(
+                        impl_->ice_support_pad_ids[wi],
+                        JPH::RVec3(0.0, -1000.0, 0.0),
+                        JPH::EActivation::DontActivate
+                    );
+                }
+                if (wasOnIce) {
+                    brokeAnyIceThisStep = true;
+                }
+                if (currentlySubmerged) {
+                    // Already submerged in water: allow surrounding ice to freeze around the wheel without auto-fracturing
+                    if (iceSample.intact_mask > 0.20f) {
+                        wheelIceThickM[wi] = iceSample.thickness_m;
+                    }
+                } else if (iceSample.in_domain && iceSample.intact_mask > 0.25f &&
+                    iceSample.thickness_m > 0.004f && (wasOnIce || wy <= iceSurfaceY + 0.25f)) {
+                    if (impl_->ice_system->fractureDisc(
+                            wx, wz, 0.90f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
+                        impl_->has_pending_ice_break = true;
+                        impl_->pending_ice_break_xz = {wx, wz};
+                        brokeAnyIceThisStep = true;
+                    }
+                }
+            }
+        }
+
+        const float cx = static_cast<float>(rootPos.GetX());
+        const float cz = static_cast<float>(rootPos.GetZ());
+        const auto centerSample = impl_->ice_system->sampleAt(cx, cz);
+        const bool centerSubmerged = !anyWheelOnIce && centerSample.in_domain &&
+            (centerSample.water_depth_m > 0.01f) && (static_cast<float>(rootPos.GetY()) + 0.30f < iceSurfaceY - 0.02f);
+        impl_->chassis_submerged = centerSubmerged;
+
+        // Front bumper fracture check only when advancing on top of weak ice (not while submerged/frozen-in)
+        if (!centerSubmerged) {
+            const JPH::RVec3 bumperWorld = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, 0.40f, -1.95f));
+            if (static_cast<float>(bumperWorld.GetY()) <= iceSurfaceY + 0.22f) {
+                const float bx = static_cast<float>(bumperWorld.GetX());
+                const float bz = static_cast<float>(bumperWorld.GetZ());
+                if (impl_->ice_system->fractureDisc(
+                        bx, bz, 1.05f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
+                    impl_->has_pending_ice_break = true;
+                    impl_->pending_ice_break_xz = {bx, bz};
+                    brokeAnyIceThisStep = true;
+                }
+            }
+        }
+
+        float centerSubmergedThickM = 0.0f;
+        if (!impl_->ice_support_pad_ids[4].IsInvalid()) {
+            if (anyWheelOnIce && centerSample.supportsLoadKg(impl_->chassis_mass_kg)) {
+                const float ratio = centerSample.capacity_kg / std::max(1.0f, impl_->chassis_mass_kg);
+                const float centerSag = (!centerSample.grounded && ratio < 1.20f)
+                    ? (0.04f * std::clamp(1.0f - (ratio - 1.0f) / 0.20f, 0.0f, 1.0f))
+                    : 0.0f;
+                bodyInterface.SetPositionAndRotation(
+                    impl_->ice_support_pad_ids[4],
+                    JPH::RVec3(cx, iceSurfaceY - 0.05f - centerSag, cz),
+                    rootRot,
+                    JPH::EActivation::DontActivate
+                );
+            } else {
+                bodyInterface.SetPosition(
+                    impl_->ice_support_pad_ids[4],
+                    JPH::RVec3(0.0, -1000.0, 0.0),
+                    JPH::EActivation::DontActivate
+                );
+                if (centerSubmerged) {
+                    if (centerSample.intact_mask > 0.20f) {
+                        centerSubmergedThickM = centerSample.thickness_m;
+                    }
+                } else if (centerSample.in_domain && centerSample.intact_mask > 0.25f &&
+                    centerSample.thickness_m > 0.004f &&
+                    static_cast<float>(rootPos.GetY()) <= iceSurfaceY + 0.20f) {
+                    if (impl_->ice_system->fractureDisc(
+                            cx, cz, 1.15f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
+                        impl_->has_pending_ice_break = true;
+                        impl_->pending_ice_break_xz = {cx, cz};
+                        brokeAnyIceThisStep = true;
+                    }
+                }
+            }
+        }
+
+        // Progressive per-wheel freeze-in, steering lock, & shear break-free threshold
+        const bool anySubmerged = impl_->chassis_submerged ||
+            impl_->wheel_submerged[0] || impl_->wheel_submerged[1] ||
+            impl_->wheel_submerged[2] || impl_->wheel_submerged[3];
+        const bool wasEntrapped = impl_->ice_entrapment > 0.01f;
+        const bool wasAnyFrozen = impl_->wheel_frozen[0] || impl_->wheel_frozen[1] ||
+            impl_->wheel_frozen[2] || impl_->wheel_frozen[3];
+        const bool wasFrontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
+
+        float maxEngTorque = 360.0f;
+        float gearRatioAbs = 3.50f;
+        if (auto* wvc = static_cast<JPH::WheeledVehicleController*>(
+                impl_->vehicle_constraint->GetController())) {
+            maxEngTorque = wvc->GetEngine().mMaxTorque;
+            const float curRatio = std::abs(wvc->GetTransmission().GetCurrentRatio());
+            const float intendedFirstRatio = impl_->low_range_enabled ? (3.50f * 3.35f) : 3.50f;
+            gearRatioAbs = (curRatio > 0.1f)
+                ? curRatio
+                : ((std::abs(impl_->current_forward_input) > 0.05f || std::abs(impl_->target_drive_input) > 0.05f)
+                    ? intendedFirstRatio
+                    : 0.0f);
+        }
+        const float tractiveForceN = (std::abs(impl_->current_forward_input) * maxEngTorque * gearRatioAbs) /
+            std::max(0.20f, impl_->wheel_radii[0]);
+        const float momentumForceN = groundSpeed * impl_->chassis_mass_kg * 2.5f;
+        const float availableShearForceN = tractiveForceN + momentumForceN;
+
+        float activeMaxThickM = centerSubmergedThickM;
+        for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+            const bool wasFrozenW = impl_->wheel_frozen[wi];
+            const float hM = wheelIceThickM[wi];
+            if (impl_->wheel_submerged[wi] && hM > 0.015f) {
+                const float hCm = hM * 100.0f;
+                const float wheelBreakForceN = 180.0f * hCm * hCm;
+                if (availableShearForceN > wheelBreakForceN) {
+                    if (impl_->ice_system->fractureDisc(
+                            wheelXZ[wi][0], wheelXZ[wi][1], 1.10f, fwd.GetX(), fwd.GetZ(), groundSpeed, 1.0e9f)) {
+                        impl_->has_pending_ice_break = true;
+                        impl_->pending_ice_break_xz = {wheelXZ[wi][0], wheelXZ[wi][1]};
+                    }
+                    impl_->wheel_frozen[wi] = false;
+                    brokeAnyIceThisStep = true;
+                } else if (hM >= 0.020f) {
+                    impl_->wheel_frozen[wi] = true;
+                    activeMaxThickM = std::max(activeMaxThickM, hM);
+                    if (!wasFrozenW) {
+                        impl_->wheel_locked_angle_rad[wi] = wheels[wi]->GetRotationAngle();
+                    }
+                } else {
+                    impl_->wheel_frozen[wi] = false;
+                    activeMaxThickM = std::max(activeMaxThickM, hM);
+                }
+            } else {
+                impl_->wheel_frozen[wi] = false;
+            }
+        }
+
+        const bool anyWheelFrozen = impl_->wheel_frozen[0] || impl_->wheel_frozen[1] ||
+            impl_->wheel_frozen[2] || impl_->wheel_frozen[3];
+        if (!anyWheelFrozen && impl_->chassis_submerged && centerSubmergedThickM > 0.015f) {
+            const float hCm = centerSubmergedThickM * 100.0f;
+            const float chassisBreakForceN = 180.0f * hCm * hCm;
+            if (availableShearForceN > chassisBreakForceN) {
+                if (impl_->ice_system->fractureDisc(
+                        cx, cz, 1.35f, fwd.GetX(), fwd.GetZ(), groundSpeed, 1.0e9f)) {
+                    impl_->has_pending_ice_break = true;
+                    impl_->pending_ice_break_xz = {cx, cz};
+                }
+                activeMaxThickM = 0.0f;
+                brokeAnyIceThisStep = true;
+            }
+        }
+
+        if (anySubmerged && activeMaxThickM > 0.005f) {
+            impl_->ice_entrapment = std::clamp((activeMaxThickM - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+        } else {
+            impl_->ice_entrapment = 0.0f;
+        }
+
+        const bool isFrontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
+        if (!wasFrontLocked && isFrontLocked && wheels.size() >= 2) {
+            impl_->wheel_locked_steer_rad[0] = wheels[0]->GetSteerAngle();
+            impl_->wheel_locked_steer_rad[1] = wheels[1]->GetSteerAngle();
+        }
+        for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+            if (wi < 2 && isFrontLocked) {
+                wheels[wi]->SetSteerAngle(impl_->wheel_locked_steer_rad[wi]);
+            }
+            if (impl_->wheel_frozen[wi]) {
+                wheels[wi]->SetAngularVelocity(0.0f);
+                wheels[wi]->SetRotationAngle(impl_->wheel_locked_angle_rad[wi]);
+            }
+        }
+
+        if (brokeAnyIceThisStep || impl_->ice_entrapment > 0.01f || wasEntrapped ||
+            anyWheelFrozen || wasAnyFrozen) {
+            bodyInterface.ActivateBody(impl_->chassis_body_id);
+        }
+    } else {
+        impl_->wheel_frozen.fill(false);
+    }
+
     constexpr int cCollisionSteps = 2;
     const JPH::EPhysicsUpdateError err = impl_->physics_system->Update(
         dt,
@@ -1397,6 +2020,53 @@ bool PhysicsWorld::stepFixed(float dt) {
     );
     if (err != JPH::EPhysicsUpdateError::None) {
         return false;
+    }
+
+    const bool anyWheelFrozenPost = impl_->wheel_frozen[0] || impl_->wheel_frozen[1] ||
+        impl_->wheel_frozen[2] || impl_->wheel_frozen[3];
+    if ((impl_->ice_entrapment > 0.01f || anyWheelFrozenPost) && !impl_->chassis_body_id.IsInvalid()) {
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        const float ent = impl_->ice_entrapment;
+        const bool allWheelsFrozen = impl_->wheel_frozen[0] && impl_->wheel_frozen[1] &&
+            impl_->wheel_frozen[2] && impl_->wheel_frozen[3];
+        if (ent >= 0.75f || allWheelsFrozen) {
+            bodyInterface.SetLinearVelocity(impl_->chassis_body_id, JPH::Vec3::sZero());
+            bodyInterface.SetAngularVelocity(impl_->chassis_body_id, JPH::Vec3::sZero());
+        } else {
+            const float damp = std::exp(-ent * 28.0f * dt);
+            bodyInterface.SetLinearVelocity(
+                impl_->chassis_body_id,
+                bodyInterface.GetLinearVelocity(impl_->chassis_body_id) * damp
+            );
+            bodyInterface.SetAngularVelocity(
+                impl_->chassis_body_id,
+                bodyInterface.GetAngularVelocity(impl_->chassis_body_id) * damp
+            );
+        }
+        if (impl_->vehicle_constraint) {
+            const auto& wheels = impl_->vehicle_constraint->GetWheels();
+            const bool frontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
+            const float wheelScale = (ent >= 0.75f) ? 0.0f : std::max(0.0f, 1.0f - ent * 0.98f);
+            for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+                if (wi < 2 && frontLocked) {
+                    wheels[wi]->SetSteerAngle(impl_->wheel_locked_steer_rad[wi]);
+                }
+                if (impl_->wheel_frozen[wi]) {
+                    wheels[wi]->SetAngularVelocity(0.0f);
+                    wheels[wi]->SetRotationAngle(impl_->wheel_locked_angle_rad[wi]);
+                } else if (ent > 0.01f && (impl_->wheel_submerged[wi] || ent >= 0.50f)) {
+                    wheels[wi]->SetAngularVelocity(wheels[wi]->GetAngularVelocity() * wheelScale);
+                }
+            }
+            if (frontLocked && impl_->wheel_base_max_steer_rad[0] > 1.0e-4f) {
+                const float avgLockedSteer = 0.5f * (impl_->wheel_locked_steer_rad[0] + impl_->wheel_locked_steer_rad[1]);
+                impl_->current_steering_input = std::clamp(
+                    -avgLockedSteer / impl_->wheel_base_max_steer_rad[0],
+                    -1.0f,
+                    1.0f
+                );
+            }
+        }
     }
 
     if (!impl_->chassis_body_id.IsInvalid() && impl_->has_prev_chassis_vel) {
@@ -1607,6 +2277,13 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     impl_->wheel_own_sinkage_m.fill(0.0f);
     impl_->wheel_sinkage_m.fill(0.0f);
     impl_->wheel_dig_rate_mps.fill(0.0f);
+    impl_->wheel_on_ice.fill(false);
+    impl_->wheel_submerged.fill(false);
+    impl_->wheel_frozen.fill(false);
+    impl_->wheel_locked_steer_rad.fill(0.0f);
+    impl_->wheel_locked_angle_rad.fill(0.0f);
+    impl_->chassis_submerged = false;
+    impl_->ice_entrapment = 0.0f;
     if (impl_->vehicle_constraint) {
         const auto& wheels = impl_->vehicle_constraint->GetWheels();
         for (std::size_t i = 0; i < 4 && i < wheels.size(); ++i) {
@@ -1955,6 +2632,7 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         wt.wheel_sinkage_m = impl_->wheel_sinkage_m[i];
         wt.wheel_dig_rate_mps = impl_->wheel_dig_rate_mps[i];
         wt.has_contact = w->HasContact();
+        wt.frozen_in_ice = impl_->wheel_frozen[i];
         if (wt.has_contact) {
             const JPH::RVec3 cp = w->GetContactPosition();
             const JPH::Vec3 cn = w->GetContactNormal();
@@ -2206,6 +2884,58 @@ const WaterPhysicsConfig& PhysicsWorld::waterPhysicsConfig() const noexcept {
 
 WaterInteractionSample PhysicsWorld::waterInteractionSample() const noexcept {
     return impl_ ? impl_->water_interaction : WaterInteractionSample{};
+}
+
+void PhysicsWorld::setLagoonIceSystem(offroad::world::LagoonIceSystem* iceSystem) noexcept {
+    if (!impl_) {
+        return;
+    }
+    impl_->ice_system = iceSystem;
+    impl_->wheel_on_ice.fill(false);
+    impl_->has_pending_ice_break = false;
+    if (iceSystem && impl_->physics_system && impl_->ice_support_pad_ids[0].IsInvalid()) {
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        for (std::size_t i = 0; i < 5; ++i) {
+            const JPH::Vec3 halfExtents = (i < 4)
+                ? JPH::Vec3(0.55f, 0.05f, 0.55f)
+                : JPH::Vec3(0.90f, 0.05f, 1.80f);
+            auto* box = new JPH::BoxShapeSettings(halfExtents);
+            JPH::BodyCreationSettings bs(
+                box,
+                JPH::RVec3(0.0, -1000.0, 0.0),
+                JPH::Quat::sIdentity(),
+                JPH::EMotionType::Static,
+                Layers::NON_MOVING
+            );
+            bs.mFriction = 0.22f;
+            bs.mRestitution = 0.0f;
+            if (const JPH::Body* b = bodyInterface.CreateBody(bs)) {
+                impl_->ice_support_pad_ids[i] = b->GetID();
+                bodyInterface.AddBody(b->GetID(), JPH::EActivation::DontActivate);
+            }
+        }
+        impl_->physics_system->OptimizeBroadPhase();
+    }
+}
+
+bool PhysicsWorld::isWheelOnIce(std::size_t wheelIndex) const noexcept {
+    if (!impl_ || wheelIndex >= 4) {
+        return false;
+    }
+    return impl_->wheel_on_ice[wheelIndex];
+}
+
+float PhysicsWorld::iceEntrapment() const noexcept {
+    return impl_ ? impl_->ice_entrapment : 0.0f;
+}
+
+bool PhysicsWorld::consumeIceBreakImpulseXZ(std::array<float, 2>& outXZ) noexcept {
+    if (!impl_ || !impl_->has_pending_ice_break) {
+        return false;
+    }
+    outXZ = impl_->pending_ice_break_xz;
+    impl_->has_pending_ice_break = false;
+    return true;
 }
 
 std::array<offroad::world::WheelContactSample, 4> PhysicsWorld::wheelContactSamples() const noexcept {

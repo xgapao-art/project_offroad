@@ -366,7 +366,8 @@ public:
         const MudDrawData* mud = nullptr,
         const SsrSceneCopyData* ssr = nullptr,
         const EnvCubemapPassData* envCubemap = nullptr,
-        const VehicleWetnessUploadData* vehicleWetness = nullptr
+        const VehicleWetnessUploadData* vehicleWetness = nullptr,
+        const VehicleWetnessUploadData* lagoonIce = nullptr
     );
 
     [[nodiscard]]
@@ -406,7 +407,8 @@ public:
         const MudDrawData* mud = nullptr,
         const SsrSceneCopyData* ssr = nullptr,
         const EnvCubemapPassData* envCubemap = nullptr,
-        const VehicleWetnessUploadData* vehicleWetness = nullptr
+        const VehicleWetnessUploadData* vehicleWetness = nullptr,
+        const VehicleWetnessUploadData* lagoonIce = nullptr
     );
 
     [[nodiscard]]

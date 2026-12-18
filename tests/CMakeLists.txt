@@ -660,6 +660,43 @@ add_test(
     COMMAND sand_physics_tests
 )
 
+add_executable(glb_collision_tests
+    glb_collision_test.cpp
+)
+
+target_compile_definitions(glb_collision_tests
+    PRIVATE
+        OFFROAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+target_link_libraries(glb_collision_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_physics
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Physics.GlbCollision"
+    COMMAND glb_collision_tests
+)
+
+add_executable(lagoon_ice_tests
+    lagoon_ice_test.cpp
+)
+
+target_link_libraries(lagoon_ice_tests
+    PRIVATE
+        project_offroad_physics
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.LagoonIce"
+    COMMAND lagoon_ice_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

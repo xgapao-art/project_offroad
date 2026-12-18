@@ -92,7 +92,8 @@ void ExhaustSmokeSystem::emitParticle(
     const std::array<float, 3>& worldDir,
     const std::array<float, 3>& vehicleVel,
     float intensity,
-    bool isBubble
+    bool isBubble,
+    float coldFactor
 ) noexcept {
     const std::size_t idx = acquireSlot();
     const bool wasActive = particles_[idx].active;
@@ -150,8 +151,13 @@ void ExhaustSmokeSystem::emitParticle(
         p.start_size_m = 0.16f + 0.12f * intensity;
         p.end_size_m = 1.05f + 1.05f * intensity + 0.25f * r0;
         p.current_size_m = p.start_size_m;
-        p.darkness = std::clamp(0.24f + 0.74f * intensity, 0.0f, 1.0f);
-        p.initial_alpha = std::clamp(0.16f + 0.66f * intensity, 0.08f, 0.86f);
+        const float baseDarkness = std::clamp(0.24f + 0.74f * intensity, 0.0f, 1.0f);
+        // Cold ambient air produces subtle white condensation vapor at low throttle/idle
+        // without overpowering black diesel soot under heavy load.
+        const float lowLoadMask = 1.0f - 0.75f * intensity;
+        p.darkness = std::clamp(baseDarkness * (1.0f - 0.75f * coldFactor * lowLoadMask), 0.04f, 1.0f);
+        const float coldAlphaBoost = 0.20f * coldFactor * (1.0f - 0.60f * intensity);
+        p.initial_alpha = std::clamp(0.16f + 0.66f * intensity + coldAlphaBoost, 0.08f, 0.86f);
         p.current_alpha = p.initial_alpha;
     }
 
@@ -339,17 +345,25 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
     };
 
     const bool inWaterDomain = input.water_enabled &&
-        spawnWorldPos[0] >= input.water_min_x &&
-        spawnWorldPos[0] <= input.water_min_x + input.water_size_x &&
-        spawnWorldPos[2] >= input.water_min_z &&
-        spawnWorldPos[2] <= input.water_min_z + input.water_size_z;
-    const bool exhaustSubmerged = inWaterDomain && (spawnWorldPos[1] < input.water_level_y);
-    const float effectiveRate = exhaustSubmerged ? (smoothed_rate_ * 1.35f) : smoothed_rate_;
+        outletWorldPos[0] >= input.water_min_x &&
+        outletWorldPos[0] <= input.water_min_x + input.water_size_x &&
+        outletWorldPos[2] >= input.water_min_z &&
+        outletWorldPos[2] <= input.water_min_z + input.water_size_z;
+    const float airTempC = input.wind.has_value()
+        ? sanitizeFinite(input.wind->air_temperature_c, sanitizeFinite(input.air_temperature_c, 10.0f))
+        : sanitizeFinite(input.air_temperature_c, 10.0f);
+    const float coldFactor = std::clamp((10.0f - airTempC) / 20.0f, 0.0f, 1.0f);
+
+    const bool exhaustSubmerged = inWaterDomain &&
+        (outletWorldPos[1] < input.water_level_y || spawnWorldPos[1] < input.water_level_y);
+    float effectiveRate = exhaustSubmerged
+        ? (smoothed_rate_ * 1.35f)
+        : (smoothed_rate_ * (1.0f + 0.45f * coldFactor * (1.0f - 0.60f * emissionIntensity)));
 
     emit_accumulator_ += effectiveRate * dt;
     while (emit_accumulator_ >= 1.0f) {
         emit_accumulator_ -= 1.0f;
-        emitParticle(spawnWorldPos, worldDir, vehVel, emissionIntensity, exhaustSubmerged);
+        emitParticle(spawnWorldPos, worldDir, vehVel, emissionIntensity, exhaustSubmerged, coldFactor);
     }
 }
 

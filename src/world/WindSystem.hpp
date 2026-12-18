@@ -19,6 +19,12 @@ struct WindConfig {
     float plant_recovery_tau_sec = 2.60f;
     /// Surface capillary water ripples travel slower than air flow.
     float water_ripple_speed_scale = 0.20f;
+    float default_air_temperature_c = 10.0f;
+    float min_air_temperature_c = -40.0f;
+    float max_air_temperature_c = 55.0f;
+    float temperature_tap_step_c = 1.0f;
+    float temperature_hold_delay_sec = 0.30f;
+    float temperature_hold_rate_c_per_sec = 3.0f;
 };
 
 struct WindState {
@@ -34,15 +40,18 @@ struct WindState {
     std::array<float, 2> water_ripple_offset_xz{0.0f, 0.0f};
     float turbulence = 0.0f;
     float accumulated_time_sec = 0.0f;
+    float air_temperature_c = 10.0f;
 };
 
-/// Deterministic, frame-rate-independent environmental wind simulator shared by grass and exhaust smoke.
+/// Deterministic, frame-rate-independent environmental wind & atmosphere simulator.
 class WindSystem {
 public:
     explicit WindSystem(WindConfig config = {}) noexcept;
 
     void reset() noexcept;
     void update(float deltaSeconds) noexcept;
+    void setAirTemperatureC(float tempC) noexcept;
+    void updateTemperatureInput(bool plusDown, bool minusDown, float deltaSeconds) noexcept;
 
     [[nodiscard]] const WindState& state() const noexcept;
     [[nodiscard]] const WindConfig& config() const noexcept;
@@ -52,6 +61,9 @@ private:
 
     WindConfig config_{};
     WindState state_{};
+    bool prev_plus_down_ = false;
+    bool prev_minus_down_ = false;
+    float temp_hold_timer_sec_ = 0.0f;
 };
 
 } // namespace offroad::world

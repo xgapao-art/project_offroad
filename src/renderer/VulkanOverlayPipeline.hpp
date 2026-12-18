@@ -82,6 +82,23 @@ void appendVehicleInstrumentHudVertices(
     bool lowRange = false
 ) noexcept;
 
+/// Formats ambient air temperature in Celsius into `outBuf` (e.g. "+10.0 C", "0.0 C", "-5.0 C").
+[[nodiscard]]
+std::string_view formatAmbientTemperatureLabel(
+    float temperatureC,
+    std::span<char> outBuf
+) noexcept;
+
+/// Appends top-right ambient air temperature HUD vertices into `outVertices` at `inOutWriteIndex`.
+/// Uses dark red for > 0 C and blue for <= 0 C.
+void appendAmbientTemperatureHudVertices(
+    float temperatureC,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept;
+
 class VulkanOverlayPipeline {
 public:
     [[nodiscard]]
