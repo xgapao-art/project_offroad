@@ -2,6 +2,8 @@
 
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
+layout(location = 2) in vec4 inTangent;
+layout(location = 3) in vec2 inTexCoord0;
 
 layout(set = 0, binding = 1) uniform SceneUniforms {
     mat4 viewProj;
@@ -21,6 +23,8 @@ layout(location = 1) out vec4 outBaseColor;
 layout(location = 2) out vec4 outShadowCoord;
 layout(location = 3) out vec3 outWorldPos;
 layout(location = 4) out vec3 outLocalPos;
+layout(location = 5) out vec4 outTangent;
+layout(location = 6) out vec2 outTexCoord0;
 
 float evaluateSandFactorVert(vec2 worldXZ) {
     float mx = smoothstep(-23.0, -18.0, worldXZ.x) * (1.0 - smoothstep(18.0, 23.0, worldXZ.x));
@@ -89,4 +93,8 @@ void main() {
     outShadowCoord = scene.lightViewProj * worldPos;
     outWorldPos = worldPos.xyz;
     outLocalPos = inPosition;
+    float tanLenSq = dot(inTangent.xyz, inTangent.xyz);
+    vec3 worldTangent = (tanLenSq > 1.0e-6) ? normalize(mat3(pc.model) * inTangent.xyz) : vec3(0.0);
+    outTangent = vec4(worldTangent, inTangent.w);
+    outTexCoord0 = inTexCoord0;
 }

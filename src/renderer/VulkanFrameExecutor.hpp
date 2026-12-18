@@ -39,6 +39,7 @@ struct StaticMeshDrawCommand {
     VkPipeline pipeline = VK_NULL_HANDLE;
     ShadowPushConstants shadow_push_constants{};
     VkPipeline shadow_pipeline = VK_NULL_HANDLE;
+    VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
     bool skip_cubemap = false;
 };
 
@@ -47,6 +48,7 @@ struct StaticMeshDrawBatch {
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     std::span<const StaticMeshDrawCommand> commands;
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    VkDescriptorSet default_material_descriptor_set = VK_NULL_HANDLE;
 };
 
 struct ShadowPassData {

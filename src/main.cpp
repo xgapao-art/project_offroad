@@ -49,6 +49,7 @@
 #include "world/WindSystem.hpp"
 
 #include <SDL3/SDL.h>
+#include <png.h>
 
 #include <algorithm>
 #include <array>
@@ -302,7 +303,546 @@ struct UploadedPrimitive {
     bool is_terrain = false;
     VehicleLightRole light_role = VehicleLightRole::None;
     std::uint32_t wheel_axis_mode = 0;
+    VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
+    std::uint32_t pbr_flags = 0;
 };
+
+struct MaterialGpuBundle {
+    struct GpuImage2D {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+    };
+
+    VkDevice device = VK_NULL_HANDLE;
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkDescriptorSet default_set = VK_NULL_HANDLE;
+    std::vector<GpuImage2D> images;
+    std::vector<VkDescriptorSet> vehicle_material_sets;
+    std::vector<std::uint32_t> vehicle_material_flags;
+
+    void reset() noexcept {
+        if (device == VK_NULL_HANDLE) {
+            return;
+        }
+        if (sampler != VK_NULL_HANDLE) {
+            vkDestroySampler(device, sampler, nullptr);
+            sampler = VK_NULL_HANDLE;
+        }
+        for (const auto& im : images) {
+            if (im.view != VK_NULL_HANDLE) vkDestroyImageView(device, im.view, nullptr);
+            if (im.image != VK_NULL_HANDLE) vkDestroyImage(device, im.image, nullptr);
+            if (im.memory != VK_NULL_HANDLE) vkFreeMemory(device, im.memory, nullptr);
+        }
+        images.clear();
+        if (pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(device, pool, nullptr);
+            pool = VK_NULL_HANDLE;
+        }
+        if (layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device, layout, nullptr);
+            layout = VK_NULL_HANDLE;
+        }
+        default_set = VK_NULL_HANDLE;
+        vehicle_material_sets.clear();
+        vehicle_material_flags.clear();
+        device = VK_NULL_HANDLE;
+    }
+
+    ~MaterialGpuBundle() { reset(); }
+};
+
+struct PngMemCursor {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    std::size_t offset = 0;
+};
+
+void pngMemReadCallback(png_structp pngPtr, png_bytep dst, png_size_t len) {
+    auto* c = static_cast<PngMemCursor*>(png_get_io_ptr(pngPtr));
+    if (c == nullptr || c->offset + len > c->size) {
+        png_error(pngPtr, "Unexpected EOF in PNG buffer");
+    }
+    std::memcpy(dst, c->data + c->offset, len);
+    c->offset += len;
+}
+
+bool decodePngWithHandles(
+    png_structp pngPtr,
+    png_infop infoPtr,
+    PngMemCursor& cursor,
+    std::uint32_t& outWidth,
+    std::uint32_t& outHeight,
+    std::vector<std::uint8_t>& outRgba,
+    std::string& error
+) {
+    if (setjmp(png_jmpbuf(pngPtr))) {
+        error = "libpng read error while decoding embedded texture.";
+        return false;
+    }
+
+    png_set_read_fn(pngPtr, &cursor, pngMemReadCallback);
+    png_read_info(pngPtr, infoPtr);
+
+    png_uint_32 w = 0;
+    png_uint_32 h = 0;
+    int bitDepth = 0;
+    int colorType = 0;
+    png_get_IHDR(pngPtr, infoPtr, &w, &h, &bitDepth, &colorType, nullptr, nullptr, nullptr);
+    if (w == 0 || h == 0) {
+        error = "Decoded PNG has zero dimensions.";
+        return false;
+    }
+    if (bitDepth == 16) {
+        png_set_strip_16(pngPtr);
+    }
+    if (colorType == PNG_COLOR_TYPE_PALETTE) {
+        png_set_palette_to_rgb(pngPtr);
+    }
+    if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) {
+        png_set_expand_gray_1_2_4_to_8(pngPtr);
+    }
+    if (png_get_valid(pngPtr, infoPtr, PNG_INFO_tRNS)) {
+        png_set_tRNS_to_alpha(pngPtr);
+    }
+    if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_PALETTE) {
+        png_set_filler(pngPtr, 0xFF, PNG_FILLER_AFTER);
+    }
+    if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
+        png_set_gray_to_rgb(pngPtr);
+    }
+    png_read_update_info(pngPtr, infoPtr);
+
+    const std::size_t rowBytes = static_cast<std::size_t>(w) * 4u;
+    outRgba.resize(rowBytes * static_cast<std::size_t>(h));
+    std::vector<png_bytep> rowPtrs(static_cast<std::size_t>(h));
+    for (png_uint_32 y = 0; y < h; ++y) {
+        rowPtrs[y] = outRgba.data() + static_cast<std::size_t>(y) * rowBytes;
+    }
+    png_read_image(pngPtr, rowPtrs.data());
+    outWidth = static_cast<std::uint32_t>(w);
+    outHeight = static_cast<std::uint32_t>(h);
+    return true;
+}
+
+bool decodePngRgba8(
+    std::span<const std::uint8_t> bytes,
+    std::uint32_t& outWidth,
+    std::uint32_t& outHeight,
+    std::vector<std::uint8_t>& outRgba,
+    std::string& error
+) {
+    if (bytes.size() < 8 || png_sig_cmp(bytes.data(), 0, 8) != 0) {
+        error = "Image is not a valid PNG stream.";
+        return false;
+    }
+    png_structp pngPtr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!pngPtr) {
+        error = "png_create_read_struct failed.";
+        return false;
+    }
+    png_infop infoPtr = png_create_info_struct(pngPtr);
+    if (!infoPtr) {
+        png_destroy_read_struct(&pngPtr, nullptr, nullptr);
+        error = "png_create_info_struct failed.";
+        return false;
+    }
+    PngMemCursor cursor{bytes.data(), bytes.size(), 0};
+    const bool ok = decodePngWithHandles(pngPtr, infoPtr, cursor, outWidth, outHeight, outRgba, error);
+    png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
+    return ok;
+}
+
+bool uploadRgbaTexture2D(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    std::uint32_t width,
+    std::uint32_t height,
+    VkFormat format,
+    std::span<const std::uint8_t> rgbaBytes,
+    MaterialGpuBundle& bundle,
+    std::size_t& outImageIdx,
+    std::string& error
+) {
+    const std::uint32_t mipLevels = (width > 1u || height > 1u)
+        ? (static_cast<std::uint32_t>(std::floor(std::log2(static_cast<double>(std::max(width, height))))) + 1u)
+        : 1u;
+    auto stagingRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+        device,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        rgbaBytes
+    );
+    if (stagingRes.status != offroad::renderer::BufferUploadStatus::Succeeded || !stagingRes.buffer) {
+        error = "Staging buffer failed for 2D texture: " + stagingRes.error;
+        return false;
+    }
+
+    MaterialGpuBundle::GpuImage2D img{};
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {width, height, 1u};
+    ici.mipLevels = mipLevels;
+    ici.arrayLayers = 1u;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device.handle(), &ici, nullptr, &img.image) != VK_SUCCESS) {
+        error = "vkCreateImage failed for 2D material texture.";
+        return false;
+    }
+    auto cleanupImg = [&]() {
+        if (img.view != VK_NULL_HANDLE) vkDestroyImageView(device.handle(), img.view, nullptr);
+        if (img.image != VK_NULL_HANDLE) vkDestroyImage(device.handle(), img.image, nullptr);
+        if (img.memory != VK_NULL_HANDLE) vkFreeMemory(device.handle(), img.memory, nullptr);
+    };
+
+    VkMemoryRequirements imr{};
+    vkGetImageMemoryRequirements(device.handle(), img.image, &imr);
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(device.physicalDevice(), &memProps);
+    std::uint32_t memTypeIdx = UINT32_MAX;
+    for (std::uint32_t mi = 0; mi < memProps.memoryTypeCount; ++mi) {
+        if ((imr.memoryTypeBits & (1u << mi)) &&
+            (memProps.memoryTypes[mi].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            memTypeIdx = mi;
+            break;
+        }
+    }
+    if (memTypeIdx == UINT32_MAX) {
+        cleanupImg();
+        error = "No device-local memory type for 2D material texture.";
+        return false;
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, imr.size, memTypeIdx};
+    if (vkAllocateMemory(device.handle(), &mai, nullptr, &img.memory) != VK_SUCCESS ||
+        vkBindImageMemory(device.handle(), img.image, img.memory, 0) != VK_SUCCESS) {
+        cleanupImg();
+        error = "vkAllocateMemory/vkBindImageMemory failed for 2D material texture.";
+        return false;
+    }
+
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = img.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = format;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1};
+    if (vkCreateImageView(device.handle(), &ivci, nullptr, &img.view) != VK_SUCCESS) {
+        cleanupImg();
+        error = "vkCreateImageView failed for 2D material texture.";
+        return false;
+    }
+
+    VkCommandBufferAllocateInfo cbAi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, commandPool.handle(), VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device.handle(), &cbAi, &cmd) != VK_SUCCESS) {
+        cleanupImg();
+        error = "vkAllocateCommandBuffers failed for 2D material texture.";
+        return false;
+    }
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    bool ok = (vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+    if (ok) {
+        VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            img.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1}};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &toDst);
+
+        VkBufferImageCopy copyReg{};
+        copyReg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copyReg.imageExtent = {width, height, 1u};
+        vkCmdCopyBufferToImage(cmd, stagingRes.buffer->handle(), img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyReg);
+
+        std::int32_t mipW = static_cast<std::int32_t>(width);
+        std::int32_t mipH = static_cast<std::int32_t>(height);
+        for (std::uint32_t m = 1; m < mipLevels; ++m) {
+            VkImageMemoryBarrier prevToSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                img.image, {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1, 0, 1}};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &prevToSrc);
+
+            const std::int32_t nextW = std::max(1, mipW / 2);
+            const std::int32_t nextH = std::max(1, mipH / 2);
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 0, 1};
+            blit.srcOffsets[1] = {mipW, mipH, 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+            blit.dstOffsets[1] = {nextW, nextH, 1};
+            vkCmdBlitImage(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+            VkImageMemoryBarrier prevToRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                img.image, {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1, 0, 1}};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &prevToRead);
+            mipW = nextW;
+            mipH = nextH;
+        }
+        VkImageMemoryBarrier lastToRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            img.image, {VK_IMAGE_ASPECT_COLOR_BIT, mipLevels - 1u, 1, 0, 1}};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &lastToRead);
+        ok = (vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    }
+    if (ok) {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+        ok = (vkQueueSubmit(device.graphicsQueue(), 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) &&
+             (vkQueueWaitIdle(device.graphicsQueue()) == VK_SUCCESS);
+    }
+    vkFreeCommandBuffers(device.handle(), commandPool.handle(), 1, &cmd);
+    if (!ok) {
+        cleanupImg();
+        error = "GPU upload/blit failed for 2D material texture.";
+        return false;
+    }
+    outImageIdx = bundle.images.size();
+    bundle.images.push_back(img);
+    return true;
+}
+
+std::uint32_t packPbrFlags(
+    float roughnessFactor,
+    float metallicFactor,
+    bool hasBaseTex,
+    bool hasMrTex,
+    bool hasNormTex
+) noexcept {
+    const std::uint32_t rByte = static_cast<std::uint32_t>(std::lround(std::clamp(roughnessFactor, 0.0f, 1.0f) * 255.0f)) & 0xFFu;
+    const std::uint32_t mByte = static_cast<std::uint32_t>(std::lround(std::clamp(metallicFactor, 0.0f, 1.0f) * 255.0f)) & 0xFFu;
+    return 0x20u
+        | (hasBaseTex ? 0x4u : 0u)
+        | (hasMrTex ? 0x8u : 0u)
+        | (hasNormTex ? 0x10u : 0u)
+        | (rByte << 8u)
+        | (mByte << 16u);
+}
+
+bool initMaterialDescriptorLayoutAndDefaults(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    std::uint32_t maxMaterialSets,
+    MaterialGpuBundle& bundle,
+    std::string& error
+) {
+    bundle.device = device.handle();
+    std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
+    for (std::uint32_t b = 0; b < 3u; ++b) {
+        bindings[b].binding = b;
+        bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[b].descriptorCount = 1;
+        bindings[b].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dslInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+        static_cast<std::uint32_t>(bindings.size()), bindings.data()
+    };
+    if (vkCreateDescriptorSetLayout(bundle.device, &dslInfo, nullptr, &bundle.layout) != VK_SUCCESS) {
+        error = "vkCreateDescriptorSetLayout failed for PBR material textures.";
+        return false;
+    }
+
+    const std::uint32_t totalSets = std::max<std::uint32_t>(maxMaterialSets + 1u, 32u);
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalSets * 3u};
+    VkDescriptorPoolCreateInfo poolInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
+        totalSets, 1u, &poolSize
+    };
+    if (vkCreateDescriptorPool(bundle.device, &poolInfo, nullptr, &bundle.pool) != VK_SUCCESS) {
+        error = "vkCreateDescriptorPool failed for PBR material textures.";
+        return false;
+    }
+
+    VkSamplerCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = VK_FILTER_LINEAR;
+    sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.maxLod = 12.0f;
+    if (vkCreateSampler(bundle.device, &sci, nullptr, &bundle.sampler) != VK_SUCCESS) {
+        error = "vkCreateSampler failed for PBR material textures.";
+        return false;
+    }
+
+    const std::array<std::uint8_t, 4> whitePx{255u, 255u, 255u, 255u};
+    const std::array<std::uint8_t, 4> flatNormPx{128u, 128u, 255u, 255u};
+    std::size_t whiteIdx = 0;
+    std::size_t normIdx = 0;
+    if (!uploadRgbaTexture2D(device, commandPool, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM, whitePx, bundle, whiteIdx, error) ||
+        !uploadRgbaTexture2D(device, commandPool, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM, flatNormPx, bundle, normIdx, error)) {
+        return false;
+    }
+
+    VkDescriptorSetAllocateInfo allocInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+        bundle.pool, 1u, &bundle.layout
+    };
+    if (vkAllocateDescriptorSets(bundle.device, &allocInfo, &bundle.default_set) != VK_SUCCESS) {
+        error = "vkAllocateDescriptorSets failed for default PBR material set.";
+        return false;
+    }
+    const std::array<VkDescriptorImageInfo, 3> defImgs{{
+        {bundle.sampler, bundle.images[whiteIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {bundle.sampler, bundle.images[whiteIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {bundle.sampler, bundle.images[normIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+    }};
+    std::array<VkWriteDescriptorSet, 3> writes{};
+    for (std::uint32_t b = 0; b < 3u; ++b) {
+        writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[b].dstSet = bundle.default_set;
+        writes[b].dstBinding = b;
+        writes[b].descriptorCount = 1u;
+        writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[b].pImageInfo = &defImgs[b];
+    }
+    vkUpdateDescriptorSets(bundle.device, 3u, writes.data(), 0, nullptr);
+    return true;
+}
+
+bool uploadVehicleMaterialSets(
+    offroad::renderer::VulkanDevice& device,
+    offroad::renderer::VulkanCommandPool& commandPool,
+    const offroad::assets::Asset& asset,
+    MaterialGpuBundle& bundle,
+    std::string& error
+) {
+    bundle.vehicle_material_sets.clear();
+    bundle.vehicle_material_flags.clear();
+    if (asset.materials.empty()) {
+        return true;
+    }
+
+    std::map<std::pair<std::size_t, bool>, std::size_t> uploadedImageCache;
+    auto resolveTextureView = [&](const std::optional<offroad::assets::TextureBinding>& binding,
+                                  bool srgb,
+                                  VkImageView fallbackView,
+                                  bool& outHasTex) -> VkImageView {
+        outHasTex = false;
+        if (!binding.has_value() || binding->texture_index >= asset.textures.size()) {
+            return fallbackView;
+        }
+        const auto& texRef = asset.textures[binding->texture_index];
+        if (!texRef.image_index.has_value() || *texRef.image_index >= asset.images.size()) {
+            return fallbackView;
+        }
+        const std::size_t imgIdx = *texRef.image_index;
+        const auto key = std::make_pair(imgIdx, srgb);
+        if (const auto it = uploadedImageCache.find(key); it != uploadedImageCache.end()) {
+            outHasTex = true;
+            return bundle.images[it->second].view;
+        }
+        const auto& srcImg = asset.images[imgIdx];
+        if (srcImg.encoded_bytes.empty()) {
+            return fallbackView;
+        }
+        std::uint32_t w = 0;
+        std::uint32_t h = 0;
+        std::vector<std::uint8_t> rgba;
+        std::string decErr;
+        if (!decodePngRgba8(srcImg.encoded_bytes, w, h, rgba, decErr)) {
+            std::cerr << "Warning: failed to decode embedded texture '" << srcImg.name << "': " << decErr << '\n';
+            return fallbackView;
+        }
+        std::size_t gpuIdx = 0;
+        if (!uploadRgbaTexture2D(
+                device,
+                commandPool,
+                w,
+                h,
+                srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+                rgba,
+                bundle,
+                gpuIdx,
+                error)) {
+            return VK_NULL_HANDLE;
+        }
+        uploadedImageCache.emplace(key, gpuIdx);
+        outHasTex = true;
+        return bundle.images[gpuIdx].view;
+    };
+
+    const VkImageView whiteView = bundle.images[0].view;
+    const VkImageView flatNormView = bundle.images[1].view;
+    bundle.vehicle_material_sets.resize(asset.materials.size(), VK_NULL_HANDLE);
+    bundle.vehicle_material_flags.resize(asset.materials.size(), 0u);
+
+    std::vector<VkDescriptorSetLayout> allocLayouts(asset.materials.size(), bundle.layout);
+    VkDescriptorSetAllocateInfo allocInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+        bundle.pool,
+        static_cast<std::uint32_t>(asset.materials.size()),
+        allocLayouts.data()
+    };
+    if (vkAllocateDescriptorSets(bundle.device, &allocInfo, bundle.vehicle_material_sets.data()) != VK_SUCCESS) {
+        error = "vkAllocateDescriptorSets failed for vehicle PBR materials.";
+        return false;
+    }
+
+    for (std::size_t mi = 0; mi < asset.materials.size(); ++mi) {
+        const auto& mat = asset.materials[mi];
+        bool hasBase = false;
+        bool hasMr = false;
+        bool hasNorm = false;
+        const VkImageView baseView = resolveTextureView(mat.base_color_texture, true, whiteView, hasBase);
+        if (baseView == VK_NULL_HANDLE) return false;
+        const VkImageView mrView = resolveTextureView(mat.metallic_roughness_texture, false, whiteView, hasMr);
+        if (mrView == VK_NULL_HANDLE) return false;
+        const VkImageView normView = resolveTextureView(mat.normal_texture, false, flatNormView, hasNorm);
+        if (normView == VK_NULL_HANDLE) return false;
+
+        bundle.vehicle_material_flags[mi] = packPbrFlags(
+            mat.roughness_factor,
+            mat.metallic_factor,
+            hasBase,
+            hasMr,
+            hasNorm
+        );
+
+        std::cout << "  PBR mat[" << mi << "] '" << mat.name << "': "
+                  << "base=" << (hasBase ? "embedded" : "fallback")
+                  << " mr=" << (hasMr ? "embedded" : "fallback")
+                  << " norm=" << (hasNorm ? "embedded" : "fallback")
+                  << " flags=0x" << std::hex << bundle.vehicle_material_flags[mi] << std::dec << '\n';
+
+        const std::array<VkDescriptorImageInfo, 3> imgs{{
+            {bundle.sampler, baseView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {bundle.sampler, mrView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {bundle.sampler, normView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+        }};
+        std::array<VkWriteDescriptorSet, 3> writes{};
+        for (std::uint32_t b = 0; b < 3u; ++b) {
+            writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[b].dstSet = bundle.vehicle_material_sets[mi];
+            writes[b].dstBinding = b;
+            writes[b].descriptorCount = 1u;
+            writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[b].pImageInfo = &imgs[b];
+        }
+        vkUpdateDescriptorSets(bundle.device, 3u, writes.data(), 0, nullptr);
+    }
+    return true;
+}
 
 std::string formatMemoryPropertyFlags(VkMemoryPropertyFlags flags) {
     std::string out;
@@ -794,12 +1334,15 @@ struct PendingVehiclePrimitive {
     bool double_sided = false;
     VehicleLightRole light_role = VehicleLightRole::None;
     std::uint32_t wheel_axis_mode = 0;
+    VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
+    std::uint32_t pbr_flags = 0;
 };
 
 void collectVehiclePrimitivesRecursive(
     const offroad::vehicle::VehicleHierarchy& vehicle,
     std::size_t nodeIndex,
-    std::vector<PendingVehiclePrimitive>& outPending
+    std::vector<PendingVehiclePrimitive>& outPending,
+    const MaterialGpuBundle* materialBundle = nullptr
 ) {
     const auto& asset = vehicle.asset();
     if (nodeIndex >= asset.nodes.size()) {
@@ -822,10 +1365,15 @@ void collectVehiclePrimitivesRecursive(
             item.model_matrix = vehicle.nodeWorldMatrix(nodeIndex);
             item.node_index = nodeIndex;
             if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
-                const auto& mat = asset.materials[*primitive.material_index];
+                const std::size_t matIdx = *primitive.material_index;
+                const auto& mat = asset.materials[matIdx];
                 std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
                 item.double_sided = mat.double_sided;
                 item.light_role = classifyVehicleLightMaterial(mat.name);
+                if (materialBundle != nullptr && matIdx < materialBundle->vehicle_material_sets.size()) {
+                    item.material_descriptor_set = materialBundle->vehicle_material_sets[matIdx];
+                    item.pbr_flags = materialBundle->vehicle_material_flags[matIdx];
+                }
             }
             if (item.light_role == VehicleLightRole::TireRubber || item.light_role == VehicleLightRole::ChromeRim) {
                 item.wheel_axis_mode = wheelAxisMode;
@@ -834,7 +1382,7 @@ void collectVehiclePrimitivesRecursive(
         }
     }
     for (std::size_t childIdx : node.children) {
-        collectVehiclePrimitivesRecursive(vehicle, childIdx, outPending);
+        collectVehiclePrimitivesRecursive(vehicle, childIdx, outPending, materialBundle);
     }
 }
 
@@ -845,17 +1393,18 @@ bool uploadVehicleBatchedToGpu(
     std::vector<UploadedPrimitive>& outPrimitives,
     std::size_t& outUploadedCount,
     std::string& error,
-    bool allowReadback
+    bool allowReadback,
+    const MaterialGpuBundle* materialBundle = nullptr
 ) {
     outUploadedCount = 0;
     std::vector<PendingVehiclePrimitive> pending;
     const auto& asset = vehicle.asset();
     if (!asset.root_nodes.empty()) {
         for (std::size_t rootIdx : asset.root_nodes) {
-            collectVehiclePrimitivesRecursive(vehicle, rootIdx, pending);
+            collectVehiclePrimitivesRecursive(vehicle, rootIdx, pending, materialBundle);
         }
     } else if (!asset.nodes.empty()) {
-        collectVehiclePrimitivesRecursive(vehicle, 0, pending);
+        collectVehiclePrimitivesRecursive(vehicle, 0, pending, materialBundle);
     }
     if (pending.empty()) {
         error = "Vehicle asset contains no renderable triangle primitives.";
@@ -912,7 +1461,9 @@ bool uploadVehicleBatchedToGpu(
             fnv1a64(iBytes),
             false,
             item.light_role,
-            item.wheel_axis_mode
+            item.wheel_axis_mode,
+            item.material_descriptor_set,
+            item.pbr_flags
         });
     }
     outUploadedCount = pending.size();
@@ -927,7 +1478,8 @@ bool uploadVehicleToGpu(
     std::size_t& outUploadedCount,
     std::string& error,
     bool hostVisibleDirect,
-    bool allowReadback
+    bool allowReadback,
+    const MaterialGpuBundle* materialBundle = nullptr
 ) {
     if (!hostVisibleDirect) {
         return uploadVehicleBatchedToGpu(
@@ -937,7 +1489,8 @@ bool uploadVehicleToGpu(
             outPrimitives,
             outUploadedCount,
             error,
-            allowReadback
+            allowReadback,
+            materialBundle
         );
     }
 
@@ -1656,6 +2209,7 @@ int main(int argc, char** argv) {
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::vector<UploadedPrimitive> dirtClodPrimitives;
     std::vector<UploadedPrimitive> iceSlabPrimitives;
+    MaterialGpuBundle materialBundle;
     std::optional<offroad::vehicle::VehicleHierarchy> vehicle;
     std::optional<offroad::physics::PhysicsWorld> physicsWorld;
     std::optional<offroad::audio::AudioSystem> audioSystem;
@@ -2601,11 +3155,20 @@ int main(int argc, char** argv) {
             }
         }
 
+        {
+            std::string matInitErr;
+            if (!initMaterialDescriptorLayoutAndDefaults(*logicalDevice, *commandPool, 64u, materialBundle, matInitErr)) {
+                std::cerr << "Error initializing PBR material descriptors: " << matInitErr << '\n';
+                return 1;
+            }
+        }
+
         offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
         pipelineConfig.color_format = swapchain->imageFormat();
         pipelineConfig.depth_format = depthImage->format();
         pipelineConfig.enable_depth_test = true;
         pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
+        pipelineConfig.material_descriptor_set_layout = materialBundle.layout;
 
         std::string pipelineError;
         meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
@@ -3521,6 +4084,14 @@ int main(int argc, char** argv) {
             }
         }
 
+        {
+            std::string matUploadErr;
+            if (!uploadVehicleMaterialSets(*logicalDevice, *commandPool, vehicle->asset(), materialBundle, matUploadErr)) {
+                std::cerr << "Error uploading vehicle PBR textures: " << matUploadErr << '\n';
+                return 1;
+            }
+        }
+
         std::size_t vehiclePrimitiveCount = 0;
         std::string vehicleUploadError;
         const std::size_t vehicleFirstPrimIdx = uploadedPrimitives.size();
@@ -3532,7 +4103,8 @@ int main(int argc, char** argv) {
                 vehiclePrimitiveCount,
                 vehicleUploadError,
                 cli.vehicle_host_visible,
-                cli.verify_buffer_readback)) {
+                cli.verify_buffer_readback,
+                &materialBundle)) {
             std::cerr << "Error uploading vehicle asset '" << vehicleAssetPath << "': "
                       << vehicleUploadError << '\n';
             return 1;
@@ -3760,6 +4332,7 @@ int main(int argc, char** argv) {
             pipelineConfig.depth_format = depthImage->format();
             pipelineConfig.enable_depth_test = true;
             pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
+            pipelineConfig.material_descriptor_set_layout = materialBundle.layout;
 
             std::string pipelineError;
             meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
@@ -5312,8 +5885,9 @@ int main(int argc, char** argv) {
                 ((prim.light_role == VehicleLightRole::Glass) ? 2u :
                 ((prim.light_role == VehicleLightRole::ChromeRim) ? 3u :
                 ((prim.light_role == VehicleLightRole::TireRubber) ? 4u : 0u)));
-            cmd.push_constants.flags[3] = prim.wheel_axis_mode;
+            cmd.push_constants.flags[3] = prim.wheel_axis_mode | prim.pbr_flags;
             cmd.push_constants.emissive_color[3] = prim.vehicle_node_index.has_value() ? 1.0f : 0.0f;
+            cmd.material_descriptor_set = prim.material_descriptor_set;
             std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
             cmd.shadow_pipeline = prim.double_sided
                 ? doubleSidedShadowPipeline->handle()
@@ -5514,14 +6088,16 @@ int main(int argc, char** argv) {
             meshPipeline->handle(),
             meshPipeline->layout(),
             drawCommands,
-            sceneDescriptorSets[frameIdx]
+            sceneDescriptorSets[frameIdx],
+            materialBundle.default_set
         };
 
         const offroad::renderer::StaticMeshDrawBatch vehicleDrawBatch{
             meshPipeline->handle(),
             meshPipeline->layout(),
             vehicleDrawCommands,
-            sceneDescriptorSets[frameIdx]
+            sceneDescriptorSets[frameIdx],
+            materialBundle.default_set
         };
 
         const offroad::renderer::SsrSceneCopyData ssrCopyData{

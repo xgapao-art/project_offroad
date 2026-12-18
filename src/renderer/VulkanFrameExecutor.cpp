@@ -812,6 +812,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                     nullptr
                 );
                 const VkDeviceSize zeroOffset = 0;
+                VkDescriptorSet boundCubeMatSet = VK_NULL_HANDLE;
                 for (const auto& draw : drawBatch->commands) {
                     if (draw.skip_cubemap ||
                         draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
@@ -826,6 +827,23 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                     if (targetCubePipeline != boundCubePipeline) {
                         ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetCubePipeline);
                         boundCubePipeline = targetCubePipeline;
+                    }
+                    const VkDescriptorSet targetMatSet =
+                        (draw.material_descriptor_set != VK_NULL_HANDLE)
+                            ? draw.material_descriptor_set
+                            : drawBatch->default_material_descriptor_set;
+                    if (targetMatSet != VK_NULL_HANDLE && targetMatSet != boundCubeMatSet) {
+                        ops_.cmd_bind_descriptor_sets(
+                            cmd,
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            drawBatch->pipeline_layout,
+                            1,
+                            1,
+                            &targetMatSet,
+                            0,
+                            nullptr
+                        );
+                        boundCubeMatSet = targetMatSet;
                     }
                     ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
                     ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -1155,6 +1173,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
 
         const VkDeviceSize zeroOffset = 0;
+        VkDescriptorSet boundMatSet = VK_NULL_HANDLE;
         for (const auto& draw : drawBatch->commands) {
             if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
                 draw.index_count == 0) {
@@ -1165,6 +1184,23 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             if (targetPipeline != boundPipeline) {
                 ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
                 boundPipeline = targetPipeline;
+            }
+            const VkDescriptorSet targetMatSet =
+                (draw.material_descriptor_set != VK_NULL_HANDLE)
+                    ? draw.material_descriptor_set
+                    : drawBatch->default_material_descriptor_set;
+            if (targetMatSet != VK_NULL_HANDLE && targetMatSet != boundMatSet) {
+                ops_.cmd_bind_descriptor_sets(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    drawBatch->pipeline_layout,
+                    1,
+                    1,
+                    &targetMatSet,
+                    0,
+                    nullptr
+                );
+                boundMatSet = targetMatSet;
             }
             ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
             ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -1377,6 +1413,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
 
         const VkDeviceSize zeroOffset = 0;
+        VkDescriptorSet boundVehMatSet = VK_NULL_HANDLE;
         for (const auto& draw : vehBatch->commands) {
             if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
                 draw.index_count == 0) {
@@ -1387,6 +1424,23 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             if (targetPipeline != boundVehPipeline) {
                 ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
                 boundVehPipeline = targetPipeline;
+            }
+            const VkDescriptorSet targetMatSet =
+                (draw.material_descriptor_set != VK_NULL_HANDLE)
+                    ? draw.material_descriptor_set
+                    : vehBatch->default_material_descriptor_set;
+            if (targetMatSet != VK_NULL_HANDLE && targetMatSet != boundVehMatSet) {
+                ops_.cmd_bind_descriptor_sets(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    vehBatch->pipeline_layout,
+                    1,
+                    1,
+                    &targetMatSet,
+                    0,
+                    nullptr
+                );
+                boundVehMatSet = targetMatSet;
             }
             ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
             ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);

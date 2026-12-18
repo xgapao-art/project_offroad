@@ -21,6 +21,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(SDL3 REQUIRED CONFIG)
 find_package(Vulkan REQUIRED)
+find_package(PNG REQUIRED)
 find_package(nlohmann_json 3.11 REQUIRED)
 find_program(GLSLC_EXECUTABLE glslc REQUIRED)
 
@@ -286,6 +287,7 @@ target_link_libraries(project_offroad_platform
     PRIVATE
         project_offroad_warnings
         SDL3::SDL3
+        PNG::PNG
 )
 
 add_library(project_offroad_renderer STATIC
@@ -362,6 +364,7 @@ target_link_libraries(project_offroad_renderer
     PRIVATE
         project_offroad_warnings
         SDL3::SDL3
+        PNG::PNG
 )
 
 add_executable(project_offroad
@@ -390,6 +393,7 @@ target_link_libraries(project_offroad
         project_offroad_world
         project_offroad_warnings
         SDL3::SDL3
+        PNG::PNG
 )
 
 target_precompile_headers(project_offroad
@@ -459,9 +463,18 @@ add_custom_target(project_offroad_shaders ALL
 )
 add_dependencies(project_offroad project_offroad_shaders)
 
+set(PROJECT_OFFROAD_STAGED_ASSETS
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/default_settings.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/tree_conifer_lowpoly.glb"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/defender90_prototype01.glb"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/diesel_candidate03_loop_81p5-87s.wav"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_01_idle_0-6s.wav"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_acceleration_candidate_09-16s.wav"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/diesel_sustained_load_loop.wav"
+)
+set(PROJECT_OFFROAD_STAGE_STAMP "${CMAKE_CURRENT_BINARY_DIR}/.staged_assets.stamp")
 add_custom_command(
-    TARGET project_offroad
-    POST_BUILD
+    OUTPUT "${PROJECT_OFFROAD_STAGE_STAMP}"
     COMMAND ${CMAKE_COMMAND} -E make_directory
         "$<TARGET_FILE_DIR:project_offroad>/config"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -496,8 +509,14 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/diesel_sustained_load_loop.wav"
         "$<TARGET_FILE_DIR:project_offroad>/assets/audio/diesel_sustained_load_loop.wav"
+    COMMAND ${CMAKE_COMMAND} -E touch "${PROJECT_OFFROAD_STAGE_STAMP}"
+    DEPENDS ${PROJECT_OFFROAD_STAGED_ASSETS} ${PROJECT_OFFROAD_SHADER_OUTPUTS}
     COMMENT "Staging default configuration, shaders, and assets alongside executable"
 )
+add_custom_target(project_offroad_stage_assets ALL
+    DEPENDS "${PROJECT_OFFROAD_STAGE_STAMP}"
+)
+add_dependencies(project_offroad project_offroad_stage_assets)
 
 include(CTest)
 if(BUILD_TESTING)

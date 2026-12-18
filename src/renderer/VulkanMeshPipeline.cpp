@@ -137,11 +137,15 @@ std::optional<VulkanMeshPipeline> VulkanMeshPipeline::create(
     pushRange.offset = 0;
     pushRange.size = sizeof(StaticMeshPushConstants);
 
+    std::array<VkDescriptorSetLayout, 2> setLayouts{
+        config.descriptor_set_layout,
+        config.material_descriptor_set_layout
+    };
     VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     if (config.descriptor_set_layout != VK_NULL_HANDLE) {
-        layoutInfo.setLayoutCount = 1;
-        layoutInfo.pSetLayouts = &config.descriptor_set_layout;
+        layoutInfo.setLayoutCount = (config.material_descriptor_set_layout != VK_NULL_HANDLE) ? 2u : 1u;
+        layoutInfo.pSetLayouts = setLayouts.data();
     }
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pushRange;
@@ -172,7 +176,7 @@ std::optional<VulkanMeshPipeline> VulkanMeshPipeline::create(
     binding.stride = config.vertex_layout.stride;
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-    std::array<VkVertexInputAttributeDescription, 2> attributes{};
+    std::array<VkVertexInputAttributeDescription, 4> attributes{};
     attributes[0].location = 0;
     attributes[0].binding = 0;
     attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
@@ -182,6 +186,16 @@ std::optional<VulkanMeshPipeline> VulkanMeshPipeline::create(
     attributes[1].binding = 0;
     attributes[1].format = VK_FORMAT_R32G32B32_SFLOAT;
     attributes[1].offset = config.vertex_layout.normal_offset;
+
+    attributes[2].location = 2;
+    attributes[2].binding = 0;
+    attributes[2].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    attributes[2].offset = config.vertex_layout.tangent_offset;
+
+    attributes[3].location = 3;
+    attributes[3].binding = 0;
+    attributes[3].format = VK_FORMAT_R32G32_SFLOAT;
+    attributes[3].offset = config.vertex_layout.texcoord0_offset;
 
     VkPipelineVertexInputStateCreateInfo vertexInput{};
     vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;

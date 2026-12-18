@@ -14,6 +14,8 @@ struct StaticMeshVertexLayout {
     std::uint32_t stride = 64; // Matches offroad::assets::AssetVertex
     std::uint32_t position_offset = 0;
     std::uint32_t normal_offset = 12;
+    std::uint32_t tangent_offset = 24;
+    std::uint32_t texcoord0_offset = 40;
 };
 
 struct SceneUniforms {
@@ -52,6 +54,7 @@ struct StaticMeshPipelineConfig {
     bool enable_depth_test = true;
     VkCullModeFlags cull_mode = VK_CULL_MODE_BACK_BIT;
     VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout material_descriptor_set_layout = VK_NULL_HANDLE;
 };
 
 struct MeshPipelineOps {

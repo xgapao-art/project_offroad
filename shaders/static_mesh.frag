@@ -5,6 +5,8 @@ layout(location = 1) in vec4 inBaseColor;
 layout(location = 2) in vec4 inShadowCoord;
 layout(location = 3) in vec3 inWorldPos;
 layout(location = 4) in vec3 inLocalPos;
+layout(location = 5) in vec4 inTangent;
+layout(location = 6) in vec2 inTexCoord0;
 
 layout(set = 0, binding = 0) uniform sampler2DShadow shadowMap;
 layout(set = 0, binding = 1) uniform SceneUniforms {
@@ -29,6 +31,9 @@ layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
 layout(set = 0, binding = 6) uniform sampler2D sceneDepthSampler;
 layout(set = 0, binding = 7) uniform samplerCube envCubemapSampler;
 layout(set = 0, binding = 8) uniform sampler3D vehicleWetnessSampler;
+layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
+layout(set = 1, binding = 1) uniform sampler2D metallicRoughnessMap;
+layout(set = 1, binding = 2) uniform sampler2D normalMap;
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
@@ -488,7 +493,17 @@ void main() {
     float slopeFactor = 1.0 - 0.18 * slope;
     float shadow = (geomNdotL > 0.0) ? computeShadowFactor(inShadowCoord, geomNormal, lightDir) : 1.0;
 
+    uint wheelAxisMode = pc.flags.w & 0x3u;
+    bool hasBaseTex = (pc.flags.w & 0x4u) != 0u;
+    bool hasMrTex = (pc.flags.w & 0x8u) != 0u;
+    bool hasNormTex = (pc.flags.w & 0x10u) != 0u;
+    bool hasPbrFactors = (pc.flags.w & 0x20u) != 0u;
+    float pbrRoughness = hasPbrFactors ? (float((pc.flags.w >> 8u) & 0xFFu) / 255.0) : 0.45;
+    float pbrMetallic = hasPbrFactors ? (float((pc.flags.w >> 16u) & 0xFFu) / 255.0) : 0.0;
+
     vec3 baseAlbedo = inBaseColor.rgb;
+    vec3 shadingNormal = geomNormal;
+
     if (pc.flags.z == 2u) {
         // Deep dark smoked automotive privacy glass tint
         baseAlbedo = vec3(0.02, 0.03, 0.035);
@@ -497,8 +512,40 @@ void main() {
         float clodGrain = fbm3D(inLocalPos * 5.5 + inBaseColor.rgb * 19.0);
         float clodSpeck = noise3D(inLocalPos * 16.0);
         baseAlbedo *= mix(0.76, 1.20, clodGrain * 0.75 + clodSpeck * 0.25);
+    } else {
+        if (hasBaseTex && pc.flags.z != 3u) {
+            baseAlbedo *= texture(baseColorMap, inTexCoord0).rgb;
+        }
+        if (hasMrTex) {
+            vec2 mrSample = texture(metallicRoughnessMap, inTexCoord0).bg;
+            pbrMetallic = clamp(pbrMetallic * mrSample.x, 0.0, 1.0);
+            pbrRoughness = clamp(pbrRoughness * mrSample.y, 0.04, 1.0);
+        }
+        if (hasNormTex) {
+            vec3 nTex = texture(normalMap, inTexCoord0).xyz * 2.0 - 1.0;
+            vec3 T;
+            vec3 B;
+            if (dot(inTangent.xyz, inTangent.xyz) > 1.0e-4) {
+                T = normalize(inTangent.xyz - geomNormal * dot(geomNormal, inTangent.xyz));
+                B = cross(geomNormal, T) * ((inTangent.w < 0.0) ? -1.0 : 1.0);
+            } else {
+                vec3 dp1 = dFdx(inWorldPos);
+                vec3 dp2 = dFdy(inWorldPos);
+                vec2 duv1 = dFdx(inTexCoord0);
+                vec2 duv2 = dFdy(inTexCoord0);
+                vec3 dp2perp = cross(dp2, geomNormal);
+                vec3 dp1perp = cross(geomNormal, dp1);
+                vec3 rawT = dp2perp * duv1.x + dp1perp * duv2.x;
+                vec3 rawB = dp2perp * duv1.y + dp1perp * duv2.y;
+                float invMax = inversesqrt(max(dot(rawT, rawT), dot(rawB, rawB)));
+                T = rawT * invMax;
+                B = rawB * invMax;
+            }
+            if (all(equal(T, T)) && all(equal(B, B)) && dot(T, T) > 1.0e-4 && dot(B, B) > 1.0e-4) {
+                shadingNormal = normalize(T * nTex.x + B * nTex.y + geomNormal * max(nTex.z, 0.05));
+            }
+        }
     }
-    vec3 shadingNormal = geomNormal;
     if (pc.flags.y != 0u) {
         evaluateProceduralTerrainMaterial(inWorldPos.xz, geomNormal, baseAlbedo, shadingNormal);
     }
@@ -508,14 +555,14 @@ void main() {
     bool isWheelDarkIron = false;
     float rimRustMask = 0.0;
     float rimBoltMask = 0.0;
-    float tireRoughness = 0.88;
+    float tireRoughness = hasMrTex ? pbrRoughness : 0.88;
     if (pc.flags.z == 3u || pc.flags.z == 4u) {
         vec2 wPlane = inLocalPos.yz;
         float wAxial = inLocalPos.x;
         vec3 tanLocal = vec3(0.0, -inLocalPos.z, inLocalPos.y);
-        if (pc.flags.w == 1u) {
+        if (wheelAxisMode == 1u) {
             wAxial = -inLocalPos.x;
-        } else if (pc.flags.w == 2u) {
+        } else if (wheelAxisMode == 2u) {
             wPlane = inLocalPos.xy;
             wAxial = inLocalPos.z;
             tanLocal = vec3(-inLocalPos.y, inLocalPos.x, 0.0);
@@ -558,7 +605,7 @@ void main() {
                         baseAlbedo = vec3(0.045, 0.045, 0.055) * mix(0.45, 1.0, innerShadow);
                     } else if (dHole < holeR + 0.0055) {
                         vec2 dir2 = toHole / max(dHole, 1.0e-5);
-                        vec3 bumpLocal = (pc.flags.w == 2u)
+                        vec3 bumpLocal = (wheelAxisMode == 2u)
                             ? vec3(-dir2.x, -dir2.y, 0.0)
                             : vec3(0.0, -dir2.x, -dir2.y);
                         shadingNormal = normalize(shadingNormal + normalize(mat3(pc.model) * bumpLocal) * 0.65);
@@ -579,7 +626,7 @@ void main() {
                             isLugNut = true;
                             rimBoltMask = 1.0;
                             vec2 dirL = toLug / max(dLug, 1.0e-5);
-                            vec3 bumpL = (pc.flags.w == 2u)
+                            vec3 bumpL = (wheelAxisMode == 2u)
                                 ? vec3(dirL.x, dirL.y, 0.0)
                                 : vec3(0.0, dirL.x, dirL.y);
                             shadingNormal = normalize(shadingNormal + normalize(mat3(pc.model) * bumpL) * (dLug / 0.0085) * 0.72);
@@ -599,7 +646,7 @@ void main() {
                         if (dBolt < 0.0052) {
                             rimBoltMask = 1.0;
                             vec2 dirB = toBolt / max(dBolt, 1.0e-5);
-                            vec3 bumpB = (pc.flags.w == 2u)
+                            vec3 bumpB = (wheelAxisMode == 2u)
                                 ? vec3(dirB.x, dirB.y, 0.0)
                                 : vec3(0.0, dirB.x, dirB.y);
                             shadingNormal = normalize(shadingNormal + normalize(mat3(pc.model) * bumpB) * (dBolt / 0.0052) * 0.65);
@@ -655,7 +702,7 @@ void main() {
         vec3 boundsSpan = max(scene.vehicleBoundsMax.xyz - scene.vehicleBoundsMin.xyz, vec3(1.0e-4));
         vec3 uvw = clamp((vehLocal - scene.vehicleBoundsMin.xyz) / boundsSpan, 0.0, 1.0);
         vec2 state = texture(vehicleWetnessSampler, uvw).rg;
-        bool isRotatingWheel = (pc.flags.z == 3u || pc.flags.z == 4u) && (pc.flags.w != 2u);
+        bool isRotatingWheel = (pc.flags.z == 3u || pc.flags.z == 4u) && (wheelAxisMode != 2u);
         float rawWetness = state.r;
         float rawMud = state.g;
         vec3 noisePos = vehLocal;
@@ -759,6 +806,8 @@ void main() {
         baseAlbedo = mix(baseAlbedo, mudColor, mudMask);
         float mudRough = mix(0.90, 0.35, effectiveWetness);
         tireRoughness = mix(mix(tireRoughness, 0.30, effectiveWetness), mudRough, mudMask);
+        pbrRoughness = mix(mix(pbrRoughness, (pc.flags.z == 1u) ? 0.14 : 0.24, effectiveWetness), mudRough, mudMask);
+        pbrMetallic = mix(pbrMetallic, 0.0, mudMask);
     }
 
     float ndotl = max(dot(shadingNormal, lightDir), 0.0);
@@ -773,33 +822,49 @@ void main() {
     float lightOcclusion = clamp(mudMask * 1.15, 0.0, 0.94);
     vec3 tintedEmissive = mix(pc.emissiveColor.rgb, pc.emissiveColor.rgb * vec3(0.75, 0.55, 0.35), lightOcclusion * 0.6);
     vec3 emissiveContrib = isEmissiveLit ? (tintedEmissive * (1.0 - lightOcclusion)) : pc.emissiveColor.rgb;
-    vec3 lit = baseAlbedo * (ambient + sunColor * (0.90 * ndotl * shadow)) * slopeFactor + emissiveContrib;
+    float diffuseMetalAtten = (pc.emissiveColor.w > 0.5 && pc.flags.z != 3u) ? (1.0 - pbrMetallic * 0.82) : 1.0;
+    vec3 lit = baseAlbedo * diffuseMetalAtten * (ambient + sunColor * (0.90 * ndotl * shadow)) * slopeFactor + emissiveContrib;
 
-    if (pc.flags.z == 4u || (pc.emissiveColor.w > 0.5 && pc.flags.z == 0u && effectiveWetness > 0.01)) {
-        // Subtle matte rubber specular on tread lugs + wet sheen on wet plastics/tires
+    if (pc.flags.z == 4u || (pc.emissiveColor.w > 0.5 && pc.flags.z == 0u && (effectiveWetness > 0.01 || pbrMetallic > 0.15 || hasMrTex || hasNormTex))) {
+        // Tire lugs, wet plastics, and PBR metallic/trim/checker-plate/light-lens specular & env reflections
         vec3 V = normalize(scene.cameraPos.xyz - inWorldPos);
         vec3 H = normalize(lightDir + V);
+        float NdotV = max(dot(shadingNormal, V), 0.0);
         float NdotH = max(dot(shadingNormal, H), 0.0);
-        float baseSpecPow = (pc.flags.z == 4u)
-            ? mix(12.0, 28.0, clamp((0.92 - tireRoughness) / 0.14, 0.0, 1.0))
-            : 24.0;
-        float specPow = mix(baseSpecPow, 72.0, effectiveWetness);
-        float specStrength = (pc.flags.z == 4u) ? mix(0.045, 0.22, effectiveWetness) : (0.18 * effectiveWetness);
-        lit += sunColor * (pow(NdotH, specPow) * specStrength * ndotl * shadow);
+        if (pc.flags.z == 4u) {
+            float baseSpecPow = mix(12.0, 28.0, clamp((0.92 - tireRoughness) / 0.14, 0.0, 1.0));
+            float specPow = mix(baseSpecPow, 72.0, effectiveWetness);
+            float specStrength = mix(0.045, 0.22, effectiveWetness);
+            lit += sunColor * (pow(NdotH, specPow) * specStrength * ndotl * shadow);
+        } else {
+            vec3 F0 = mix(vec3(0.04), baseAlbedo, pbrMetallic);
+            vec3 F = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+            float maxMip = float(max(textureQueryLevels(envCubemapSampler) - 1, 0));
+            float mipLevel = clamp(pbrRoughness * maxMip * 1.15, 0.0, maxMip);
+            vec3 R = reflect(-V, shadingNormal);
+            vec3 envCol = textureLod(envCubemapSampler, normalize(R), mipLevel).rgb;
+            float specPow = mix(16.0, 180.0, clamp(1.0 - pbrRoughness, 0.0, 1.0));
+            float specStrength = mix(0.10, 0.75, clamp(1.0 - pbrRoughness, 0.0, 1.0)) * (1.0 - mudMask * 0.85);
+            vec3 metalEnvWeight = F * mix(0.35, 1.0, pbrMetallic) * mix(0.45, 1.0, shadow) * (1.0 - mudMask * 0.88);
+            lit = lit * (1.0 - metalEnvWeight * 0.35) + envCol * metalEnvWeight * mix(1.0, 0.35, effectiveWetness)
+                + sunColor * F * (pow(NdotH, specPow) * specStrength * ndotl * shadow);
+        }
     }
 
     if ((pc.flags.z == 1u || pc.flags.z == 2u || pc.flags.z == 3u) && !isWheelRimHole && !isWheelDarkIron) {
         bool isBodyPaint = (pc.flags.z == 1u);
         bool isGlass = (pc.flags.z == 2u);
         bool isWhiteWheel = (pc.flags.z == 3u);
-        float roughness = isWhiteWheel ? mix(0.42, 0.92, rimRustMask) : (isBodyPaint ? 0.25 : 0.045);
+        float roughness = isWhiteWheel ? mix(0.42, 0.92, rimRustMask) : (isBodyPaint ? (hasMrTex ? pbrRoughness : 0.25) : 0.045);
         if (isWhiteWheel) {
             roughness = mix(roughness, 0.28, effectiveWetness);
-        } else if (isBodyPaint) {
+        } else if (isBodyPaint && !hasMrTex) {
             roughness = mix(roughness, 0.14, effectiveWetness);
         }
         float mudRough = isGlass ? 0.85 : mix(0.90, 0.35, effectiveWetness);
-        roughness = mix(roughness, mudRough, mudMask);
+        if (!(isBodyPaint && hasMrTex)) {
+            roughness = mix(roughness, mudRough, mudMask);
+        }
 
         vec3 N = normalize(shadingNormal);
         vec3 V = normalize(scene.cameraPos.xyz - inWorldPos);
@@ -917,17 +982,19 @@ void main() {
             vec3 sunSpec = sunColor * (specGlass * ndotl * shadow);
             lit = lit * (1.0 - envWeight * 0.85) + finalEnv * envWeight + sunSpec;
         } else {
-            // Body paint: Schlick Fresnel with dielectric F0 = 0.04 + restrained clearcoat grazing reflection
-            float fresnel = 0.04 + 0.96 * pow(1.0 - NdotV, 5.0);
-            float envWeight = min(0.32, (fresnel * 0.55 + fresnel * 0.40) * (1.0 - 0.35 * roughness));
-            envWeight *= mix(0.45, 1.0, shadow);
-            // Suppress bright sky reflection on wet lower body and mud-covered areas
+            // Body paint + bare metallic hardware (hinges, rivets, badges) + matte panel seams
+            vec3 F0 = mix(vec3(0.04), baseAlbedo, pbrMetallic);
+            vec3 fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+            float seamMatte = smoothstep(0.58, 0.88, roughness) * (1.0 - effectiveWetness);
+            vec3 envWeight = mix(min(vec3(0.32), fresnel * (0.95 - 0.35 * roughness)), fresnel, pbrMetallic);
+            envWeight *= (1.0 - seamMatte * 0.85) * mix(0.45, 1.0, shadow);
             envWeight *= mix(1.0, 0.28, effectiveWetness) * (1.0 - mudMask * 0.90);
 
-            // Dual-lobe directional sun specular (base + clearcoat)
-            float specBase = pow(NdotH, 48.0) * 0.22;
+            // Dual-lobe directional sun specular (matte-damped in panel seams, metallic-tinted on hinges)
+            float specBase = pow(NdotH, mix(48.0, 96.0, pbrMetallic)) * mix(0.22, 0.58, pbrMetallic);
             float specCoat = pow(NdotH, mix(180.0, 320.0, effectiveWetness)) * mix(0.48, 0.72, effectiveWetness);
-            vec3 sunSpec = sunColor * ((specBase + specCoat) * ndotl * shadow) * (1.0 - mudMask * 0.85);
+            vec3 specTint = mix(vec3(1.0), baseAlbedo, pbrMetallic);
+            vec3 sunSpec = sunColor * specTint * ((specBase + specCoat) * ndotl * shadow) * (1.0 - seamMatte * 0.85) * (1.0 - mudMask * 0.85);
 
             lit = lit * (1.0 - envWeight * 0.50) + finalEnv * envWeight + sunSpec;
         }
