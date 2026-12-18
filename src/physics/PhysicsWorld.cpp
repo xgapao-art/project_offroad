@@ -9,7 +9,11 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Collision/ObjectLayerPairFilterTable.h>
+#include <Jolt/Physics/Constraints/SixDOFConstraint.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
@@ -45,11 +49,14 @@ namespace {
 constexpr float kBaseFirstGearRatio = 3.50f;
 constexpr float kBaseReverseGearRatio = -2.80f;
 constexpr float kLowRangeRatio = 4.0f;
+constexpr JPH::uint64 kUserDataChassis = 1u;
+constexpr JPH::uint64 kUserDataTreeBase = 0x10000u;
 
 namespace Layers {
 static constexpr JPH::ObjectLayer NON_MOVING = 0;
 static constexpr JPH::ObjectLayer MOVING = 1;
-static constexpr JPH::ObjectLayer NUM_LAYERS = 2;
+static constexpr JPH::ObjectLayer NO_COLLISION = 2;
+static constexpr JPH::ObjectLayer NUM_LAYERS = 3;
 } // namespace Layers
 
 namespace BroadPhaseLayers {
@@ -63,6 +70,7 @@ public:
     BPLayerInterfaceImpl() noexcept {
         object_to_broad_phase_[Layers::NON_MOVING] = BroadPhaseLayers::NON_MOVING;
         object_to_broad_phase_[Layers::MOVING] = BroadPhaseLayers::MOVING;
+        object_to_broad_phase_[Layers::NO_COLLISION] = BroadPhaseLayers::NON_MOVING;
     }
 
     JPH::uint GetNumBroadPhaseLayers() const override {
@@ -99,6 +107,7 @@ public:
                 return inLayer2 == BroadPhaseLayers::MOVING;
             case Layers::MOVING:
                 return true;
+            case Layers::NO_COLLISION:
             default:
                 return false;
         }
@@ -112,7 +121,8 @@ public:
             case Layers::NON_MOVING:
                 return inObject2 == Layers::MOVING;
             case Layers::MOVING:
-                return true;
+                return inObject2 == Layers::NON_MOVING || inObject2 == Layers::MOVING;
+            case Layers::NO_COLLISION:
             default:
                 return false;
         }
@@ -332,9 +342,246 @@ struct PhysicsWorld::Impl {
 
     JPH::BodyID terrain_body_id;
     JPH::BodyID chassis_body_id;
+    JPH::BodyID rear_chassis_body_id;
+    JPH::Ref<JPH::GroupFilterTable> articulation_group_filter;
+    JPH::Ref<JPH::SixDOFConstraint> articulation_constraint;
+    bool is_articulated = false;
+    float max_articulation_steer_rad = JPH::DegreesToRadians(35.0f);
+    float max_articulation_roll_rad = JPH::DegreesToRadians(16.0f);
+    float articulation_hinge_y_m = 0.80f;
     std::vector<JPH::BodyID> static_prop_body_ids;
     JPH::Ref<JPH::VehicleCollisionTester> vehicle_collision_tester;
     JPH::Ref<JPH::VehicleConstraint> vehicle_constraint;
+    JPH::Ref<JPH::VehicleConstraint> rear_vehicle_constraint;
+
+    JPH::Wheel* getWheelPtr(std::size_t wi) const noexcept {
+        if (is_articulated) {
+            if (wi < 2 && vehicle_constraint && wi < vehicle_constraint->GetWheels().size()) {
+                return vehicle_constraint->GetWheel(static_cast<JPH::uint>(wi));
+            }
+            if (wi >= 2 && wi < 4 && rear_vehicle_constraint && (wi - 2) < rear_vehicle_constraint->GetWheels().size()) {
+                return rear_vehicle_constraint->GetWheel(static_cast<JPH::uint>(wi - 2));
+            }
+            return nullptr;
+        }
+        return (vehicle_constraint && wi < vehicle_constraint->GetWheels().size())
+            ? vehicle_constraint->GetWheel(static_cast<JPH::uint>(wi))
+            : nullptr;
+    }
+
+    JPH::BodyID getWheelBodyID(std::size_t wi) const noexcept {
+        return (is_articulated && wi >= 2 && !rear_chassis_body_id.IsInvalid())
+            ? rear_chassis_body_id
+            : chassis_body_id;
+    }
+
+    JPH::RMat44 getWheelWorldTransform(std::size_t wi) const noexcept {
+        if (is_articulated && wi >= 2 && wi < 4 && rear_vehicle_constraint &&
+            (wi - 2) < rear_vehicle_constraint->GetWheels().size()) {
+            return rear_vehicle_constraint->GetWheelWorldTransform(
+                static_cast<JPH::uint>(wi - 2),
+                JPH::Vec3(1.0f, 0.0f, 0.0f),
+                JPH::Vec3(0.0f, 1.0f, 0.0f)
+            );
+        }
+        if (vehicle_constraint && wi < vehicle_constraint->GetWheels().size()) {
+            return vehicle_constraint->GetWheelWorldTransform(
+                static_cast<JPH::uint>(wi),
+                JPH::Vec3(1.0f, 0.0f, 0.0f),
+                JPH::Vec3(0.0f, 1.0f, 0.0f)
+            );
+        }
+        return JPH::RMat44::sIdentity();
+    }
+
+    std::size_t totalWheelCount() const noexcept {
+        std::size_t count = vehicle_constraint ? vehicle_constraint->GetWheels().size() : 0;
+        if (is_articulated && rear_vehicle_constraint) {
+            count += rear_vehicle_constraint->GetWheels().size();
+        }
+        return count;
+    }
+
+    struct DestructibleTreeRecord {
+        DestructibleTreeConfig config{};
+        JPH::RefConst<JPH::Shape> shape{};
+        JPH::BodyID body_id{};
+        DestructibleTreeState state = DestructibleTreeState::Standing;
+        float root_integrity = 1.0f;
+        float bend_angle_rad = 0.0f;
+        float bend_angular_vel_rad_s = 0.0f;
+        float permanent_lean_rad = 0.0f;
+        std::array<float, 3> bend_axis_xz{1.0f, 0.0f, 0.0f};
+        std::array<float, 3> last_push_dir_xz{0.0f, 0.0f, -1.0f};
+        std::array<float, 3> tip_linear_vel_xz{0.0f, 0.0f, 0.0f};
+        float state_timer_s = 0.0f;
+        float fade_alpha = 1.0f;
+        float sink_offset_m = 0.0f;
+        bool active_push_contact = false;
+        std::array<float, 3> downed_pos{0.0f, 0.0f, 0.0f};
+        JPH::Quat downed_rot = JPH::Quat::sIdentity();
+        std::array<float, 3> current_pos{0.0f, 0.0f, 0.0f};
+        JPH::Quat current_rot = JPH::Quat::sIdentity();
+    };
+
+    struct TreeContactEvent {
+        std::size_t tree_index = 0;
+        std::array<float, 3> push_dir_xz{0.0f, 0.0f, -1.0f};
+        float horiz_impulse_ns = 0.0f;
+        float rel_vel_into_tree = 0.0f;
+        bool is_added = false;
+        bool instant_uproot = false;
+    };
+
+    class TreeContactListener final : public JPH::ContactListener {
+    public:
+        Impl* owner = nullptr;
+
+        void handleContact(
+            const JPH::Body& inBody1,
+            const JPH::Body& inBody2,
+            const JPH::ContactManifold& inManifold,
+            JPH::ContactSettings& ioSettings,
+            bool isAdded
+        ) const {
+            if (!owner) {
+                return;
+            }
+            const JPH::uint64 u1 = inBody1.GetUserData();
+            const JPH::uint64 u2 = inBody2.GetUserData();
+            bool treeIsBody2 = false;
+            std::size_t treeIdx = std::numeric_limits<std::size_t>::max();
+            bool otherIsChassis = false;
+            if (u2 >= kUserDataTreeBase && u1 == kUserDataChassis) {
+                treeIsBody2 = true;
+                treeIdx = static_cast<std::size_t>(u2 - kUserDataTreeBase);
+                otherIsChassis = true;
+            } else if (u1 >= kUserDataTreeBase && u2 == kUserDataChassis) {
+                treeIsBody2 = false;
+                treeIdx = static_cast<std::size_t>(u1 - kUserDataTreeBase);
+                otherIsChassis = true;
+            }
+            if (!otherIsChassis || treeIdx >= owner->destructible_trees.size()) {
+                return;
+            }
+            const auto& rec = owner->destructible_trees[treeIdx];
+            if (rec.state != DestructibleTreeState::Standing &&
+                rec.state != DestructibleTreeState::Bending) {
+                return;
+            }
+
+            const JPH::Body& vehBody = treeIsBody2 ? inBody1 : inBody2;
+            const JPH::Body& treeBody = treeIsBody2 ? inBody2 : inBody1;
+
+            const JPH::RVec3 dpTree = treeBody.GetPosition() - vehBody.GetPosition();
+            JPH::Vec3 dpXZ(static_cast<float>(dpTree.GetX()), 0.0f, static_cast<float>(dpTree.GetZ()));
+            const JPH::Vec3 rawN = treeIsBody2
+                ? inManifold.mWorldSpaceNormal
+                : -inManifold.mWorldSpaceNormal;
+            JPH::Vec3 pushDir(rawN.GetX(), 0.0f, rawN.GetZ());
+            if (pushDir.LengthSq() > 1.0e-6f) {
+                pushDir = pushDir.Normalized();
+                if (dpXZ.LengthSq() > 1.0e-6f && pushDir.Dot(dpXZ) < 0.0f) {
+                    pushDir = dpXZ.Normalized();
+                }
+            } else if (dpXZ.LengthSq() > 1.0e-6f) {
+                pushDir = dpXZ.Normalized();
+            } else {
+                pushDir = JPH::Vec3(0.0f, 0.0f, -1.0f);
+            }
+
+            TreeContactEvent ev{};
+            ev.tree_index = treeIdx;
+            ev.push_dir_xz = {pushDir.GetX(), 0.0f, pushDir.GetZ()};
+            ev.is_added = isAdded;
+
+            if (isAdded) {
+                const float relVel = (vehBody.GetLinearVelocity() - treeBody.GetLinearVelocity()).Dot(pushDir);
+                ev.rel_vel_into_tree = relVel;
+
+                JPH::CollisionEstimationResult est{};
+                JPH::EstimateCollisionResponse(inBody1, inBody2, inManifold, est, ioSettings, 1.0f, 2);
+                float totalImp = 0.0f;
+                for (float imp : est.mContactImpulse) {
+                    if (imp > 0.0f) {
+                        totalImp += imp;
+                    }
+                }
+                const float horizDot = std::max(0.0f, rawN.GetX() * pushDir.GetX() + rawN.GetZ() * pushDir.GetZ());
+                float horizImpulse = totalImp * horizDot;
+                if (relVel > 0.10f && horizImpulse < 1.0f) {
+                    horizImpulse = owner->chassis_mass_kg * relVel * 0.45f;
+                }
+                ev.horiz_impulse_ns = horizImpulse;
+
+                const float effectiveUproot = rec.config.uproot_impulse_ns * std::max(0.15f, rec.root_integrity);
+                if (horizImpulse >= effectiveUproot && relVel > 0.35f) {
+                    ioSettings.mIsSensor = true;
+                    ioSettings.mCombinedRestitution = 0.0f;
+                    ev.instant_uproot = true;
+                } else if (horizImpulse >= rec.config.min_bend_impulse_ns || rec.state == DestructibleTreeState::Bending) {
+                    ioSettings.mCombinedRestitution = 0.0f;
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(owner->tree_contact_mutex);
+            owner->pending_tree_contacts.push_back(ev);
+        }
+
+        void OnContactAdded(
+            const JPH::Body& inBody1,
+            const JPH::Body& inBody2,
+            const JPH::ContactManifold& inManifold,
+            JPH::ContactSettings& ioSettings
+        ) override {
+            handleContact(inBody1, inBody2, inManifold, ioSettings, true);
+        }
+
+        void OnContactPersisted(
+            const JPH::Body& inBody1,
+            const JPH::Body& inBody2,
+            const JPH::ContactManifold& inManifold,
+            JPH::ContactSettings& ioSettings
+        ) override {
+            handleContact(inBody1, inBody2, inManifold, ioSettings, false);
+        }
+    };
+
+    TreeContactListener tree_contact_listener{};
+    class WheelBodyFilter final : public JPH::BodyFilter {
+    public:
+        const Impl* owner = nullptr;
+        bool ShouldCollide(const JPH::BodyID& inBodyID) const override {
+            if (!owner) {
+                return true;
+            }
+            if (inBodyID == owner->chassis_body_id) {
+                return false;
+            }
+            if (!owner->rear_chassis_body_id.IsInvalid() && inBodyID == owner->rear_chassis_body_id) {
+                return false;
+            }
+            return true;
+        }
+        bool ShouldCollideLocked(const JPH::Body& inBody) const override {
+            if (!owner) {
+                return true;
+            }
+            const JPH::BodyID id = inBody.GetID();
+            if (id == owner->chassis_body_id ||
+                (!owner->rear_chassis_body_id.IsInvalid() && id == owner->rear_chassis_body_id)) {
+                return false;
+            }
+            return inBody.GetUserData() < kUserDataTreeBase;
+        }
+    };
+    WheelBodyFilter wheel_body_filter{};
+    std::mutex tree_contact_mutex;
+    std::vector<TreeContactEvent> pending_tree_contacts;
+    std::vector<DestructibleTreeRecord> destructible_trees;
+    std::vector<TreeUprootEvent> pending_tree_uproot_events;
+    JPH::Vec3 last_substep_drive_force_xz = JPH::Vec3::sZero();
+    JPH::Vec3 smoothed_drive_force_xz = JPH::Vec3::sZero();
 
     std::array<float, 4> prev_wheel_lengths{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> last_wheel_velocities{0.0f, 0.0f, 0.0f, 0.0f};
@@ -347,6 +594,8 @@ struct PhysicsWorld::Impl {
     struct RenderPoseSnapshot {
         JPH::RVec3 chassis_pos = JPH::RVec3::sZero();
         JPH::Quat chassis_rot = JPH::Quat::sIdentity();
+        JPH::RVec3 rear_chassis_pos = JPH::RVec3::sZero();
+        JPH::Quat rear_chassis_rot = JPH::Quat::sIdentity();
         std::array<JPH::RVec3, 4> wheel_pos{
             JPH::RVec3::sZero(), JPH::RVec3::sZero(),
             JPH::RVec3::sZero(), JPH::RVec3::sZero()
@@ -368,17 +617,18 @@ struct PhysicsWorld::Impl {
         const JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
         bodyInterface.GetPositionAndRotation(chassis_body_id, out.chassis_pos, out.chassis_rot);
         out.chassis_rot = out.chassis_rot.Normalized();
-        if (vehicle_constraint) {
-            const auto& wheels = vehicle_constraint->GetWheels();
-            for (std::size_t i = 0; i < 4 && i < wheels.size(); ++i) {
-                const JPH::RMat44 wMat = vehicle_constraint->GetWheelWorldTransform(
-                    static_cast<JPH::uint>(i),
-                    JPH::Vec3(1.0f, 0.0f, 0.0f),
-                    JPH::Vec3(0.0f, 1.0f, 0.0f)
-                );
-                out.wheel_pos[i] = wMat.GetTranslation();
-                out.wheel_rot[i] = wMat.GetQuaternion().Normalized();
-            }
+        if (is_articulated && !rear_chassis_body_id.IsInvalid()) {
+            bodyInterface.GetPositionAndRotation(rear_chassis_body_id, out.rear_chassis_pos, out.rear_chassis_rot);
+            out.rear_chassis_rot = out.rear_chassis_rot.Normalized();
+        } else {
+            out.rear_chassis_pos = out.chassis_pos;
+            out.rear_chassis_rot = out.chassis_rot;
+        }
+        const std::size_t wc = totalWheelCount();
+        for (std::size_t i = 0; i < 4 && i < wc; ++i) {
+            const JPH::RMat44 wMat = getWheelWorldTransform(i);
+            out.wheel_pos[i] = wMat.GetTranslation();
+            out.wheel_rot[i] = wMat.GetQuaternion().Normalized();
         }
         out.valid = true;
     }
@@ -428,6 +678,8 @@ struct PhysicsWorld::Impl {
     std::array<float, 4> wheel_snow_compaction{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_snow_wetness{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> wheel_belly_unload{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> wheel_longitudinal_force_n{0.0f, 0.0f, 0.0f, 0.0f};
+    ForceBudgetTelemetry last_force_budget{};
     std::array<bool, 4> wheel_has_last_snow_carve{false, false, false, false};
     std::array<std::array<float, 2>, 4> wheel_last_snow_carve_xz{{{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}}};
     bool snow_actively_plowing = false;
@@ -501,6 +753,12 @@ struct PhysicsWorld::Impl {
         prev_chassis_vel = JPH::Vec3::sZero();
         has_prev_chassis_vel = false;
         last_lateral_accel_mps2 = 0.0f;
+        last_substep_drive_force_xz = JPH::Vec3::sZero();
+        smoothed_drive_force_xz = JPH::Vec3::sZero();
+        {
+            std::lock_guard<std::mutex> lock(tree_contact_mutex);
+            pending_tree_contacts.clear();
+        }
         prev_render_pose = RenderPoseSnapshot{};
         curr_render_pose = RenderPoseSnapshot{};
         target_steering_input = 0.0f;
@@ -515,6 +773,17 @@ struct PhysicsWorld::Impl {
         if (!physics_system) {
             return;
         }
+        if (articulation_constraint) {
+            physics_system->RemoveConstraint(articulation_constraint.GetPtr());
+            articulation_constraint = nullptr;
+        }
+        articulation_group_filter = nullptr;
+        is_articulated = false;
+        if (rear_vehicle_constraint) {
+            physics_system->RemoveStepListener(rear_vehicle_constraint.GetPtr());
+            physics_system->RemoveConstraint(rear_vehicle_constraint.GetPtr());
+            rear_vehicle_constraint = nullptr;
+        }
         if (vehicle_constraint) {
             physics_system->RemoveStepListener(vehicle_constraint.GetPtr());
             physics_system->RemoveConstraint(vehicle_constraint.GetPtr());
@@ -522,6 +791,11 @@ struct PhysicsWorld::Impl {
         }
         vehicle_collision_tester = nullptr;
         JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
+        if (!rear_chassis_body_id.IsInvalid()) {
+            bodyInterface.RemoveBody(rear_chassis_body_id);
+            bodyInterface.DestroyBody(rear_chassis_body_id);
+            rear_chassis_body_id = JPH::BodyID();
+        }
         if (!chassis_body_id.IsInvalid()) {
             bodyInterface.RemoveBody(chassis_body_id);
             bodyInterface.DestroyBody(chassis_body_id);
@@ -549,14 +823,198 @@ struct PhysicsWorld::Impl {
         static_prop_body_ids.clear();
     }
 
+    void destroyDestructibleTrees() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(tree_contact_mutex);
+            pending_tree_contacts.clear();
+        }
+        pending_tree_uproot_events.clear();
+        if (!physics_system || destructible_trees.empty()) {
+            destructible_trees.clear();
+            return;
+        }
+        JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
+        for (auto& rec : destructible_trees) {
+            if (!rec.body_id.IsInvalid()) {
+                bodyInterface.RemoveBody(rec.body_id);
+                bodyInterface.DestroyBody(rec.body_id);
+                rec.body_id = JPH::BodyID();
+            }
+        }
+        destructible_trees.clear();
+    }
+
+    static JPH::Quat computeTreeTiltRotation(
+        float yawRad,
+        const std::array<float, 3>& bendAxisXZ,
+        float bendAngleRad
+    ) noexcept {
+        const JPH::Quat yawQ = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), yawRad);
+        if (std::abs(bendAngleRad) <= 1.0e-6f) {
+            return yawQ.Normalized();
+        }
+        JPH::Vec3 axis(bendAxisXZ[0], 0.0f, bendAxisXZ[2]);
+        if (axis.LengthSq() <= 1.0e-8f) {
+            axis = JPH::Vec3::sAxisX();
+        } else {
+            axis = axis.Normalized();
+        }
+        return (JPH::Quat::sRotation(axis, bendAngleRad) * yawQ).Normalized();
+    }
+
+    bool attachTreeBodyToWorld(DestructibleTreeRecord& rec, std::size_t treeIndex, std::string& error) {
+        if (!physics_system || !rec.shape) {
+            error = "Cannot attach destructible tree body: missing PhysicsSystem or shape.";
+            return false;
+        }
+        JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
+        if (!rec.body_id.IsInvalid()) {
+            bodyInterface.RemoveBody(rec.body_id);
+            bodyInterface.DestroyBody(rec.body_id);
+            rec.body_id = JPH::BodyID();
+        }
+        const JPH::Quat initRot = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), rec.config.yaw_rad).Normalized();
+        JPH::BodyCreationSettings bodySettings(
+            rec.shape,
+            JPH::RVec3(rec.config.world_position[0], rec.config.world_position[1], rec.config.world_position[2]),
+            initRot,
+            JPH::EMotionType::Static,
+            Layers::NON_MOVING
+        );
+        bodySettings.mAllowDynamicOrKinematic = true;
+        bodySettings.mFriction = rec.config.friction;
+        bodySettings.mRestitution = rec.config.restitution;
+        bodySettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        bodySettings.mMassPropertiesOverride.mMass = rec.config.mass_kg;
+        bodySettings.mUserData = kUserDataTreeBase + static_cast<JPH::uint64>(treeIndex);
+
+        const JPH::Body* body = bodyInterface.CreateBody(bodySettings);
+        if (!body) {
+            error = "Jolt CreateBody failed for destructible tree.";
+            return false;
+        }
+        rec.body_id = body->GetID();
+        bodyInterface.AddBody(rec.body_id, JPH::EActivation::DontActivate);
+        rec.state = DestructibleTreeState::Standing;
+        rec.root_integrity = 1.0f;
+        rec.bend_angle_rad = 0.0f;
+        rec.bend_angular_vel_rad_s = 0.0f;
+        rec.permanent_lean_rad = 0.0f;
+        rec.bend_axis_xz = {1.0f, 0.0f, 0.0f};
+        rec.last_push_dir_xz = {0.0f, 0.0f, -1.0f};
+        rec.tip_linear_vel_xz = {0.0f, 0.0f, 0.0f};
+        rec.state_timer_s = 0.0f;
+        rec.fade_alpha = 1.0f;
+        rec.sink_offset_m = 0.0f;
+        rec.active_push_contact = false;
+        rec.downed_pos = rec.config.world_position;
+        rec.downed_rot = initRot;
+        rec.current_pos = rec.config.world_position;
+        rec.current_rot = initRot;
+        return true;
+    }
+
+    void uprootTreeToDynamic(
+        DestructibleTreeRecord& rec,
+        std::size_t treeIndex,
+        const std::array<float, 3>& pushDirXZ,
+        float impactImpulseNs,
+        bool instantImpact
+    ) noexcept {
+        if (!physics_system || rec.body_id.IsInvalid()) {
+            return;
+        }
+        if (rec.state != DestructibleTreeState::Standing &&
+            rec.state != DestructibleTreeState::Bending) {
+            return;
+        }
+
+        JPH::Vec3 pDir(pushDirXZ[0], 0.0f, pushDirXZ[2]);
+        if (pDir.LengthSq() <= 1.0e-6f) {
+            pDir = JPH::Vec3(0.0f, 0.0f, -1.0f);
+        } else {
+            pDir = pDir.Normalized();
+        }
+        const std::array<float, 3> axisXZ{pDir.GetZ(), 0.0f, -pDir.GetX()};
+        rec.bend_axis_xz = axisXZ;
+        rec.last_push_dir_xz = {pDir.GetX(), 0.0f, pDir.GetZ()};
+        rec.root_integrity = 0.0f;
+        rec.state = DestructibleTreeState::Falling;
+        rec.state_timer_s = 0.0f;
+        rec.active_push_contact = false;
+
+        const JPH::Quat curRot = computeTreeTiltRotation(rec.config.yaw_rad, axisXZ, rec.bend_angle_rad);
+        rec.current_pos = rec.config.world_position;
+        rec.current_rot = curRot;
+
+        const float tipSpeed = std::clamp(1.75f + impactImpulseNs / 7500.0f, 1.75f, 4.2f);
+        const float pushSpeed = std::clamp(0.85f + impactImpulseNs / (rec.config.mass_kg * 7.5f), 0.85f, 5.5f);
+        rec.bend_angular_vel_rad_s = std::max(rec.bend_angular_vel_rad_s, tipSpeed);
+        rec.tip_linear_vel_xz = {pDir.GetX() * pushSpeed, 0.0f, pDir.GetZ() * pushSpeed};
+
+        // Immediately disable vehicle collision on Falling so the vehicle never wedges or bounces on the fallen trunk.
+        JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
+        bodyInterface.SetObjectLayer(rec.body_id, Layers::NO_COLLISION);
+        bodyInterface.SetMotionType(rec.body_id, JPH::EMotionType::Static, JPH::EActivation::DontActivate);
+
+        float impactSpeedMps = 0.0f;
+        if (!chassis_body_id.IsInvalid()) {
+            const JPH::Vec3 chVel = bodyInterface.GetLinearVelocity(chassis_body_id);
+            const float horizSpeed = std::hypot(chVel.GetX(), chVel.GetZ());
+            impactSpeedMps = std::max(0.0f, chVel.GetX() * pDir.GetX() + chVel.GetZ() * pDir.GetZ());
+            if (instantImpact && horizSpeed > 0.15f && impactSpeedMps > 0.10f) {
+                const float vDirX = chVel.GetX() / horizSpeed;
+                const float vDirZ = chVel.GetZ() / horizSpeed;
+                const float incomingMomentum = std::max(100.0f, chassis_mass_kg) * impactSpeedMps;
+                const float massFrac = rec.config.mass_kg / (rec.config.mass_kg + std::max(100.0f, chassis_mass_kg));
+                const float maxResistImp = std::min(
+                    incomingMomentum * 0.15f,
+                    incomingMomentum * massFrac * 1.25f
+                );
+                const float breakImp = std::min(
+                    std::min(impactImpulseNs * 0.50f, rec.config.uproot_impulse_ns * 0.48f),
+                    maxResistImp
+                );
+                if (breakImp > 1.0f) {
+                    bodyInterface.AddImpulse(
+                        chassis_body_id,
+                        JPH::Vec3(-vDirX * breakImp, 0.0f, -vDirZ * breakImp)
+                    );
+                }
+            }
+        }
+
+        const JPH::Vec3 crownOffset = curRot * JPH::Vec3(0.0f, rec.config.crown_height_m, 0.0f);
+        TreeUprootEvent uprootEv{};
+        uprootEv.tree_index = treeIndex;
+        uprootEv.base_position = rec.config.world_position;
+        uprootEv.crown_position = {
+            rec.config.world_position[0] + crownOffset.GetX(),
+            rec.config.world_position[1] + crownOffset.GetY(),
+            rec.config.world_position[2] + crownOffset.GetZ()
+        };
+        uprootEv.push_dir_xz = {pDir.GetX(), 0.0f, pDir.GetZ()};
+        uprootEv.yaw_rad = rec.config.yaw_rad;
+        uprootEv.initial_bend_angle_rad = rec.bend_angle_rad;
+        uprootEv.initial_tip_angular_vel_rad_s = rec.bend_angular_vel_rad_s;
+        uprootEv.impact_impulse_ns = impactImpulseNs;
+        uprootEv.uproot_impulse_ns = rec.config.uproot_impulse_ns;
+        uprootEv.impact_height_local_m = std::clamp(chassis_config.front_bumper_bottom_y + 0.30f, 0.35f, 1.25f);
+        uprootEv.impact_speed_mps = impactSpeedMps;
+        uprootEv.instant_impact = instantImpact;
+        pending_tree_uproot_events.push_back(uprootEv);
+    }
+
     ~Impl() {
         // Non-owning observer pointers must not be dereferenced during destruction.
         tire_track_system = nullptr;
         ice_system = nullptr;
         snow_system = nullptr;
         if (physics_system) {
+            physics_system->SetContactListener(nullptr);
             destroyVehicleAndChassis();
             destroyStaticPropColliders();
+            destroyDestructibleTrees();
             JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
             for (JPH::BodyID& padId : ice_support_pad_ids) {
                 if (!padId.IsInvalid()) {
@@ -635,6 +1093,8 @@ std::optional<PhysicsWorld> PhysicsWorld::create(
     impl->physics_system->SetGravity(
         JPH::Vec3(config.gravity[0], config.gravity[1], config.gravity[2])
     );
+    impl->tree_contact_listener.owner = impl.get();
+    impl->physics_system->SetContactListener(&impl->tree_contact_listener);
 
     error.clear();
     return PhysicsWorld(std::move(impl));
@@ -787,6 +1247,7 @@ bool PhysicsWorld::createChassisBody(
     bodySettings.mAngularDamping = 0.25f;
     bodySettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
     bodySettings.mMassPropertiesOverride.mMass = config.mass_kg;
+    bodySettings.mUserData = kUserDataChassis;
 
     const JPH::Body* chassisBody = bodyInterface.CreateBody(bodySettings);
     if (!chassisBody) {
@@ -861,8 +1322,153 @@ bool PhysicsWorld::createSuspendedVehicle(
         return false;
     }
 
-    if (!createChassisBody(config.chassis, error)) {
-        return false;
+    if (config.is_articulated) {
+        impl_->destroyVehicleAndChassis();
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        std::vector<offroad::assets::AssetColliderPart> frontColliders;
+        std::vector<offroad::assets::AssetColliderPart> rearColliders;
+        for (const auto& part : config.chassis.colliders) {
+            if (part.node_name.find("Rear") != std::string::npos) {
+                rearColliders.push_back(part);
+            } else {
+                frontColliders.push_back(part);
+            }
+        }
+        if (frontColliders.empty() || rearColliders.empty()) {
+            error = "Cannot create articulated vehicle: GLB colliders must contain front and rear parts.";
+            return false;
+        }
+        auto makeBodyShape = [&](const std::vector<offroad::assets::AssetColliderPart>& parts,
+                                 float comY,
+                                 JPH::RefConst<JPH::Shape>& outShape) -> bool {
+            JPH::RefConst<JPH::Shape> compound;
+            if (!buildJoltShapeFromColliders(parts, false, compound, error)) {
+                return false;
+            }
+            const JPH::Vec3 innerCom = compound->GetCenterOfMass();
+            const JPH::Vec3 targetCom(innerCom.GetX(), comY, innerCom.GetZ());
+            JPH::OffsetCenterOfMassShapeSettings comSettings(targetCom - innerCom, compound.GetPtr());
+            comSettings.SetEmbedded();
+            const JPH::ShapeSettings::ShapeResult res = comSettings.Create();
+            if (res.HasError()) {
+                error = std::string("Jolt articulated CoM shape creation failed: ") + res.GetError().c_str();
+                return false;
+            }
+            outShape = res.Get();
+            return true;
+        };
+        JPH::RefConst<JPH::Shape> frontShape;
+        JPH::RefConst<JPH::Shape> rearShape;
+        if (!makeBodyShape(frontColliders, config.chassis.com_offset_y, frontShape) ||
+            !makeBodyShape(rearColliders, config.chassis.com_offset_y, rearShape)) {
+            return false;
+        }
+
+        // Disable self-collision between Front and Rear articulated bodies via GroupFilterTable
+        auto* groupFilter = new JPH::GroupFilterTable(2);
+        groupFilter->DisableCollision(0, 1);
+        impl_->articulation_group_filter = groupFilter;
+
+        const JPH::RVec3 initPos(
+            config.chassis.initial_position[0],
+            config.chassis.initial_position[1],
+            config.chassis.initial_position[2]
+        );
+        const float frontMass = config.chassis.mass_kg * 0.60f;
+        const float rearMass = config.chassis.mass_kg * 0.40f;
+
+        JPH::BodyCreationSettings frontSettings(
+            frontShape, initPos, JPH::Quat::sIdentity(), JPH::EMotionType::Dynamic, Layers::MOVING
+        );
+        frontSettings.mFriction = config.chassis.friction;
+        frontSettings.mRestitution = config.chassis.restitution;
+        frontSettings.mLinearDamping = 0.14f;
+        frontSettings.mAngularDamping = 0.25f;
+        frontSettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        frontSettings.mMassPropertiesOverride.mMass = frontMass;
+        frontSettings.mCollisionGroup = JPH::CollisionGroup(groupFilter, 1u, 0u);
+        frontSettings.mUserData = kUserDataChassis;
+
+        JPH::BodyCreationSettings rearSettings(
+            rearShape, initPos, JPH::Quat::sIdentity(), JPH::EMotionType::Dynamic, Layers::MOVING
+        );
+        rearSettings.mFriction = config.chassis.friction;
+        rearSettings.mRestitution = config.chassis.restitution;
+        rearSettings.mLinearDamping = 0.14f;
+        rearSettings.mAngularDamping = 0.25f;
+        rearSettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        rearSettings.mMassPropertiesOverride.mMass = rearMass;
+        rearSettings.mCollisionGroup = JPH::CollisionGroup(groupFilter, 1u, 1u);
+        rearSettings.mUserData = kUserDataChassis;
+
+        JPH::Body* frontBody = bodyInterface.CreateBody(frontSettings);
+        JPH::Body* rearBody = bodyInterface.CreateBody(rearSettings);
+        if (!frontBody || !rearBody) {
+            error = "Jolt CreateBody failed for articulated vehicle bodies.";
+            if (frontBody) bodyInterface.DestroyBody(frontBody->GetID());
+            if (rearBody) bodyInterface.DestroyBody(rearBody->GetID());
+            return false;
+        }
+        impl_->chassis_body_id = frontBody->GetID();
+        impl_->rear_chassis_body_id = rearBody->GetID();
+        impl_->chassis_config = config.chassis;
+        impl_->is_articulated = true;
+        impl_->max_articulation_steer_rad = JPH::DegreesToRadians(std::max(1.0f, config.max_articulation_steer_deg));
+        impl_->max_articulation_roll_rad = JPH::DegreesToRadians(std::max(1.0f, config.max_articulation_roll_deg));
+        impl_->articulation_hinge_y_m = config.hinge_y_m;
+        bodyInterface.AddBody(impl_->chassis_body_id, JPH::EActivation::Activate);
+        bodyInterface.AddBody(impl_->rear_chassis_body_id, JPH::EActivation::Activate);
+
+        // Two-axis central articulation hinge at (0, hinge_y_m, 0):
+        //   Translations X, Y, Z: Fixed
+        //   RotationX (around mAxisX = (0, 0, -1) forward): longitudinal roll twist ±16 deg
+        //   RotationY (around mAxisY = (0, 1, 0) up): hydraulic steering yaw ±35 deg
+        //   RotationZ (around mAxisX x mAxisY = (1, 0, 0) right): pitch Fixed
+        JPH::SixDOFConstraintSettings jointSettings;
+        jointSettings.mSpace = JPH::EConstraintSpace::WorldSpace;
+        jointSettings.mPosition1 = initPos + JPH::Vec3(0.0f, config.hinge_y_m, 0.0f);
+        jointSettings.mPosition2 = jointSettings.mPosition1;
+        jointSettings.mAxisX1 = JPH::Vec3(0.0f, 0.0f, -1.0f);
+        jointSettings.mAxisY1 = JPH::Vec3(0.0f, 1.0f, 0.0f);
+        jointSettings.mAxisX2 = JPH::Vec3(0.0f, 0.0f, -1.0f);
+        jointSettings.mAxisY2 = JPH::Vec3(0.0f, 1.0f, 0.0f);
+        jointSettings.mSwingType = JPH::ESwingType::Cone;
+        jointSettings.MakeFixedAxis(JPH::SixDOFConstraintSettings::EAxis::TranslationX);
+        jointSettings.MakeFixedAxis(JPH::SixDOFConstraintSettings::EAxis::TranslationY);
+        jointSettings.MakeFixedAxis(JPH::SixDOFConstraintSettings::EAxis::TranslationZ);
+        jointSettings.SetLimitedAxis(
+            JPH::SixDOFConstraintSettings::EAxis::RotationX,
+            -impl_->max_articulation_roll_rad,
+            impl_->max_articulation_roll_rad
+        );
+        jointSettings.SetLimitedAxis(
+            JPH::SixDOFConstraintSettings::EAxis::RotationY,
+            -impl_->max_articulation_steer_rad,
+            impl_->max_articulation_steer_rad
+        );
+        jointSettings.MakeFixedAxis(JPH::SixDOFConstraintSettings::EAxis::RotationZ);
+        // Gentle roll centering spring so flat ground stays level while bumps twist freely
+        jointSettings.mMotorSettings[JPH::SixDOFConstraintSettings::EAxis::RotationX] =
+            JPH::MotorSettings(0.9f, 0.85f);
+        // Stiff, critically damped hydraulic steering cylinder on yaw axis
+        jointSettings.mMotorSettings[JPH::SixDOFConstraintSettings::EAxis::RotationY] =
+            JPH::MotorSettings(6.0f, 1.0f);
+
+        auto* joint = static_cast<JPH::SixDOFConstraint*>(jointSettings.Create(*frontBody, *rearBody));
+        if (!joint) {
+            error = "Failed to create Jolt SixDOFConstraint for articulated vehicle.";
+            return false;
+        }
+        joint->SetMotorState(JPH::SixDOFConstraintSettings::EAxis::RotationX, JPH::EMotorState::Position);
+        joint->SetMotorState(JPH::SixDOFConstraintSettings::EAxis::RotationY, JPH::EMotorState::Position);
+        joint->SetTargetOrientationCS(JPH::Quat::sIdentity());
+        impl_->articulation_constraint = joint;
+        impl_->physics_system->AddConstraint(joint);
+        impl_->physics_system->OptimizeBroadPhase();
+    } else {
+        if (!createChassisBody(config.chassis, error)) {
+            return false;
+        }
     }
 
     JPH::VehicleConstraintSettings vehicleSettings;
@@ -870,8 +1476,7 @@ bool PhysicsWorld::createSuspendedVehicle(
     vehicleSettings.mForward = JPH::Vec3(0.0f, 0.0f, -1.0f);
     vehicleSettings.mMaxPitchRollAngle = JPH::JPH_PI;
 
-    vehicleSettings.mWheels.reserve(config.wheels.size());
-    for (std::size_t i = 0; i < config.wheels.size(); ++i) {
+    auto buildWheelSettings = [&](std::size_t i) -> JPH::WheelSettingsWV* {
         const auto& wc = config.wheels[i];
         auto* wheel = new JPH::WheelSettingsWV();
         wheel->mPosition = JPH::Vec3(
@@ -892,11 +1497,11 @@ bool PhysicsWorld::createSuspendedVehicle(
         );
         wheel->mRadius = wc.radius;
         wheel->mWidth = wc.width;
-        wheel->mMaxSteerAngle = JPH::DegreesToRadians(wc.max_steer_angle_deg);
+        wheel->mMaxSteerAngle = config.is_articulated ? 0.0f : JPH::DegreesToRadians(wc.max_steer_angle_deg);
         wheel->mMaxBrakeTorque = wc.max_brake_torque_nm;
         wheel->mMaxHandBrakeTorque = wc.max_hand_brake_torque_nm;
-        // Realistic rotational inertia for heavy 32" off-road wheels (~2.5 kg*m^2) prevents single-step spin spikes/reversals
-        wheel->mInertia = 2.5f;
+        // Realistic rotational inertia for heavy off-road wheels prevents single-step spin spikes/reversals
+        wheel->mInertia = std::max(0.5f, config.wheel_inertia);
         wheel->mAngularDamping = 0.5f;
 
         // Progressive off-road longitudinal friction curve (X = slip ratio, Y = friction).
@@ -920,8 +1525,13 @@ bool PhysicsWorld::createSuspendedVehicle(
             wheel->mLateralFriction.AddPoint(15.0f, 0.62f);
             wheel->mLateralFriction.AddPoint(35.0f, 0.46f);
         }
+        return wheel;
+    };
 
-        vehicleSettings.mWheels.push_back(wheel);
+    const std::size_t frontWheelCount = config.is_articulated ? 2u : config.wheels.size();
+    vehicleSettings.mWheels.reserve(frontWheelCount);
+    for (std::size_t i = 0; i < frontWheelCount; ++i) {
+        vehicleSettings.mWheels.push_back(buildWheelSettings(i));
     }
 
     if (config.front_anti_roll_bar_stiffness_nm > 0.0f) {
@@ -931,7 +1541,7 @@ bool PhysicsWorld::createSuspendedVehicle(
         frontBar.mStiffness = config.front_anti_roll_bar_stiffness_nm;
         vehicleSettings.mAntiRollBars.push_back(frontBar);
     }
-    if (config.rear_anti_roll_bar_stiffness_nm > 0.0f) {
+    if (!config.is_articulated && config.rear_anti_roll_bar_stiffness_nm > 0.0f) {
         JPH::VehicleAntiRollBar rearBar;
         rearBar.mLeftWheel = 2;
         rearBar.mRightWheel = 3;
@@ -941,35 +1551,67 @@ bool PhysicsWorld::createSuspendedVehicle(
 
     auto* controllerSettings = new JPH::WheeledVehicleControllerSettings();
     controllerSettings->mEngine.mMaxTorque = config.engine_max_torque_nm;
-    controllerSettings->mEngine.mMinRPM = 900.0f;
-    controllerSettings->mEngine.mMaxRPM = 4500.0f;
+    controllerSettings->mEngine.mMinRPM = config.engine_min_rpm;
+    controllerSettings->mEngine.mMaxRPM = config.engine_max_rpm;
+    if (config.chassis.mass_kg > 5000.0f) {
+        controllerSettings->mEngine.mInertia = 2.0f;
+    }
     controllerSettings->mEngine.mNormalizedTorque.Clear();
-    controllerSettings->mEngine.mNormalizedTorque.AddPoint(0.0f, 0.55f);
+    const float lowEndTorqueFactor = (config.engine_max_torque_nm > 600.0f) ? 0.85f : 0.55f;
+    const float highEndTorqueFactor = (config.engine_max_torque_nm > 600.0f) ? 0.85f : 0.70f;
+    controllerSettings->mEngine.mNormalizedTorque.AddPoint(0.0f, lowEndTorqueFactor);
     controllerSettings->mEngine.mNormalizedTorque.AddPoint(0.45f, 1.0f);
-    controllerSettings->mEngine.mNormalizedTorque.AddPoint(1.0f, 0.70f);
+    controllerSettings->mEngine.mNormalizedTorque.AddPoint(1.0f, highEndTorqueFactor);
     controllerSettings->mTransmission.mMode = JPH::ETransmissionMode::Auto;
-    controllerSettings->mTransmission.mGearRatios = { kBaseFirstGearRatio, 2.20f, 1.45f, 1.00f, 0.78f };
-    controllerSettings->mTransmission.mReverseGearRatios = { kBaseReverseGearRatio };
+    controllerSettings->mTransmission.mGearRatios = {
+        config.base_first_gear_ratio,
+        config.forward_gear_ratios[1],
+        config.forward_gear_ratios[2],
+        config.forward_gear_ratios[3],
+        config.forward_gear_ratios[4]
+    };
+    controllerSettings->mTransmission.mReverseGearRatios = { config.base_reverse_gear_ratio };
     controllerSettings->mTransmission.mSwitchTime = 0.25f;
     controllerSettings->mTransmission.mClutchReleaseTime = 0.20f;
     controllerSettings->mTransmission.mSwitchLatency = 0.40f;
-    controllerSettings->mTransmission.mShiftUpRPM = 3400.0f;
-    controllerSettings->mTransmission.mShiftDownRPM = 1400.0f;
-    controllerSettings->mTransmission.mClutchStrength = 10.0f;
+    controllerSettings->mTransmission.mShiftUpRPM = config.shift_up_rpm;
+    controllerSettings->mTransmission.mShiftDownRPM = config.shift_down_rpm;
+    controllerSettings->mTransmission.mClutchStrength =
+        (config.engine_max_torque_nm > 600.0f)
+            ? 120.0f
+            : (10.0f * std::clamp(config.engine_max_torque_nm / 360.0f, 1.0f, 4.0f));
     // Default 2H RWD with open front & rear differentials
     constexpr float kOpenDiffSlip = std::numeric_limits<float>::max();
-    controllerSettings->mDifferentials.resize(2);
-    controllerSettings->mDifferentials[0].mLeftWheel = 0;
-    controllerSettings->mDifferentials[0].mRightWheel = 1;
-    controllerSettings->mDifferentials[0].mLeftRightSplit = 0.5f;
-    controllerSettings->mDifferentials[0].mLimitedSlipRatio = kOpenDiffSlip;
-    controllerSettings->mDifferentials[0].mEngineTorqueRatio = 0.0f;
-    controllerSettings->mDifferentials[1].mLeftWheel = 2;
-    controllerSettings->mDifferentials[1].mRightWheel = 3;
-    controllerSettings->mDifferentials[1].mLeftRightSplit = 0.5f;
-    controllerSettings->mDifferentials[1].mLimitedSlipRatio = kOpenDiffSlip;
-    controllerSettings->mDifferentials[1].mEngineTorqueRatio = 1.0f;
-    controllerSettings->mDifferentialLimitedSlipRatio = kOpenDiffSlip;
+    // Heavy vehicles already bake final_drive_ratio into gear ratios; avoid Jolt's 3.42x default multiplier.
+    const float diffRatio = (config.chassis.mass_kg > 5000.0f) ? 1.0f : 3.42f;
+    if (config.is_articulated) {
+        controllerSettings->mEngine.mInertia = 1.0f;
+        controllerSettings->mEngine.mMaxTorque = 0.0f; // 2H RWD default: rear axle drives
+        controllerSettings->mTransmission.mClutchStrength = 60.0f;
+        controllerSettings->mDifferentials.resize(1);
+        controllerSettings->mDifferentials[0].mLeftWheel = 0;
+        controllerSettings->mDifferentials[0].mRightWheel = 1;
+        controllerSettings->mDifferentials[0].mDifferentialRatio = diffRatio;
+        controllerSettings->mDifferentials[0].mLeftRightSplit = 0.5f;
+        controllerSettings->mDifferentials[0].mLimitedSlipRatio = kOpenDiffSlip;
+        controllerSettings->mDifferentials[0].mEngineTorqueRatio = 1.0f; // Jolt requires sum == 1.0; 2H disconnects clutch/gear
+        controllerSettings->mDifferentialLimitedSlipRatio = kOpenDiffSlip;
+    } else {
+        controllerSettings->mDifferentials.resize(2);
+        controllerSettings->mDifferentials[0].mLeftWheel = 0;
+        controllerSettings->mDifferentials[0].mRightWheel = 1;
+        controllerSettings->mDifferentials[0].mDifferentialRatio = diffRatio;
+        controllerSettings->mDifferentials[0].mLeftRightSplit = 0.5f;
+        controllerSettings->mDifferentials[0].mLimitedSlipRatio = kOpenDiffSlip;
+        controllerSettings->mDifferentials[0].mEngineTorqueRatio = 0.0f;
+        controllerSettings->mDifferentials[1].mLeftWheel = 2;
+        controllerSettings->mDifferentials[1].mRightWheel = 3;
+        controllerSettings->mDifferentials[1].mDifferentialRatio = diffRatio;
+        controllerSettings->mDifferentials[1].mLeftRightSplit = 0.5f;
+        controllerSettings->mDifferentials[1].mLimitedSlipRatio = kOpenDiffSlip;
+        controllerSettings->mDifferentials[1].mEngineTorqueRatio = 1.0f;
+        controllerSettings->mDifferentialLimitedSlipRatio = kOpenDiffSlip;
+    }
     vehicleSettings.mController = controllerSettings;
 
     JPH::VehicleConstraint* constraint = nullptr;
@@ -984,7 +1626,9 @@ bool PhysicsWorld::createSuspendedVehicle(
         }
         constraint = new JPH::VehicleConstraint(bodyLock.GetBody(), vehicleSettings);
     }
+    impl_->wheel_body_filter.owner = impl_.get();
     auto* collisionTester = new JPH::VehicleCollisionTesterCastCylinder(Layers::MOVING);
+    collisionTester->SetBodyFilter(&impl_->wheel_body_filter);
     constraint->SetVehicleCollisionTester(collisionTester);
     if (auto* wvController = static_cast<JPH::WheeledVehicleController*>(constraint->GetController())) {
         Impl* implRaw = impl_.get();
@@ -1025,7 +1669,9 @@ bool PhysicsWorld::createSuspendedVehicle(
                 const float sandLongCurve = 0.85f - 0.13f * (absSlip / (absSlip + 0.85f));
                 const float longGripMul = 1.0f + sand * (sandLongCurve - 1.0f);
                 const float latGripMul = 1.0f - 0.22f * sand;
-                const float effectiveLongFriction = std::max(inLongitudinalFriction, sand * 0.42f);
+                const float wheelRadius = (implRaw && inWheelIndex < 4) ? implRaw->wheel_radii[inWheelIndex] : 0.389f;
+                const float sandFloor = (wheelRadius > 0.55f) ? 0.86f : 0.42f;
+                const float effectiveLongFriction = std::max(inLongitudinalFriction, sand * sandFloor);
                 float baseLongImpulse = effectiveLongFriction * inSuspensionImpulse * longGripMul;
                 float baseLatImpulse = inLateralFriction * inSuspensionImpulse * latGripMul;
                 if (onIce) {
@@ -1035,17 +1681,19 @@ bool PhysicsWorld::createSuspendedVehicle(
 
                 if (snowDepth > 0.004f) {
                     const float snowCover = std::clamp(snowDepth / 0.030f, 0.0f, 1.0f);
-                    // Powder gives moderate grip; packed ruts polish slicker; wet slush is most slippery
-                    const float powderLong = 0.62f;
-                    const float packedLong = 0.38f;
+                    // Deep fresh powder loses shear strength dramatically compared to shallow snow;
+                    // packed ruts polish slicker; wet slush is most slippery.
+                    const float deepSnowFactor = std::clamp((snowDepth - 0.35f) / 1.15f, 0.0f, 1.0f);
+                    const float powderLong = 0.62f - 0.28f * deepSnowFactor; // 0.62 shallow -> 0.34 at >= 1.5 m
+                    const float packedLong = 0.38f - 0.12f * deepSnowFactor;
                     const float snowLongMu = std::max(
-                        0.26f,
+                        0.22f,
                         (powderLong + (packedLong - powderLong) * snowComp) * (1.0f - 0.32f * snowWet)
                     );
-                    const float powderLat = 0.58f;
-                    const float packedLat = 0.34f;
+                    const float powderLat = 0.58f - 0.22f * deepSnowFactor;
+                    const float packedLat = 0.34f - 0.10f * deepSnowFactor;
                     const float snowLatMu = std::max(
-                        0.22f,
+                        0.20f,
                         (powderLat + (packedLat - powderLat) * snowComp) * (1.0f - 0.34f * snowWet)
                     );
                     const float snowLongImpulse = snowLongMu * inSuspensionImpulse;
@@ -1106,36 +1754,49 @@ bool PhysicsWorld::createSuspendedVehicle(
                     static_cast<JPH::WheelWV*>(wheels[wi])->mBrakeImpulse = 1.0f;
                 }
 
-                // Mechanical shaft coupling for locked axle differentials and locked 4H center transfer case
-                // (prevents single unloaded wheels from spiking above redline and rebounding opposite wheels).
+                // Mechanical shaft coupling for locked axle differentials and locked 4H/4L center transfer case
+                // (prevents single unloaded wheels from spiking above redline and alternating spin).
                 if (wheels.size() == 4 && ctx.mDeltaTime > 0.0f) {
-                    if (implRaw->diff_locks_enabled) {
-                        const float axleAlpha = 1.0f - std::exp(-ctx.mDeltaTime / 0.025f);
-                        for (std::size_t axle = 0; axle < 2; ++axle) {
-                            const std::size_t wiL = axle * 2;
-                            const std::size_t wiR = axle * 2 + 1;
-                            if (!implRaw->wheel_frozen[wiL] && !implRaw->wheel_frozen[wiR]) {
-                                const float wL = wheels[wiL]->GetAngularVelocity();
-                                const float wR = wheels[wiR]->GetAngularVelocity();
-                                const float avg = 0.5f * (wL + wR);
-                                wheels[wiL]->SetAngularVelocity(wL + (avg - wL) * axleAlpha);
-                                wheels[wiR]->SetAngularVelocity(wR + (avg - wR) * axleAlpha);
+                    const bool hardSpool = (implRaw->chassis_mass_kg > 5000.0f);
+                    if (implRaw->diff_locks_enabled && implRaw->four_wheel_drive_enabled && frozenCount == 0 && hardSpool) {
+                        const float commonOmega = 0.25f * (
+                            wheels[0]->GetAngularVelocity() + wheels[1]->GetAngularVelocity() +
+                            wheels[2]->GetAngularVelocity() + wheels[3]->GetAngularVelocity()
+                        );
+                        for (std::size_t wi = 0; wi < 4; ++wi) {
+                            wheels[wi]->SetAngularVelocity(commonOmega);
+                        }
+                    } else {
+                        const float axleTau = hardSpool ? 0.008f : 0.025f;
+                        const float centerTau = (hardSpool && implRaw->diff_locks_enabled) ? 0.012f : 0.045f;
+                        if (implRaw->diff_locks_enabled) {
+                            const float axleAlpha = 1.0f - std::exp(-ctx.mDeltaTime / axleTau);
+                            for (std::size_t axle = 0; axle < 2; ++axle) {
+                                const std::size_t wiL = axle * 2;
+                                const std::size_t wiR = axle * 2 + 1;
+                                if (!implRaw->wheel_frozen[wiL] && !implRaw->wheel_frozen[wiR]) {
+                                    const float wL = wheels[wiL]->GetAngularVelocity();
+                                    const float wR = wheels[wiR]->GetAngularVelocity();
+                                    const float avg = 0.5f * (wL + wR);
+                                    wheels[wiL]->SetAngularVelocity(wL + (avg - wL) * axleAlpha);
+                                    wheels[wiR]->SetAngularVelocity(wR + (avg - wR) * axleAlpha);
+                                }
                             }
                         }
-                    }
-                    if (implRaw->four_wheel_drive_enabled && frozenCount == 0) {
-                        const float centerAlpha = 1.0f - std::exp(-ctx.mDeltaTime / 0.045f);
-                        const float w0 = wheels[0]->GetAngularVelocity();
-                        const float w1 = wheels[1]->GetAngularVelocity();
-                        const float w2 = wheels[2]->GetAngularVelocity();
-                        const float w3 = wheels[3]->GetAngularVelocity();
-                        const float frontAvg = 0.5f * (w0 + w1);
-                        const float rearAvg = 0.5f * (w2 + w3);
-                        const float shift = 0.5f * (rearAvg - frontAvg) * centerAlpha;
-                        wheels[0]->SetAngularVelocity(w0 + shift);
-                        wheels[1]->SetAngularVelocity(w1 + shift);
-                        wheels[2]->SetAngularVelocity(w2 - shift);
-                        wheels[3]->SetAngularVelocity(w3 - shift);
+                        if (implRaw->four_wheel_drive_enabled && frozenCount == 0) {
+                            const float centerAlpha = 1.0f - std::exp(-ctx.mDeltaTime / centerTau);
+                            const float w0 = wheels[0]->GetAngularVelocity();
+                            const float w1 = wheels[1]->GetAngularVelocity();
+                            const float w2 = wheels[2]->GetAngularVelocity();
+                            const float w3 = wheels[3]->GetAngularVelocity();
+                            const float frontAvg = 0.5f * (w0 + w1);
+                            const float rearAvg = 0.5f * (w2 + w3);
+                            const float shift = 0.5f * (rearAvg - frontAvg) * centerAlpha;
+                            wheels[0]->SetAngularVelocity(w0 + shift);
+                            wheels[1]->SetAngularVelocity(w1 + shift);
+                            wheels[2]->SetAngularVelocity(w2 - shift);
+                            wheels[3]->SetAngularVelocity(w3 - shift);
+                        }
                     }
                 }
 
@@ -1164,6 +1825,18 @@ bool PhysicsWorld::createSuspendedVehicle(
                         }
                     }
                 }
+                if (wheels.size() == 4 && ctx.mDeltaTime > 0.0f) {
+                    JPH::Vec3 wheelDriveForceXZ = JPH::Vec3::sZero();
+                    const float subDt = std::max(1.0e-4f, ctx.mDeltaTime);
+                    for (const JPH::Wheel* w : wheels) {
+                        if (w && w->HasContact()) {
+                            const float fN = w->GetLongitudinalLambda() / subDt;
+                            const JPH::Vec3 ld = w->GetContactLongitudinal();
+                            wheelDriveForceXZ += JPH::Vec3(ld.GetX(), 0.0f, ld.GetZ()) * fN;
+                        }
+                    }
+                    implRaw->last_substep_drive_force_xz = wheelDriveForceXZ;
+                }
             }
         );
     }
@@ -1173,6 +1846,155 @@ bool PhysicsWorld::createSuspendedVehicle(
 
     impl_->physics_system->AddConstraint(constraint);
     impl_->physics_system->AddStepListener(constraint);
+
+    if (config.is_articulated) {
+        JPH::VehicleConstraintSettings rearVehicleSettings;
+        rearVehicleSettings.mUp = JPH::Vec3(0.0f, 1.0f, 0.0f);
+        rearVehicleSettings.mForward = JPH::Vec3(0.0f, 0.0f, -1.0f);
+        rearVehicleSettings.mMaxPitchRollAngle = JPH::JPH_PI;
+        rearVehicleSettings.mWheels.reserve(2);
+        // Scale rear frequency for actual articulated load split and lever arm so all 4 wheels
+        // settle level (~0.40 m length, ~45-52% comp) with zero tire-to-fender clipping.
+        auto* wheelRL = buildWheelSettings(2);
+        auto* wheelRR = buildWheelSettings(3);
+        wheelRL->mSuspensionSpring.mFrequency *= 1.80f;
+        wheelRR->mSuspensionSpring.mFrequency *= 1.80f;
+        rearVehicleSettings.mWheels.push_back(wheelRL);
+        rearVehicleSettings.mWheels.push_back(wheelRR);
+        if (config.rear_anti_roll_bar_stiffness_nm > 0.0f) {
+            JPH::VehicleAntiRollBar rearBar;
+            rearBar.mLeftWheel = 0;
+            rearBar.mRightWheel = 1;
+            rearBar.mStiffness = config.rear_anti_roll_bar_stiffness_nm;
+            rearVehicleSettings.mAntiRollBars.push_back(rearBar);
+        }
+        auto* rearCtrlSettings = new JPH::WheeledVehicleControllerSettings();
+        rearCtrlSettings->mEngine.mMaxTorque = config.engine_max_torque_nm; // 2H RWD default
+        rearCtrlSettings->mEngine.mMinRPM = config.engine_min_rpm;
+        rearCtrlSettings->mEngine.mMaxRPM = config.engine_max_rpm;
+        rearCtrlSettings->mEngine.mInertia = 1.0f;
+        rearCtrlSettings->mEngine.mNormalizedTorque = controllerSettings->mEngine.mNormalizedTorque;
+        rearCtrlSettings->mTransmission = controllerSettings->mTransmission;
+        rearCtrlSettings->mTransmission.mClutchStrength = 60.0f;
+        rearCtrlSettings->mDifferentials.resize(1);
+        rearCtrlSettings->mDifferentials[0].mLeftWheel = 0;
+        rearCtrlSettings->mDifferentials[0].mRightWheel = 1;
+        rearCtrlSettings->mDifferentials[0].mDifferentialRatio = diffRatio;
+        rearCtrlSettings->mDifferentials[0].mLeftRightSplit = 0.5f;
+        rearCtrlSettings->mDifferentials[0].mLimitedSlipRatio = kOpenDiffSlip;
+        rearCtrlSettings->mDifferentials[0].mEngineTorqueRatio = 1.0f;
+        rearCtrlSettings->mDifferentialLimitedSlipRatio = kOpenDiffSlip;
+        rearVehicleSettings.mController = rearCtrlSettings;
+
+        JPH::VehicleConstraint* rearConstraint = nullptr;
+        {
+            JPH::BodyLockWrite bodyLock(
+                impl_->physics_system->GetBodyLockInterface(),
+                impl_->rear_chassis_body_id
+            );
+            if (!bodyLock.Succeeded()) {
+                error = "Failed to lock rear chassis body when creating rear VehicleConstraint.";
+                return false;
+            }
+            rearConstraint = new JPH::VehicleConstraint(bodyLock.GetBody(), rearVehicleSettings);
+        }
+        rearConstraint->SetVehicleCollisionTester(collisionTester);
+        if (auto* frontCtrl = static_cast<JPH::WheeledVehicleController*>(constraint->GetController())) {
+            const auto sharedTireCb = frontCtrl->GetTireMaxImpulseCallback();
+            if (auto* rearCtrl = static_cast<JPH::WheeledVehicleController*>(rearConstraint->GetController())) {
+                rearCtrl->SetTireMaxImpulseCallback(
+                    [sharedTireCb](
+                        JPH::uint inWheelIndex,
+                        float& outLong,
+                        float& outLat,
+                        float inSusp,
+                        float inLongFric,
+                        float inLatFric,
+                        float inLongSlip,
+                        float inLatSlip,
+                        float inDt
+                    ) {
+                        sharedTireCb(inWheelIndex + 2u, outLong, outLat, inSusp, inLongFric, inLatFric, inLongSlip, inLatSlip, inDt);
+                    }
+                );
+            }
+        }
+        Impl* implRaw = impl_.get();
+        rearConstraint->SetPreStepCallback(
+            [implRaw](JPH::VehicleConstraint& vc, const JPH::PhysicsStepListenerContext& /*ctx*/) {
+                if (!implRaw) return;
+                auto& wheels = vc.GetWheels();
+                for (std::size_t wi = 0; wi < 2 && wi < wheels.size(); ++wi) {
+                    if (!implRaw->wheel_frozen[wi + 2]) continue;
+                    wheels[wi]->SetAngularVelocity(0.0f);
+                    wheels[wi]->SetRotationAngle(implRaw->wheel_locked_angle_rad[wi + 2]);
+                }
+            }
+        );
+        rearConstraint->SetPostStepCallback(
+            [implRaw](JPH::VehicleConstraint& vc, const JPH::PhysicsStepListenerContext& ctx) {
+                if (!implRaw) return;
+                auto& rWheels = vc.GetWheels();
+                int frozenCount = 0;
+                for (std::size_t wi = 0; wi < 2 && wi < rWheels.size(); ++wi) {
+                    if (!implRaw->wheel_frozen[wi + 2]) continue;
+                    ++frozenCount;
+                    rWheels[wi]->SetAngularVelocity(0.0f);
+                    rWheels[wi]->SetRotationAngle(implRaw->wheel_locked_angle_rad[wi + 2]);
+                    static_cast<JPH::WheelWV*>(rWheels[wi])->mBrakeImpulse = 1.0f;
+                }
+                if (implRaw->wheel_frozen[0]) ++frozenCount;
+                if (implRaw->wheel_frozen[1]) ++frozenCount;
+
+                // Hard-spool 4-wheel sync across front & rear articulated bodies in 4H+LOCK / 4L+LOCK
+                if (implRaw->vehicle_constraint && rWheels.size() == 2 &&
+                    implRaw->vehicle_constraint->GetWheels().size() == 2 &&
+                    ctx.mDeltaTime > 0.0f && frozenCount == 0 &&
+                    implRaw->diff_locks_enabled && implRaw->four_wheel_drive_enabled) {
+                    auto& fWheels = implRaw->vehicle_constraint->GetWheels();
+                    const float commonOmega = 0.25f * (
+                        fWheels[0]->GetAngularVelocity() + fWheels[1]->GetAngularVelocity() +
+                        rWheels[0]->GetAngularVelocity() + rWheels[1]->GetAngularVelocity()
+                    );
+                    fWheels[0]->SetAngularVelocity(commonOmega);
+                    fWheels[1]->SetAngularVelocity(commonOmega);
+                    rWheels[0]->SetAngularVelocity(commonOmega);
+                    rWheels[1]->SetAngularVelocity(commonOmega);
+                } else if (implRaw->diff_locks_enabled && rWheels.size() == 2 &&
+                           !implRaw->wheel_frozen[2] && !implRaw->wheel_frozen[3]) {
+                    const float avg = 0.5f * (rWheels[0]->GetAngularVelocity() + rWheels[1]->GetAngularVelocity());
+                    rWheels[0]->SetAngularVelocity(avg);
+                    rWheels[1]->SetAngularVelocity(avg);
+                }
+
+                // Combine front + rear wheel longitudinal forces for F3 force budget
+                if (ctx.mDeltaTime > 0.0f) {
+                    JPH::Vec3 totalDriveXZ = JPH::Vec3::sZero();
+                    const float subDt = std::max(1.0e-4f, ctx.mDeltaTime);
+                    if (implRaw->vehicle_constraint) {
+                        for (const JPH::Wheel* w : implRaw->vehicle_constraint->GetWheels()) {
+                            if (w && w->HasContact()) {
+                                const float fN = w->GetLongitudinalLambda() / subDt;
+                                const JPH::Vec3 ld = w->GetContactLongitudinal();
+                                totalDriveXZ += JPH::Vec3(ld.GetX(), 0.0f, ld.GetZ()) * fN;
+                            }
+                        }
+                    }
+                    for (const JPH::Wheel* w : rWheels) {
+                        if (w && w->HasContact()) {
+                            const float fN = w->GetLongitudinalLambda() / subDt;
+                            const JPH::Vec3 ld = w->GetContactLongitudinal();
+                            totalDriveXZ += JPH::Vec3(ld.GetX(), 0.0f, ld.GetZ()) * fN;
+                        }
+                    }
+                    implRaw->last_substep_drive_force_xz = totalDriveXZ;
+                }
+            }
+        );
+        impl_->rear_vehicle_constraint = rearConstraint;
+        impl_->physics_system->AddConstraint(rearConstraint);
+        impl_->physics_system->AddStepListener(rearConstraint);
+    }
 
     impl_->prev_wheel_lengths.fill(0.0f);
     impl_->last_wheel_velocities.fill(0.0f);
@@ -1471,9 +2293,10 @@ bool PhysicsWorld::stepFixed(float dt) {
                 !impl_->chassis_body_id.IsInvalid()) {
                 const float chassisSpeed =
                     impl_->physics_system->GetBodyInterface().GetLinearVelocity(impl_->chassis_body_id).Length();
-                if (chassisSpeed < 0.12f) {
-                    // Standstill hold prevents idle engine torque / buoyancy from spinning lightened wheels
-                    effectiveBrake = std::max(effectiveBrake, 0.35f);
+                const float holdSpeedThresh = (impl_->low_range_enabled && impl_->target_hand_brake_input < 0.5f) ? 1.0f : 0.12f;
+                if (chassisSpeed < holdSpeedThresh) {
+                    // Standstill / low-range engine-braking hold prevents roll-back on steep dunes
+                    effectiveBrake = std::max(effectiveBrake, (impl_->low_range_enabled && impl_->target_hand_brake_input < 0.5f) ? 1.0f : 0.35f);
                 }
             }
             float effectiveForward = impl_->current_forward_input;
@@ -1485,16 +2308,78 @@ bool PhysicsWorld::stepFixed(float dt) {
                     effectiveForward = sign * std::pow(absFwd, 1.45f);
                 }
             }
-            controller->SetDriverInput(
-                effectiveForward,
-                effectiveRightInput,
-                effectiveBrake,
-                impl_->current_hand_brake_input
-            );
+            if (impl_->is_articulated && impl_->articulation_constraint) {
+                // Hydraulic articulation steering drives yaw around +Y; front/rear wheels have 0 knuckle steer.
+                const float targetYaw = effectiveRightInput * impl_->max_articulation_steer_rad;
+                impl_->articulation_constraint->SetTargetOrientationCS(
+                    JPH::Quat::sRotation(JPH::Vec3::sAxisY(), targetYaw)
+                );
+                // Explicitly wake both articulated bodies whenever steering is requested or the hinge
+                // has not yet reached its target angle, so Jolt sleep never locks stationary steering.
+                bool needsWake = std::abs(impl_->target_steering_input) > 0.01f ||
+                    std::abs(effectiveRightInput) > 0.01f;
+                if (!needsWake && !impl_->chassis_body_id.IsInvalid() && !impl_->rear_chassis_body_id.IsInvalid()) {
+                    const JPH::BodyInterface& biRead = impl_->physics_system->GetBodyInterface();
+                    const JPH::Quat fRot = biRead.GetRotation(impl_->chassis_body_id).Normalized();
+                    const JPH::Quat rRot = biRead.GetRotation(impl_->rear_chassis_body_id).Normalized();
+                    const JPH::Vec3 fRel = (fRot.Conjugated() * rRot) * JPH::Vec3(0.0f, 0.0f, -1.0f);
+                    const float curYaw = std::atan2(fRel.GetX(), -fRel.GetZ());
+                    if (std::abs(curYaw - targetYaw) > 0.01f) {
+                        needsWake = true;
+                    }
+                }
+                if (needsWake) {
+                    JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+                    if (!impl_->chassis_body_id.IsInvalid()) {
+                        bodyInterface.ActivateBody(impl_->chassis_body_id);
+                    }
+                    if (!impl_->rear_chassis_body_id.IsInvalid()) {
+                        bodyInterface.ActivateBody(impl_->rear_chassis_body_id);
+                    }
+                }
+                const float frontForward = impl_->four_wheel_drive_enabled ? effectiveForward : 0.0f;
+                if (!impl_->four_wheel_drive_enabled) {
+                    // Keep front transmission in neutral with disconnected clutch in 2H so Jolt's
+                    // idle-RPM engine constraint never drags the front axle forward.
+                    controller->GetTransmission().Set(0, 0.0f);
+                }
+                controller->SetDriverInput(
+                    frontForward,
+                    0.0f,
+                    effectiveBrake,
+                    impl_->current_hand_brake_input
+                );
+                if (impl_->rear_vehicle_constraint) {
+                    if (auto* rearCtrl = static_cast<JPH::WheeledVehicleController*>(
+                            impl_->rear_vehicle_constraint->GetController())) {
+                        rearCtrl->SetDriverInput(
+                            effectiveForward,
+                            0.0f,
+                            effectiveBrake,
+                            impl_->current_hand_brake_input
+                        );
+                    }
+                }
+            } else {
+                controller->SetDriverInput(
+                    effectiveForward,
+                    effectiveRightInput,
+                    effectiveBrake,
+                    impl_->current_hand_brake_input
+                );
+            }
         }
 
-        const auto& wheels = impl_->vehicle_constraint->GetWheels();
-        if (wheels.size() == 4) {
+        impl_->last_force_budget = ForceBudgetTelemetry{};
+        impl_->wheel_longitudinal_force_n.fill(0.0f);
+
+        const std::size_t wheelTotal = impl_->totalWheelCount();
+        if (wheelTotal == 4) {
+            std::array<JPH::Wheel*, 4> wheelPtrs{
+                impl_->getWheelPtr(0), impl_->getWheelPtr(1),
+                impl_->getWheelPtr(2), impl_->getWheelPtr(3)
+            };
+            const auto& wheels = wheelPtrs;
             for (std::size_t i = 0; i < 4; ++i) {
                 impl_->prev_wheel_lengths[i] = wheels[i]->GetSuspensionLength();
             }
@@ -1542,7 +2427,13 @@ bool PhysicsWorld::stepFixed(float dt) {
                         if (impl_->snow_system) {
                             snowSample = impl_->snow_system->sampleAt(cpX, cpZ, impl_->ice_system);
                         }
-                        impl_->wheel_snow_depth_m[i] = snowSample.effective_depth_m;
+                        // Preserve ambient depth strictly on untouched cells; drop cleanly to actual
+                        // remaining effective_depth_m once a cell is substantially cleared (>= 0.55).
+                        const float untouchedWheel = snowSample.on_open_water
+                            ? 0.0f
+                            : std::clamp(1.0f - snowSample.cleared_factor / 0.55f, 0.0f, 1.0f);
+                        const float ambientSnowAtWheel = snowSample.global_depth_m * untouchedWheel;
+                        impl_->wheel_snow_depth_m[i] = std::max(snowSample.effective_depth_m, ambientSnowAtWheel);
                         impl_->wheel_snow_compaction[i] = snowSample.compacted_ratio;
                         impl_->wheel_snow_wetness[i] = snowSample.wetness;
 
@@ -1564,16 +2455,21 @@ bool PhysicsWorld::stepFixed(float dt) {
                             existingRutDepth = dC * 0.50f + (dF + dB) * 0.25f;
                         }
 
+                        const float wheelWidth = std::max(0.20f, w->GetSettings()->mWidth);
+                        const float flotationScale = std::clamp(0.26f / wheelWidth, 0.45f, 1.0f);
+                        const float maxSandSink = 0.32f * flotationScale;
+                        const float maxExtraSandSink = std::max(0.05f, maxSandSink - 0.03f);
                         if (sandFactor > 0.25f) {
-                            const float baseSink = 0.03f * sandFactor;
+                            const float baseSink = 0.03f * sandFactor * (0.50f + 0.50f * flotationScale);
                             const float slip = std::isfinite(wv->mLongitudinalSlip) ? std::abs(wv->mLongitudinalSlip) : 0.0f;
                             const float rimSpeed = std::abs(w->GetAngularVelocity()) * impl_->wheel_radii[i];
                             const float spinExcess = std::max(0.0f, rimSpeed - groundSpeed);
                             if (groundSpeed < 1.5f && (slip > 0.35f || spinExcess > 1.2f) && rimSpeed > 0.6f) {
-                                // Spinning in place digs progressively down to 0.32 m (~2.5-3.5 s at full throttle)
+                                // Spinning in place digs progressively down to maxSandSink (scaled by tire flotation area)
                                 const float speedAtten = 1.0f - (groundSpeed / 1.5f) * 0.40f;
-                                const float digRate = (0.075f + 0.028f * std::min(spinExcess, 6.0f)) * sandFactor * speedAtten;
-                                impl_->wheel_extra_sinkage_m[i] = std::min(0.29f, impl_->wheel_extra_sinkage_m[i] + digRate * dt);
+                                const float digRate = (0.075f + 0.028f * std::min(spinExcess, 6.0f)) *
+                                    sandFactor * speedAtten * (flotationScale * flotationScale);
+                                impl_->wheel_extra_sinkage_m[i] = std::min(maxExtraSandSink, impl_->wheel_extra_sinkage_m[i] + digRate * dt);
                                 impl_->wheel_dig_rate_mps[i] = digRate;
                             } else if (groundSpeed >= 0.25f && slip <= 0.35f) {
                                 // Climbing out of the dug rut proportionally to actual horizontal distance traveled
@@ -1583,7 +2479,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                             } else {
                                 impl_->wheel_dig_rate_mps[i] = 0.0f;
                             }
-                            impl_->wheel_own_sinkage_m[i] = std::min(0.32f, baseSink + impl_->wheel_extra_sinkage_m[i]);
+                            impl_->wheel_own_sinkage_m[i] = std::min(maxSandSink, baseSink + impl_->wheel_extra_sinkage_m[i]);
                         } else {
                             impl_->wheel_dig_rate_mps[i] = 0.0f;
                             impl_->wheel_extra_sinkage_m[i] = std::max(0.0f, impl_->wheel_extra_sinkage_m[i] - 0.25f * dt);
@@ -1591,7 +2487,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                         }
                         // Smoothly filter effective support drop (tau = 0.28 s) for sand/dirt ruts (tires sit physically on ground inside raised visual snow)
                         const float targetEffectiveSinkage = std::min(
-                            0.32f,
+                            maxSandSink,
                             std::max(impl_->wheel_own_sinkage_m[i], existingRutDepth)
                         );
                         impl_->wheel_sinkage_m[i] += (targetEffectiveSinkage - impl_->wheel_sinkage_m[i]) * sinkSmoothAlpha;
@@ -1611,12 +2507,14 @@ bool PhysicsWorld::stepFixed(float dt) {
                         const float rutCompactionRelief = (!activelyDigging && existingRutDepth > 0.02f)
                             ? (std::clamp(existingRutDepth / 0.12f, 0.0f, 1.0f) * 0.45f)
                             : 0.0f;
-                        const float sandDrag = sandFactor * (
+                        const float sandDragScale = flotationScale * flotationScale;
+                        const float sandDrag = sandFactor * sandDragScale * (
                             0.07f * (1.0f - rutCompactionRelief) +
-                            0.65f * (impl_->wheel_sinkage_m[i] / 0.32f)
+                            0.65f * (impl_->wheel_sinkage_m[i] / std::max(0.10f, maxSandSink))
                         );
-                        // Deep snow plowing resistance scales with loose un-cleared snow depth & wetness (slush is heavier than dry powder)
-                        const float snowDepthNorm = std::clamp(snowSample.effective_depth_m / 0.28f, 0.0f, 1.8f);
+                        // Deep snow plowing resistance scales with loose un-cleared snow depth relative to wheel radius & wetness
+                        const float wheelSnowScale = std::max(0.28f, 0.72f * impl_->wheel_radii[i]);
+                        const float snowDepthNorm = std::clamp(snowSample.effective_depth_m / wheelSnowScale, 0.0f, 1.8f);
                         const float snowDrag = snowDepthNorm * (0.09f + 0.16f * snowSample.wetness);
 
                         // Smooth sand & snow rolling/plowing resistance purely opposing actual wheel angular velocity,
@@ -1644,13 +2542,25 @@ bool PhysicsWorld::stepFixed(float dt) {
                             const float distSq = dxCarve * dxCarve + dzCarve * dzCarve;
                             if (!hasPrev || distSq >= (0.05f * 0.05f) ||
                                 (absWheelOmega > 1.5f && snowSample.cleared_factor < 0.70f)) {
-                                impl_->snow_system->carveWheelRut(
-                                    cpX,
-                                    cpZ,
-                                    impl_->wheel_radii[i],
-                                    w->GetSettings()->mWidth,
-                                    normalForceN / 9.81f
-                                );
+                                if (hasPrev) {
+                                    impl_->snow_system->carveWheelRutSegment(
+                                        impl_->wheel_last_snow_carve_xz[i][0],
+                                        impl_->wheel_last_snow_carve_xz[i][1],
+                                        cpX,
+                                        cpZ,
+                                        impl_->wheel_radii[i],
+                                        w->GetSettings()->mWidth,
+                                        normalForceN / 9.81f
+                                    );
+                                } else {
+                                    impl_->snow_system->carveWheelRut(
+                                        cpX,
+                                        cpZ,
+                                        impl_->wheel_radii[i],
+                                        w->GetSettings()->mWidth,
+                                        normalForceN / 9.81f
+                                    );
+                                }
                                 impl_->wheel_last_snow_carve_xz[i] = {cpX, cpZ};
                                 impl_->wheel_has_last_snow_carve[i] = true;
                             }
@@ -1676,6 +2586,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                             const float guideForceMag = std::clamp(latGrad * 2400.0f, -1350.0f, 1350.0f) *
                                 rutDepthWeight * steerEscape * moveScale;
                             if (std::abs(guideForceMag) > 1.0f) {
+                                impl_->last_force_budget.rut_wall_drag_n += std::abs(guideForceMag);
                                 bodyInterface.AddForce(
                                     impl_->chassis_body_id,
                                     latDir * guideForceMag,
@@ -1695,6 +2606,9 @@ bool PhysicsWorld::stepFixed(float dt) {
                                             0.48f * snowDrag * snowChassisMoveScale) * normalForceN;
                         const float maxAntiReversalForce = (0.45f * maxWheelImpulsePerContact * absVLong) / dt;
                         rrForceMag = std::min(rrForceMag, maxAntiReversalForce);
+                        if (sandFactor > 0.01f) {
+                            impl_->last_force_budget.sand_rolling_drag_n += rrForceMag;
+                        }
                         const JPH::Vec3 rrForce = longDir * (vLong > 0.0f ? -rrForceMag : rrForceMag);
                         bodyInterface.AddForce(
                             impl_->chassis_body_id,
@@ -1762,6 +2676,7 @@ bool PhysicsWorld::stepFixed(float dt) {
             const float cellMass = impl_->chassis_mass_kg / 18.0f;
             const float maxCellBuoyancyForce = cellMass * wc.max_buoyancy_accel;
             constexpr float kGravity = 9.81f;
+            const float waterMassScale = std::clamp(impl_->chassis_mass_kg / 1900.0f, 0.5f, 8.0f);
             const float vehicleWeightN = impl_->chassis_mass_kg * kGravity;
             const float maxTotalBuoyancyN =
                 vehicleWeightN * std::clamp(wc.max_buoyancy_weight_fraction, 0.0f, 1.0f) * wc.buoyancy_scale;
@@ -1808,7 +2723,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                         const float ptSpeed = ptVel.Length();
                         JPH::Vec3 dragForce = JPH::Vec3::sZero();
                         if (ptSpeed > 1.0e-4f && std::isfinite(ptSpeed)) {
-                            const float rawDrag = sub * ((wc.linear_drag / 18.0f) + (wc.quadratic_drag / 18.0f) * ptSpeed);
+                            const float rawDrag = sub * waterMassScale * ((wc.linear_drag / 18.0f) + (wc.quadratic_drag / 18.0f) * ptSpeed);
                             const float maxAntiRev = (0.85f * cellMass * ptSpeed) / dt;
                             const float clampedDrag = std::min(rawDrag * ptSpeed, maxAntiRev);
                             dragForce = ptVel * (-clampedDrag / ptSpeed);
@@ -1817,7 +2732,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                             const float vy = ptVel.GetY();
                             const float absVy = std::abs(vy);
                             if (absVy > 1.0e-4f) {
-                                const float heaveDrag = sub * (wc.linear_drag / 18.0f) * 2.8f * absVy;
+                                const float heaveDrag = sub * waterMassScale * (wc.linear_drag / 18.0f) * 2.8f * absVy;
                                 const float maxHeaveAntiRev = (0.85f * cellMass * absVy) / dt;
                                 const float clampedHeave = std::min(heaveDrag, maxHeaveAntiRev);
                                 dragForce += JPH::Vec3(0.0f, (vy > 0.0f ? -clampedHeave : clampedHeave), 0.0f);
@@ -1825,6 +2740,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                         }
 
                         const JPH::Vec3 totalCellForce = JPH::Vec3(0.0f, buoyMag, 0.0f) + dragForce;
+                        impl_->last_force_budget.water_drag_n += dragForce.Length();
                         bodyInterface.AddForce(
                             impl_->chassis_body_id,
                             totalCellForce,
@@ -1837,7 +2753,7 @@ bool PhysicsWorld::stepFixed(float dt) {
 
             const float avgSub = subSum / 18.0f;
             if (avgSub > 0.0f) {
-                const JPH::Vec3 angDragTorque = chassisOmega * (-wc.angular_drag * avgSub);
+                const JPH::Vec3 angDragTorque = chassisOmega * (-wc.angular_drag * waterMassScale * avgSub);
                 bodyInterface.AddTorque(
                     impl_->chassis_body_id,
                     angDragTorque,
@@ -1855,14 +2771,14 @@ bool PhysicsWorld::stepFixed(float dt) {
             sample.chassis_speed_mps = std::isfinite(chassisVel.Length()) ? chassisVel.Length() : 0.0f;
 
             if (impl_->vehicle_constraint) {
-                const auto& wheels = impl_->vehicle_constraint->GetWheels();
+                const std::size_t wheelTotal = impl_->totalWheelCount();
+                std::array<JPH::Wheel*, 4> wheels{
+                    impl_->getWheelPtr(0), impl_->getWheelPtr(1),
+                    impl_->getWheelPtr(2), impl_->getWheelPtr(3)
+                };
                 const float wheelMassShare = impl_->chassis_mass_kg / 4.0f;
-                for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
-                    const JPH::RMat44 wMat = impl_->vehicle_constraint->GetWheelWorldTransform(
-                        static_cast<JPH::uint>(wi),
-                        JPH::Vec3(1.0f, 0.0f, 0.0f),
-                        JPH::Vec3(0.0f, 1.0f, 0.0f)
-                    );
+                for (std::size_t wi = 0; wi < 4 && wi < wheelTotal; ++wi) {
+                    const JPH::RMat44 wMat = impl_->getWheelWorldTransform(wi);
                     const JPH::RVec3 wPos = wMat.GetTranslation();
                     const float wx = static_cast<float>(wPos.GetX());
                     const float wy = static_cast<float>(wPos.GetY());
@@ -1910,10 +2826,11 @@ bool PhysicsWorld::stepFixed(float dt) {
                             totalBuoyancyForceN += wheelBuoyMag;
                             JPH::Vec3 fWheel(0.0f, wheelBuoyMag, 0.0f);
                             if (wSpeed > 1.0e-4f && std::isfinite(wSpeed)) {
-                                const float rawWheelDrag = subW * wc.wheel_drag * (1.0f + 0.5f * wSpeed);
+                                const float rawWheelDrag = subW * wc.wheel_drag * waterMassScale * (1.0f + 0.5f * wSpeed);
                                 const float maxWheelAntiRev = (0.85f * wheelMassShare * wSpeed) / dt;
                                 const float clampedWheelDrag = std::min(rawWheelDrag * wSpeed, maxWheelAntiRev);
                                 fWheel += wVel * (-clampedWheelDrag / wSpeed);
+                                impl_->last_force_budget.water_drag_n += clampedWheelDrag;
                             }
                             bodyInterface.AddForce(
                                 impl_->chassis_body_id,
@@ -1943,16 +2860,26 @@ bool PhysicsWorld::stepFixed(float dt) {
         const JPH::Vec3 fwd = rootRot * JPH::Vec3(0.0f, 0.0f, -1.0f);
         const float iceSurfaceY = impl_->water_config.water_level_y;
 
-        const auto& wheels = impl_->vehicle_constraint->GetWheels();
+        const std::size_t wheelTotal = impl_->totalWheelCount();
+        std::array<JPH::Wheel*, 4> wheels{
+            impl_->getWheelPtr(0), impl_->getWheelPtr(1),
+            impl_->getWheelPtr(2), impl_->getWheelPtr(3)
+        };
         bool anyWheelOnIce = false;
         bool brokeAnyIceThisStep = false;
         std::array<float, 4> wheelIceThickM{0.0f, 0.0f, 0.0f, 0.0f};
         std::array<std::array<float, 2>, 4> wheelXZ{};
 
-        for (std::size_t wi = 0; wi < 4 && wi < wheels.size(); ++wi) {
+        for (std::size_t wi = 0; wi < 4 && wi < wheelTotal; ++wi) {
             const bool wasOnIce = impl_->wheel_on_ice[wi];
-            const JPH::Vec3 ap = wheels[wi]->GetSettings()->mPosition;
-            const JPH::RVec3 wAttach = rootPos + JPH::RVec3(rootRot * ap);
+            const JPH::Wheel* iceW = impl_->getWheelPtr(wi);
+            const JPH::Vec3 ap = iceW->GetSettings()->mPosition;
+            JPH::RVec3 bPos = rootPos;
+            JPH::Quat bRot = rootRot;
+            if (impl_->is_articulated && wi >= 2 && !impl_->rear_chassis_body_id.IsInvalid()) {
+                bodyInterface.GetPositionAndRotation(impl_->rear_chassis_body_id, bPos, bRot);
+            }
+            const JPH::RVec3 wAttach = bPos + JPH::RVec3(bRot * ap);
             const float wx = static_cast<float>(wAttach.GetX());
             const float wz = static_cast<float>(wAttach.GetZ());
             wheelXZ[wi] = {wx, wz};
@@ -2090,14 +3017,21 @@ bool PhysicsWorld::stepFixed(float dt) {
         const bool wasFrontLocked = impl_->wheel_frozen[0] || impl_->wheel_frozen[1];
 
         float maxEngTorque = 360.0f;
-        float gearRatioAbs = kBaseFirstGearRatio;
+        const float baseFirstRatio = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->base_first_gear_ratio
+            : kBaseFirstGearRatio;
+        float gearRatioAbs = baseFirstRatio;
         if (auto* wvc = static_cast<JPH::WheeledVehicleController*>(
                 impl_->vehicle_constraint->GetController())) {
             maxEngTorque = wvc->GetEngine().mMaxTorque;
             const float curRatio = std::abs(wvc->GetTransmission().GetCurrentRatio());
+            const float effectiveLowRange = std::min(
+                kLowRangeRatio,
+                38.0f / std::max(std::abs(baseFirstRatio), 1.0f)
+            );
             const float intendedFirstRatio = impl_->low_range_enabled
-                ? (kBaseFirstGearRatio * kLowRangeRatio)
-                : kBaseFirstGearRatio;
+                ? (baseFirstRatio * effectiveLowRange)
+                : baseFirstRatio;
             gearRatioAbs = (curRatio > 0.1f)
                 ? curRatio
                 : ((std::abs(impl_->current_forward_input) > 0.05f || std::abs(impl_->target_drive_input) > 0.05f)
@@ -2261,6 +3195,9 @@ bool PhysicsWorld::stepFixed(float dt) {
         const auto& cfg = impl_->chassis_config;
         const float activeZLocal = reverseMode ? cfg.rear_bumper_z_offset_m : -cfg.front_bumper_z_offset_m;
         const float activeBumperBottom = reverseMode ? cfg.rear_bumper_bottom_y : cfg.front_bumper_bottom_y;
+        const float activeHalfWidth = (reverseMode && cfg.rear_bumper_half_width_m > 0.0f)
+            ? cfg.rear_bumper_half_width_m
+            : cfg.bumper_half_width_m;
         const JPH::RVec3 activeBumperWorld = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, activeBumperBottom, activeZLocal));
         const float bx = static_cast<float>(activeBumperWorld.GetX());
         const float bz = static_cast<float>(activeBumperWorld.GetZ());
@@ -2272,7 +3209,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                 bz,
                 travelDirX,
                 travelDirZ,
-                cfg.bumper_half_width_m,
+                activeHalfWidth,
                 activeBumperBottom,
                 groundSpeed,
                 reverseMode,
@@ -2285,33 +3222,113 @@ bool PhysicsWorld::stepFixed(float dt) {
         const float cx = static_cast<float>(rootPos.GetX());
         const float cz = static_cast<float>(rootPos.GetZ());
         const auto centerSnow = impl_->snow_system->sampleAt(cx, cz, impl_->ice_system);
+        // Flatten the trailing center snow ridge between left/right tire tracks down to underbody
+        // clearance AFTER sampling centerSnow so belly high-centering physics remain intact.
+        if (impl_->snow_system->depthMeters() > 0.004f && groundSpeed > 0.05f) {
+            if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
+                const float bellyHalfW = std::max(
+                    0.85f,
+                    std::max(
+                        std::abs(impl_->initial_vehicle_config->wheels[0].attachment_position[0]) -
+                            impl_->initial_vehicle_config->wheels[0].width * 0.12f,
+                        cfg.rear_bumper_half_width_m * 0.92f
+                    )
+                );
+                // Use live wheel-ground clearance capped safely at underbody_clearance_m so the
+                // flattened center strip always sits visibly beneath the axles, frame, and hitch.
+                const float frontClearance = std::clamp(cfg.underbody_clearance_m, 0.25f, cfg.underbody_clearance_m);
+                const JPH::RVec3 fCenter = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, 0.0f, -1.55f));
+                impl_->snow_system->flattenUnderbodySnow(
+                    static_cast<float>(fCenter.GetX()),
+                    static_cast<float>(fCenter.GetZ()),
+                    fwdX,
+                    fwdZ,
+                    bellyHalfW,
+                    1.75f,
+                    frontClearance
+                );
+                // Sweep the central articulation hinge gap so no spike protrudes even at ±35 deg yaw
+                impl_->snow_system->flattenUnderbodySnow(
+                    static_cast<float>(rootPos.GetX()),
+                    static_cast<float>(rootPos.GetZ()),
+                    fwdX,
+                    fwdZ,
+                    bellyHalfW + 0.12f,
+                    1.20f,
+                    frontClearance
+                );
+                JPH::RVec3 rPos = JPH::RVec3::sZero();
+                JPH::Quat rRot = JPH::Quat::sIdentity();
+                bodyInterface.GetPositionAndRotation(impl_->rear_chassis_body_id, rPos, rRot);
+                rRot = rRot.Normalized();
+                const JPH::Vec3 rFwd = rRot * JPH::Vec3(0.0f, 0.0f, -1.0f);
+                const float rfLen = std::hypot(rFwd.GetX(), rFwd.GetZ());
+                const float rfX = (rfLen > 1.0e-4f) ? (rFwd.GetX() / rfLen) : fwdX;
+                const float rfZ = (rfLen > 1.0e-4f) ? (rFwd.GetZ() / rfLen) : fwdZ;
+                const JPH::RVec3 rCenter = rPos + JPH::RVec3(rRot * JPH::Vec3(0.0f, 0.0f, 1.55f));
+                impl_->snow_system->flattenUnderbodySnow(
+                    static_cast<float>(rCenter.GetX()),
+                    static_cast<float>(rCenter.GetZ()),
+                    rfX,
+                    rfZ,
+                    bellyHalfW,
+                    1.75f,
+                    frontClearance
+                );
+            } else {
+                const float bellyHalfW = std::max(0.55f, cfg.bumper_half_width_m * 0.85f);
+                const float trailZ = reverseMode ? -1.15f : 1.15f;
+                const JPH::RVec3 tCenter = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, 0.0f, trailZ));
+                impl_->snow_system->flattenUnderbodySnow(
+                    static_cast<float>(tCenter.GetX()),
+                    static_cast<float>(tCenter.GetZ()),
+                    fwdX,
+                    fwdZ,
+                    bellyHalfW,
+                    0.85f,
+                    cfg.underbody_clearance_m
+                );
+            }
+        }
         const float snowWet = centerSnow.wetness;
-        const float effBellyClearance = std::max(0.20f, cfg.underbody_clearance_m + 0.11f - 0.14f * snowWet);
+        const float wheelScale = std::clamp(impl_->wheel_radii[0] / 0.389f, 0.7f, 2.5f);
+        const float massRatio = std::clamp(impl_->chassis_mass_kg / 1900.0f, 0.5f, 8.0f);
+        const float heavySnowCompBonus = 0.22f * std::max(0.0f, wheelScale - 1.0f);
+        const float effBellyClearance = std::max(
+            0.20f,
+            cfg.underbody_clearance_m + 0.11f + heavySnowCompBonus - 0.14f * snowWet
+        );
 
-        // Compute belly snow load/drag from center & wheel path snow above underbody clearance
+        // Compute belly snow load/drag from ambient/partially-cleared snow wall above underbody clearance
+        // (do not let flattenUnderbodySnow zero out belly drag when plowing through >1 m virgin snow!).
         const float avgWheelSnow = 0.25f * (
             impl_->wheel_snow_depth_m[0] + impl_->wheel_snow_depth_m[1] +
             impl_->wheel_snow_depth_m[2] + impl_->wheel_snow_depth_m[3]
         );
+        const float centerAmbientSnow = centerSnow.on_open_water
+            ? 0.0f
+            : (centerSnow.global_depth_m * std::clamp(1.0f - centerSnow.cleared_factor / 0.55f, 0.0f, 1.0f));
         const float underbellySnow = centerSnow.on_open_water
             ? 0.0f
-            : std::max(centerSnow.effective_depth_m, avgWheelSnow);
+            : std::max({centerSnow.effective_depth_m, centerAmbientSnow, avgWheelSnow});
         const float bellyExcess = std::max(0.0f, underbellySnow - effBellyClearance);
         const float scaledBellyExcess = bellyExcess * (1.0f + 1.45f * snowWet);
+        const float bellyUnloadRamp = 0.16f * (1.0f + 0.65f * std::max(0.0f, wheelScale - 1.0f));
+        const float maxBellyUnload = (massRatio > 2.0f) ? 0.74f : 0.92f;
 
-        // High-centering traction unloading: above passability limit (~0.50 m dry, ~0.32 m wet),
+        // High-centering traction unloading: above passability limit (~0.50 m dry for Defender, ~0.85+ m dry for K-700),
         // packed snow beneath the skidplate supports weight and reduces tire bite.
         const float bellyUnload = (impl_->snow_system->depthMeters() > 0.004f && !centerSnow.on_open_water)
-            ? std::clamp((scaledBellyExcess - 0.08f) / 0.16f, 0.0f, 0.92f)
+            ? std::clamp((scaledBellyExcess - 0.08f) / bellyUnloadRamp, 0.0f, maxBellyUnload)
             : 0.0f;
         for (std::size_t wi = 0; wi < 4; ++wi) {
             const float wBellyEx = std::max(0.0f, impl_->wheel_snow_depth_m[wi] - effBellyClearance) * (1.0f + 1.45f * snowWet);
-            const float wUnload = std::clamp((wBellyEx - 0.08f) / 0.16f, 0.0f, 0.92f);
+            const float wUnload = std::clamp((wBellyEx - 0.08f) / bellyUnloadRamp, 0.0f, maxBellyUnload);
             impl_->wheel_belly_unload[wi] = std::max(bellyUnload, wUnload);
         }
 
         const bool stuckNow = (bellyUnload >= 0.72f) ||
-            (plowRes.pile_volume_m3 > 0.50f && groundSpeed < 0.25f &&
+            (plowRes.pile_volume_m3 > (0.50f * std::sqrt(massRatio)) && groundSpeed < 0.25f &&
              std::abs(impl_->current_forward_input) > 0.20f);
         impl_->snow_actively_plowing = plowRes.actively_plowing;
         impl_->snow_reverse_plowing = reverseMode && plowRes.actively_plowing;
@@ -2320,7 +3337,7 @@ bool PhysicsWorld::stepFixed(float dt) {
         impl_->snow_underbody_stuck = stuckNow;
         impl_->snow_spray_speed_mps = groundSpeed;
 
-        const float hw = cfg.bumper_half_width_m;
+        const float hw = activeHalfWidth;
         const float bumperY = static_cast<float>(activeBumperWorld.GetY()) + 0.10f;
         impl_->snow_corner_left_world = {bx - rightX * hw, bumperY, bz - rightZ * hw};
         impl_->snow_corner_right_world = {bx + rightX * hw, bumperY, bz + rightZ * hw};
@@ -2330,14 +3347,31 @@ bool PhysicsWorld::stepFixed(float dt) {
         // Horizontal belly + bumper plow drag strictly when moving (zero forces when stationary < 0.05 m/s)
         if (groundSpeed >= 0.05f && !centerSnow.on_open_water && impl_->snow_system->depthMeters() > 0.004f) {
             const float speedRamp = std::clamp((groundSpeed - 0.05f) / 0.14f, 0.0f, 1.0f);
-            const float bellyDragN = std::clamp(scaledBellyExcess / 0.18f, 0.0f, 4.0f) * 3600.0f;
-            const float plowDragN =
+            const float dragMassScale = std::sqrt(massRatio);
+            const float bellyDragN = std::clamp(scaledBellyExcess / 0.18f, 0.0f, 8.0f) * 3600.0f * dragMassScale;
+            const auto leadingSnow = impl_->snow_system->sampleAt(
+                bx + travelDirX * 0.35f,
+                bz + travelDirZ * 0.35f,
+                impl_->ice_system
+            );
+            // Use actual remaining snow height at the active leading edge (direction-independent):
+            // full drag when entering untouched deep snow, near zero inside any cleared track.
+            const float snowWallAboveBumperM = leadingSnow.on_open_water
+                ? 0.0f
+                : std::max(0.0f, leadingSnow.effective_depth_m - activeBumperBottom);
+            const float plowWallScale = 1.0f + snowWallAboveBumperM * 1.40f;
+            const float plowDragN = (
                 plowRes.cutting_depth_m * (3400.0f + 3600.0f * snowWet) +
-                plowRes.pile_volume_m3 * (4200.0f + 3800.0f * snowWet);
+                plowRes.pile_volume_m3 * (4200.0f + 3800.0f * snowWet)) * dragMassScale * plowWallScale;
             const float rawDragN = (bellyDragN + plowDragN) * speedRamp;
             if (rawDragN > 1.0f) {
                 const float maxStepForceN = (0.65f * impl_->chassis_mass_kg * groundSpeed) / dt;
                 const float clampedDragN = std::min(rawDragN, maxStepForceN);
+                const float totalRaw = bellyDragN + plowDragN;
+                if (totalRaw > 1.0e-4f) {
+                    impl_->last_force_budget.belly_drag_n += clampedDragN * (bellyDragN / totalRaw);
+                    impl_->last_force_budget.plow_drag_n += clampedDragN * (plowDragN / totalRaw);
+                }
                 const JPH::Vec3 horizDir(chassisVel.GetX() / groundSpeed, 0.0f, chassisVel.GetZ() / groundSpeed);
                 const JPH::RVec3 forcePos = (plowDragN > bellyDragN)
                     ? JPH::RVec3(bx, bumperY, bz)
@@ -2360,6 +3394,101 @@ bool PhysicsWorld::stepFixed(float dt) {
         impl_->snow_spray_speed_mps = 0.0f;
     }
 
+    impl_->last_substep_drive_force_xz = JPH::Vec3::sZero();
+    bool treeContactOrUprootThisStep = false;
+    JPH::Vec3 preTreeVel = JPH::Vec3::sZero();
+    float preTreeHorizSpeed = 0.0f;
+    if (!impl_->chassis_body_id.IsInvalid()) {
+        preTreeVel = impl_->physics_system->GetBodyInterface().GetLinearVelocity(impl_->chassis_body_id);
+        preTreeHorizSpeed = std::hypot(preTreeVel.GetX(), preTreeVel.GetZ());
+    }
+
+    // Wheel-to-tree knock-down check: wheels never treat tree trunks as ramps,
+    // and heavy vehicles (>= 5000 kg) immediately uproot standing/bending trees on wheel contact.
+    if (impl_->vehicle_constraint && !impl_->chassis_body_id.IsInvalid() && !impl_->destructible_trees.empty()) {
+        if (impl_->totalWheelCount() == 4) {
+            constexpr float kTrunkRadiusM = 0.24f;
+            for (std::size_t wi = 0; wi < 4; ++wi) {
+                const JPH::Wheel* w = impl_->getWheelPtr(wi);
+                const float rW = impl_->wheel_radii[wi];
+                const float wheelRimSpeed = std::abs(w->GetAngularVelocity()) * rW;
+                if (preTreeHorizSpeed <= 0.20f && wheelRimSpeed <= 0.35f) {
+                    continue;
+                }
+                const JPH::RVec3 hubPos = impl_->getWheelWorldTransform(wi).GetTranslation();
+                const float wx = static_cast<float>(hubPos.GetX());
+                const float wy = static_cast<float>(hubPos.GetY());
+                const float wz = static_cast<float>(hubPos.GetZ());
+                const float contactThresh = rW * 0.85f + kTrunkRadiusM;
+                const float contactThreshSq = contactThresh * contactThresh;
+
+                for (std::size_t tidx = 0; tidx < impl_->destructible_trees.size(); ++tidx) {
+                    auto& rec = impl_->destructible_trees[tidx];
+                    if (rec.state != DestructibleTreeState::Standing &&
+                        rec.state != DestructibleTreeState::Bending) {
+                        continue;
+                    }
+                    const float tx = rec.config.world_position[0];
+                    const float ty = rec.config.world_position[1];
+                    const float tz = rec.config.world_position[2];
+                    if (wy + rW < ty - 0.25f || wy - rW > ty + 2.80f) {
+                        continue;
+                    }
+                    const float dx = tx - wx;
+                    const float dz = tz - wz;
+                    const float distSq = dx * dx + dz * dz;
+                    if (distSq >= contactThreshSq) {
+                        continue;
+                    }
+                    std::array<float, 3> pDirXZ{0.0f, 0.0f, -1.0f};
+                    if (preTreeHorizSpeed > 0.15f) {
+                        pDirXZ = {preTreeVel.GetX() / preTreeHorizSpeed, 0.0f, preTreeVel.GetZ() / preTreeHorizSpeed};
+                    } else if (distSq > 1.0e-6f) {
+                        const float d = std::sqrt(distSq);
+                        pDirXZ = {dx / d, 0.0f, dz / d};
+                    }
+                    const float wheelImpNs = impl_->chassis_mass_kg * std::max(preTreeHorizSpeed, 0.5f) * 0.60f;
+                    const float effectiveUproot = rec.config.uproot_impulse_ns * std::max(0.15f, rec.root_integrity);
+                    if (impl_->chassis_mass_kg >= 5000.0f || wheelImpNs >= effectiveUproot) {
+                        impl_->uprootTreeToDynamic(rec, tidx, pDirXZ, wheelImpNs, true);
+                        treeContactOrUprootThisStep = true;
+                    } else {
+                        if (rec.state == DestructibleTreeState::Standing) {
+                            rec.state = DestructibleTreeState::Bending;
+                            rec.state_timer_s = 0.0f;
+                            impl_->physics_system->GetBodyInterface().SetObjectLayer(rec.body_id, Layers::MOVING);
+                            impl_->physics_system->GetBodyInterface().SetMotionType(rec.body_id, JPH::EMotionType::Kinematic, JPH::EActivation::Activate);
+                        }
+                        rec.active_push_contact = true;
+                        rec.last_push_dir_xz = pDirXZ;
+                        rec.bend_axis_xz = {pDirXZ[2], 0.0f, -pDirXZ[0]};
+                        rec.bend_angular_vel_rad_s += std::clamp(wheelImpNs / std::max(1.0f, rec.config.uproot_impulse_ns), 0.15f, 1.8f);
+                        treeContactOrUprootThisStep = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (auto& rec : impl_->destructible_trees) {
+        if (!treeContactOrUprootThisStep) {
+            rec.active_push_contact = false;
+        }
+        if (rec.state == DestructibleTreeState::Bending && !rec.body_id.IsInvalid()) {
+            const JPH::RVec3 basePos(
+                rec.config.world_position[0],
+                rec.config.world_position[1],
+                rec.config.world_position[2]
+            );
+            const JPH::Quat targetRot = Impl::computeTreeTiltRotation(
+                rec.config.yaw_rad,
+                rec.bend_axis_xz,
+                rec.bend_angle_rad
+            );
+            impl_->physics_system->GetBodyInterface().MoveKinematic(rec.body_id, basePos, targetRot, dt);
+        }
+    }
+
     constexpr int cCollisionSteps = 2;
     const JPH::EPhysicsUpdateError err = impl_->physics_system->Update(
         dt,
@@ -2367,8 +3496,252 @@ bool PhysicsWorld::stepFixed(float dt) {
         impl_->temp_allocator.get(),
         impl_->job_system.get()
     );
+    if (impl_->vehicle_constraint && !impl_->chassis_body_id.IsInvalid()) {
+        const std::size_t wheelTotal = impl_->totalWheelCount();
+        const float substepDt = dt / static_cast<float>(cCollisionSteps);
+        float totalDriveN = 0.0f;
+        for (std::size_t wi = 0; wi < 4 && wi < wheelTotal; ++wi) {
+            const JPH::Wheel* w = impl_->getWheelPtr(wi);
+            const auto* wv = static_cast<const JPH::WheelWV*>(w);
+            const float longForceN = (wv && substepDt > 0.0f) ? (wv->GetLongitudinalLambda() / substepDt) : 0.0f;
+            impl_->wheel_longitudinal_force_n[wi] = longForceN;
+            totalDriveN += longForceN;
+        }
+        impl_->last_force_budget.tire_drive_force_n = totalDriveN;
+        const JPH::Quat rot = impl_->physics_system->GetBodyInterface().GetRotation(impl_->chassis_body_id);
+        const JPH::Vec3 fwd = rot * JPH::Vec3(0.0f, 0.0f, -1.0f);
+        impl_->last_force_budget.gravity_parallel_n = impl_->chassis_mass_kg * 9.81f * fwd.GetY();
+    }
+    if (impl_->vehicle_constraint && impl_->diff_locks_enabled && impl_->chassis_mass_kg > 5000.0f) {
+        const std::size_t wheelTotal = impl_->totalWheelCount();
+        const bool anyFrozen = impl_->wheel_frozen[0] || impl_->wheel_frozen[1] ||
+            impl_->wheel_frozen[2] || impl_->wheel_frozen[3];
+        if (wheelTotal == 4 && impl_->four_wheel_drive_enabled && !anyFrozen) {
+            const float commonOmega = 0.25f * (
+                impl_->getWheelPtr(0)->GetAngularVelocity() + impl_->getWheelPtr(1)->GetAngularVelocity() +
+                impl_->getWheelPtr(2)->GetAngularVelocity() + impl_->getWheelPtr(3)->GetAngularVelocity()
+            );
+            for (std::size_t wi = 0; wi < 4; ++wi) {
+                impl_->getWheelPtr(wi)->SetAngularVelocity(commonOmega);
+            }
+        }
+    }
     if (err != JPH::EPhysicsUpdateError::None) {
         return false;
+    }
+
+    {
+        const float forceAlpha = 1.0f - std::exp(-dt / 0.055f);
+        impl_->smoothed_drive_force_xz += (impl_->last_substep_drive_force_xz - impl_->smoothed_drive_force_xz) * forceAlpha;
+    }
+
+    {
+        std::vector<Impl::TreeContactEvent> contactEvents;
+        {
+            std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
+            contactEvents.swap(impl_->pending_tree_contacts);
+        }
+        JPH::BodyInterface& treeBodyInterface = impl_->physics_system->GetBodyInterface();
+        for (const auto& ev : contactEvents) {
+            if (ev.tree_index >= impl_->destructible_trees.size()) {
+                continue;
+            }
+            treeContactOrUprootThisStep = true;
+            auto& rec = impl_->destructible_trees[ev.tree_index];
+            if (rec.state != DestructibleTreeState::Standing &&
+                rec.state != DestructibleTreeState::Bending) {
+                continue;
+            }
+            const std::array<float, 3> axisXZ{ev.push_dir_xz[2], 0.0f, -ev.push_dir_xz[0]};
+            if (ev.instant_uproot) {
+                impl_->uprootTreeToDynamic(rec, ev.tree_index, ev.push_dir_xz, ev.horiz_impulse_ns, true);
+                continue;
+            }
+            rec.active_push_contact = true;
+            rec.last_push_dir_xz = ev.push_dir_xz;
+            rec.bend_axis_xz = axisXZ;
+
+            if (ev.is_added && ev.horiz_impulse_ns > 80.0f) {
+                if (rec.state == DestructibleTreeState::Standing) {
+                    rec.state = DestructibleTreeState::Bending;
+                    rec.state_timer_s = 0.0f;
+                    treeBodyInterface.SetObjectLayer(rec.body_id, Layers::MOVING);
+                    treeBodyInterface.SetMotionType(rec.body_id, JPH::EMotionType::Kinematic, JPH::EActivation::Activate);
+                }
+                if (ev.horiz_impulse_ns >= rec.config.min_bend_impulse_ns) {
+                    const float span = std::max(100.0f, rec.config.uproot_impulse_ns - rec.config.min_bend_impulse_ns);
+                    const float dmg = std::clamp((ev.horiz_impulse_ns - rec.config.min_bend_impulse_ns) / span, 0.0f, 1.0f);
+                    rec.root_integrity = std::max(0.0f, rec.root_integrity - dmg);
+                    rec.permanent_lean_rad = (1.0f - rec.root_integrity) * 0.22f;
+                    rec.bend_angular_vel_rad_s += 1.4f + dmg * 4.2f;
+                    if (rec.root_integrity <= 0.0f) {
+                        impl_->uprootTreeToDynamic(rec, ev.tree_index, ev.push_dir_xz, ev.horiz_impulse_ns, true);
+                    }
+                } else {
+                    const float bumpRatio = ev.horiz_impulse_ns / std::max(1.0f, rec.config.min_bend_impulse_ns);
+                    rec.bend_angular_vel_rad_s += std::clamp(bumpRatio * 0.85f, 0.12f, 0.85f);
+                }
+            } else if (!ev.is_added && rec.state == DestructibleTreeState::Standing) {
+                rec.state = DestructibleTreeState::Bending;
+                rec.state_timer_s = 0.0f;
+                treeBodyInterface.SetObjectLayer(rec.body_id, Layers::MOVING);
+                treeBodyInterface.SetMotionType(rec.body_id, JPH::EMotionType::Kinematic, JPH::EActivation::Activate);
+            }
+        }
+
+        const JPH::Vec3 chassisVel = !impl_->chassis_body_id.IsInvalid()
+            ? treeBodyInterface.GetLinearVelocity(impl_->chassis_body_id)
+            : JPH::Vec3::sZero();
+
+        for (std::size_t idx = 0; idx < impl_->destructible_trees.size(); ++idx) {
+            auto& rec = impl_->destructible_trees[idx];
+            switch (rec.state) {
+                case DestructibleTreeState::Standing:
+                    break;
+                case DestructibleTreeState::Bending: {
+                    float targetAngle = rec.permanent_lean_rad;
+                    float springK = 52.0f;
+                    float dampC = 9.5f;
+                    if (rec.active_push_contact) {
+                        const float pX = rec.last_push_dir_xz[0];
+                        const float pZ = rec.last_push_dir_xz[2];
+                        const float drivePushN = std::max(
+                            0.0f,
+                            impl_->smoothed_drive_force_xz.GetX() * pX + impl_->smoothed_drive_force_xz.GetZ() * pZ
+                        );
+                        const float vToward = std::max(0.0f, chassisVel.GetX() * pX + chassisVel.GetZ() * pZ);
+                        const float pushForceN = drivePushN + vToward * impl_->chassis_mass_kg * 1.5f;
+                        if (pushForceN > rec.config.root_yield_force_n) {
+                            const float excess = (pushForceN - rec.config.root_yield_force_n) /
+                                std::max(1.0f, rec.config.root_yield_force_n);
+                            const float damageRate = 0.22f + 0.48f * excess;
+                            rec.root_integrity = std::max(0.0f, rec.root_integrity - damageRate * dt);
+                            rec.permanent_lean_rad = (1.0f - rec.root_integrity) * 0.22f;
+                            targetAngle = std::min(0.58f, rec.permanent_lean_rad + 0.12f + 0.32f * (1.0f - rec.root_integrity));
+                            springK = 28.0f;
+                            dampC = 7.5f;
+                        } else {
+                            const float flexRatio = std::clamp(
+                                pushForceN / std::max(1.0f, rec.config.root_yield_force_n),
+                                0.0f,
+                                1.0f
+                            );
+                            targetAngle = rec.permanent_lean_rad + flexRatio * 0.045f;
+                        }
+                    }
+
+                    const float accel = springK * (targetAngle - rec.bend_angle_rad) - dampC * rec.bend_angular_vel_rad_s;
+                    rec.bend_angular_vel_rad_s += accel * dt;
+                    if (rec.active_push_contact && rec.bend_angular_vel_rad_s < 0.0f) {
+                        rec.bend_angular_vel_rad_s = 0.0f;
+                    }
+                    rec.bend_angle_rad = std::clamp(rec.bend_angle_rad + rec.bend_angular_vel_rad_s * dt, -0.10f, 0.65f);
+                    rec.current_rot = Impl::computeTreeTiltRotation(
+                        rec.config.yaw_rad,
+                        rec.bend_axis_xz,
+                        rec.bend_angle_rad
+                    );
+
+                    if (rec.root_integrity <= 0.0f || rec.bend_angle_rad >= 0.54f) {
+                        impl_->uprootTreeToDynamic(rec, idx, rec.last_push_dir_xz, 1500.0f, false);
+                        treeContactOrUprootThisStep = true;
+                    } else if (!rec.active_push_contact &&
+                               std::abs(rec.bend_angle_rad - rec.permanent_lean_rad) < 0.002f &&
+                               std::abs(rec.bend_angular_vel_rad_s) < 0.02f) {
+                        rec.bend_angle_rad = rec.permanent_lean_rad;
+                        rec.bend_angular_vel_rad_s = 0.0f;
+                        rec.current_rot = Impl::computeTreeTiltRotation(
+                            rec.config.yaw_rad,
+                            rec.bend_axis_xz,
+                            rec.bend_angle_rad
+                        );
+                        rec.state = DestructibleTreeState::Standing;
+                        treeBodyInterface.SetPositionAndRotation(
+                            rec.body_id,
+                            JPH::RVec3(rec.config.world_position[0], rec.config.world_position[1], rec.config.world_position[2]),
+                            rec.current_rot,
+                            JPH::EActivation::DontActivate
+                        );
+                        treeBodyInterface.SetObjectLayer(rec.body_id, Layers::NON_MOVING);
+                        treeBodyInterface.SetMotionType(rec.body_id, JPH::EMotionType::Static, JPH::EActivation::DontActivate);
+                    }
+                    break;
+                }
+                case DestructibleTreeState::Falling: {
+                    rec.state_timer_s += dt;
+                    const float slideDamp = std::exp(-3.4f * dt);
+                    rec.current_pos[0] += rec.tip_linear_vel_xz[0] * dt;
+                    rec.current_pos[2] += rec.tip_linear_vel_xz[2] * dt;
+                    rec.tip_linear_vel_xz[0] *= slideDamp;
+                    rec.tip_linear_vel_xz[2] *= slideDamp;
+                    const float gravAccel = (9.81f / 1.80f) * std::sin(std::clamp(rec.bend_angle_rad, 0.16f, 1.50f));
+                    rec.bend_angular_vel_rad_s += gravAccel * dt;
+                    rec.bend_angle_rad = std::min(1.50f, rec.bend_angle_rad + rec.bend_angular_vel_rad_s * dt);
+                    rec.current_rot = Impl::computeTreeTiltRotation(
+                        rec.config.yaw_rad,
+                        rec.bend_axis_xz,
+                        rec.bend_angle_rad
+                    );
+                    if (rec.bend_angle_rad >= 1.48f || rec.state_timer_s >= 1.8f) {
+                        rec.state = DestructibleTreeState::Downed;
+                        rec.state_timer_s = 0.0f;
+                        rec.bend_angular_vel_rad_s = 0.0f;
+                    }
+                    break;
+                }
+                case DestructibleTreeState::Downed: {
+                    rec.state_timer_s += dt;
+                    if (rec.state_timer_s >= 4.5f) {
+                        rec.state = DestructibleTreeState::Despawning;
+                        rec.state_timer_s = 0.0f;
+                        rec.downed_pos = rec.current_pos;
+                        rec.downed_rot = rec.current_rot;
+                    }
+                    break;
+                }
+                case DestructibleTreeState::Despawning: {
+                    constexpr float kDespawnDurationSec = 2.5f;
+                    constexpr float kMaxSinkMeters = 0.45f;
+                    rec.state_timer_s += dt;
+                    const float t = std::clamp(rec.state_timer_s / kDespawnDurationSec, 0.0f, 1.0f);
+                    rec.fade_alpha = 1.0f - t;
+                    rec.sink_offset_m = t * kMaxSinkMeters;
+                    rec.current_pos = {
+                        rec.downed_pos[0],
+                        rec.downed_pos[1] - rec.sink_offset_m,
+                        rec.downed_pos[2]
+                    };
+                    rec.current_rot = rec.downed_rot;
+                    if (rec.state_timer_s >= kDespawnDurationSec) {
+                        rec.state = DestructibleTreeState::Removed;
+                        rec.fade_alpha = 0.0f;
+                        if (!rec.body_id.IsInvalid()) {
+                            treeBodyInterface.RemoveBody(rec.body_id);
+                            treeBodyInterface.DestroyBody(rec.body_id);
+                            rec.body_id = JPH::BodyID();
+                        }
+                    }
+                    break;
+                }
+                case DestructibleTreeState::Removed:
+                    break;
+            }
+        }
+    }
+
+    // Hard velocity-spike guard: tree contacts/transitions may never accelerate or launch the vehicle.
+    if (treeContactOrUprootThisStep && !impl_->chassis_body_id.IsInvalid()) {
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        const JPH::Vec3 postVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+        const float postHoriz = std::hypot(postVel.GetX(), postVel.GetZ());
+        if (postHoriz > preTreeHorizSpeed + 0.15f && postHoriz > 0.10f) {
+            const float targetHoriz = preTreeHorizSpeed + 0.05f;
+            const float scale = targetHoriz / postHoriz;
+            bodyInterface.SetLinearVelocity(
+                impl_->chassis_body_id,
+                JPH::Vec3(postVel.GetX() * scale, std::min(postVel.GetY(), preTreeVel.GetY() + 0.15f), postVel.GetZ() * scale)
+            );
+        }
     }
 
     const bool anyWheelFrozenPost = impl_->wheel_frozen[0] || impl_->wheel_frozen[1] ||
@@ -2430,17 +3803,38 @@ bool PhysicsWorld::stepFixed(float dt) {
     }
 
     if (impl_->vehicle_constraint) {
-        const auto& wheels = impl_->vehicle_constraint->GetWheels();
-        if (wheels.size() == 4) {
+        const std::size_t wheelTotal = impl_->totalWheelCount();
+        if (wheelTotal == 4) {
             for (std::size_t i = 0; i < 4; ++i) {
-                const JPH::Wheel* w = wheels[i];
+                const JPH::Wheel* w = impl_->getWheelPtr(i);
+                if (!w) continue;
                 const float curLen = w->GetSuspensionLength();
                 impl_->last_wheel_velocities[i] = impl_->has_prev_wheel_lengths
                     ? (curLen - impl_->prev_wheel_lengths[i]) / dt
                     : 0.0f;
+                constexpr int kCollisionSteps = 2;
+                const float substepDt = dt / static_cast<float>(kCollisionSteps);
                 impl_->last_wheel_forces[i] = w->HasContact()
-                    ? (w->GetSuspensionLambda() / dt)
+                    ? (w->GetSuspensionLambda() / substepDt)
                     : 0.0f;
+            }
+        }
+        if (!impl_->low_range_enabled && impl_->current_forward_input > 0.25f &&
+            !impl_->chassis_body_id.IsInvalid()) {
+            const JPH::Vec3 curVel = impl_->physics_system->GetBodyInterface().GetLinearVelocity(impl_->chassis_body_id);
+            const float curGroundSpeed = std::hypot(curVel.GetX(), curVel.GetZ());
+            if (auto* wvc = static_cast<JPH::WheeledVehicleController*>(
+                    impl_->vehicle_constraint->GetController())) {
+                auto& trans = wvc->GetTransmission();
+                const float shiftDownRpm = impl_->initial_vehicle_config.has_value()
+                    ? impl_->initial_vehicle_config->shift_down_rpm
+                    : 1400.0f;
+                if (trans.mMode == JPH::ETransmissionMode::Auto &&
+                    trans.GetCurrentGear() > 1 &&
+                    (curGroundSpeed < 1.35f ||
+                     (curGroundSpeed < 2.20f && wvc->GetEngine().GetCurrentRPM() < shiftDownRpm * 1.15f))) {
+                    trans.Set(1, 1.0f);
+                }
             }
         }
     }
@@ -2563,6 +3957,38 @@ void applyDrivetrainSettings(
     }
 }
 
+void applyArticulatedDrivetrain(
+    JPH::VehicleConstraint* frontConstraint,
+    JPH::VehicleConstraint* rearConstraint,
+    float baseMaxTorque,
+    bool fourWheelDrive,
+    bool diffLocksEnabled
+) noexcept {
+    constexpr float kOpenSlip = std::numeric_limits<float>::max();
+    constexpr float kLockedSlip = 1.05f;
+    const float axleSlip = diffLocksEnabled ? kLockedSlip : kOpenSlip;
+    const float frontTorque = fourWheelDrive ? (0.5f * baseMaxTorque) : 0.0f;
+    const float rearTorque = fourWheelDrive ? (0.5f * baseMaxTorque) : baseMaxTorque;
+    auto configureOne = [&](JPH::VehicleConstraint* vc, float maxTorque) {
+        if (!vc) return;
+        auto* ctrl = static_cast<JPH::WheeledVehicleController*>(vc->GetController());
+        if (!ctrl) return;
+        ctrl->GetEngine().mMaxTorque = maxTorque;
+        ctrl->SetDifferentialLimitedSlipRatio(kOpenSlip);
+        auto& diffs = ctrl->GetDifferentials();
+        if (!diffs.empty()) {
+            diffs[0].mEngineTorqueRatio = 1.0f; // Jolt requires sum == 1.0; 2H disconnects clutch/gear below
+            diffs[0].mLeftRightSplit = 0.5f;
+            diffs[0].mLimitedSlipRatio = axleSlip;
+        }
+        if (maxTorque <= 0.0f) {
+            ctrl->GetTransmission().Set(0, 0.0f);
+        }
+    };
+    configureOne(frontConstraint, frontTorque);
+    configureOne(rearConstraint, rearTorque);
+}
+
 } // namespace
 
 void PhysicsWorld::setLowRange(bool enabled) noexcept {
@@ -2571,41 +3997,68 @@ void PhysicsWorld::setLowRange(bool enabled) noexcept {
     }
     impl_->low_range_enabled = enabled;
     if (impl_->vehicle_constraint) {
-        if (auto* controller = static_cast<JPH::WheeledVehicleController*>(
-                impl_->vehicle_constraint->GetController())) {
-            auto& trans = controller->GetTransmission();
-            auto& engine = controller->GetEngine();
-            const float baseMaxTorque = impl_->initial_vehicle_config.has_value()
-                ? impl_->initial_vehicle_config->engine_max_torque_nm
-                : 560.0f;
-            if (enabled) {
-                if (!trans.mGearRatios.empty()) {
-                    trans.mGearRatios[0] = kBaseFirstGearRatio * kLowRangeRatio;
+        const float baseMaxTorque = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->engine_max_torque_nm
+            : 560.0f;
+        const float baseFirst = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->base_first_gear_ratio
+            : kBaseFirstGearRatio;
+        const float baseReverse = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->base_reverse_gear_ratio
+            : kBaseReverseGearRatio;
+        const float baseShiftUp = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->shift_up_rpm
+            : 3400.0f;
+        const float effectiveLowRange = (impl_->chassis_mass_kg > 5000.0f)
+            ? std::min(kLowRangeRatio, 54.0f / std::max(std::abs(baseFirst), 1.0f))
+            : std::min(kLowRangeRatio, 38.0f / std::max(std::abs(baseFirst), 1.0f));
+        auto updateTrans = [&](JPH::VehicleConstraint* vc, bool setEngineMax) {
+            if (!vc) return;
+            if (auto* controller = static_cast<JPH::WheeledVehicleController*>(vc->GetController())) {
+                auto& trans = controller->GetTransmission();
+                auto& engine = controller->GetEngine();
+                if (enabled) {
+                    if (!trans.mGearRatios.empty()) {
+                        trans.mGearRatios[0] = baseFirst * effectiveLowRange;
+                    }
+                    if (!trans.mReverseGearRatios.empty()) {
+                        trans.mReverseGearRatios[0] = baseReverse * effectiveLowRange;
+                    }
+                    trans.mShiftUpRPM = 100000.0f;
+                    if (setEngineMax) engine.mMaxTorque = baseMaxTorque;
+                    if (trans.GetCurrentGear() > 1) {
+                        trans.Set(1, 1.0f);
+                    }
+                } else {
+                    if (!trans.mGearRatios.empty()) {
+                        trans.mGearRatios[0] = baseFirst;
+                    }
+                    if (!trans.mReverseGearRatios.empty()) {
+                        trans.mReverseGearRatios[0] = baseReverse;
+                    }
+                    trans.mShiftUpRPM = baseShiftUp;
+                    if (setEngineMax) engine.mMaxTorque = baseMaxTorque;
                 }
-                if (!trans.mReverseGearRatios.empty()) {
-                    trans.mReverseGearRatios[0] = kBaseReverseGearRatio * kLowRangeRatio;
-                }
-                trans.mShiftUpRPM = 100000.0f;
-                engine.mMaxTorque = baseMaxTorque;
-                if (trans.GetCurrentGear() > 1) {
-                    trans.Set(1, 1.0f);
-                }
-            } else {
-                if (!trans.mGearRatios.empty()) {
-                    trans.mGearRatios[0] = kBaseFirstGearRatio;
-                }
-                if (!trans.mReverseGearRatios.empty()) {
-                    trans.mReverseGearRatios[0] = kBaseReverseGearRatio;
-                }
-                trans.mShiftUpRPM = 3400.0f;
-                engine.mMaxTorque = baseMaxTorque;
             }
+        };
+        if (impl_->is_articulated) {
+            updateTrans(impl_->vehicle_constraint.GetPtr(), false);
+            updateTrans(impl_->rear_vehicle_constraint.GetPtr(), false);
+            applyArticulatedDrivetrain(
+                impl_->vehicle_constraint.GetPtr(),
+                impl_->rear_vehicle_constraint.GetPtr(),
+                baseMaxTorque,
+                impl_->four_wheel_drive_enabled,
+                impl_->diff_locks_enabled
+            );
+        } else {
+            updateTrans(impl_->vehicle_constraint.GetPtr(), true);
+            applyDrivetrainSettings(
+                impl_->vehicle_constraint.GetPtr(),
+                impl_->four_wheel_drive_enabled,
+                impl_->diff_locks_enabled
+            );
         }
-        applyDrivetrainSettings(
-            impl_->vehicle_constraint.GetPtr(),
-            impl_->four_wheel_drive_enabled,
-            impl_->diff_locks_enabled
-        );
     }
 }
 
@@ -2625,11 +4078,24 @@ void PhysicsWorld::setFourWheelDrive(bool enabled) noexcept {
         return;
     }
     impl_->four_wheel_drive_enabled = enabled;
-    applyDrivetrainSettings(
-        impl_->vehicle_constraint.GetPtr(),
-        impl_->four_wheel_drive_enabled,
-        impl_->diff_locks_enabled
-    );
+    if (impl_->is_articulated) {
+        const float baseMaxTorque = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->engine_max_torque_nm
+            : 1150.0f;
+        applyArticulatedDrivetrain(
+            impl_->vehicle_constraint.GetPtr(),
+            impl_->rear_vehicle_constraint.GetPtr(),
+            baseMaxTorque,
+            impl_->four_wheel_drive_enabled,
+            impl_->diff_locks_enabled
+        );
+    } else {
+        applyDrivetrainSettings(
+            impl_->vehicle_constraint.GetPtr(),
+            impl_->four_wheel_drive_enabled,
+            impl_->diff_locks_enabled
+        );
+    }
 }
 
 void PhysicsWorld::toggleFourWheelDrive() noexcept {
@@ -2648,11 +4114,24 @@ void PhysicsWorld::setDiffLocks(bool enabled) noexcept {
         return;
     }
     impl_->diff_locks_enabled = enabled;
-    applyDrivetrainSettings(
-        impl_->vehicle_constraint.GetPtr(),
-        impl_->four_wheel_drive_enabled,
-        impl_->diff_locks_enabled
-    );
+    if (impl_->is_articulated) {
+        const float baseMaxTorque = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->engine_max_torque_nm
+            : 1150.0f;
+        applyArticulatedDrivetrain(
+            impl_->vehicle_constraint.GetPtr(),
+            impl_->rear_vehicle_constraint.GetPtr(),
+            baseMaxTorque,
+            impl_->four_wheel_drive_enabled,
+            impl_->diff_locks_enabled
+        );
+    } else {
+        applyDrivetrainSettings(
+            impl_->vehicle_constraint.GetPtr(),
+            impl_->four_wheel_drive_enabled,
+            impl_->diff_locks_enabled
+        );
+    }
 }
 
 void PhysicsWorld::toggleDiffLocks() noexcept {
@@ -2727,7 +4206,8 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     impl_->wheel_snow_depth_m.fill(0.0f);
     impl_->wheel_snow_compaction.fill(0.0f);
     impl_->wheel_snow_wetness.fill(0.0f);
-    impl_->wheel_belly_unload.fill(0.0f);
+    impl_->last_force_budget = ForceBudgetTelemetry{};
+    impl_->wheel_longitudinal_force_n.fill(0.0f);
     impl_->wheel_has_last_snow_carve.fill(false);
     impl_->snow_actively_plowing = false;
     impl_->snow_reverse_plowing = false;
@@ -2751,13 +4231,14 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     impl_->chassis_submerged = false;
     impl_->ice_entrapment = 0.0f;
     if (impl_->vehicle_constraint) {
-        const auto& wheels = impl_->vehicle_constraint->GetWheels();
-        for (std::size_t i = 0; i < 4 && i < wheels.size(); ++i) {
-            auto* wsMut = const_cast<JPH::WheelSettings*>(wheels[i]->GetSettings());
+        const std::size_t wheelTotal = impl_->totalWheelCount();
+        for (std::size_t i = 0; i < 4 && i < wheelTotal; ++i) {
+            JPH::Wheel* w = impl_->getWheelPtr(i);
+            auto* wsMut = const_cast<JPH::WheelSettings*>(w->GetSettings());
             wsMut->mPosition.SetY(impl_->wheel_base_attachment_y[i]);
             wsMut->mSuspensionSpring.mDamping = impl_->wheel_base_damping_ratio[i];
             wsMut->mRadius = impl_->wheel_radii[i];
-            wheels[i]->SetAngularVelocity(0.0f);
+            w->SetAngularVelocity(0.0f);
         }
     }
 
@@ -2870,6 +4351,19 @@ bool PhysicsWorld::translateVehiclePreSimulation(const std::array<float, 3>& del
         JPH::Vec3::sZero(),
         JPH::Vec3::sZero()
     );
+    if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
+        bodyInterface.SetPositionAndRotation(
+            impl_->rear_chassis_body_id,
+            newPos,
+            rot,
+            JPH::EActivation::DontActivate
+        );
+        bodyInterface.SetLinearAndAngularVelocity(
+            impl_->rear_chassis_body_id,
+            JPH::Vec3::sZero(),
+            JPH::Vec3::sZero()
+        );
+    }
     impl_->accumulator = 0.0f;
     impl_->syncRenderPosesToCurrent();
     return true;
@@ -2903,6 +4397,60 @@ bool PhysicsWorld::rotateVehicleYawPreSimulation(float deltaYawRadians) noexcept
         JPH::Vec3::sZero(),
         JPH::Vec3::sZero()
     );
+    if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
+        bodyInterface.SetPositionAndRotation(
+            impl_->rear_chassis_body_id,
+            pos,
+            newRot,
+            JPH::EActivation::DontActivate
+        );
+        bodyInterface.SetLinearAndAngularVelocity(
+            impl_->rear_chassis_body_id,
+            JPH::Vec3::sZero(),
+            JPH::Vec3::sZero()
+        );
+    }
+    impl_->accumulator = 0.0f;
+    impl_->syncRenderPosesToCurrent();
+    return true;
+}
+
+bool PhysicsWorld::teleportVehicleTo(
+    const std::array<float, 3>& position,
+    float yawRad
+) noexcept {
+    if (!impl_ || !impl_->physics_system || impl_->chassis_body_id.IsInvalid()) {
+        return false;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+    const JPH::Quat rot = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), yawRad);
+    bodyInterface.SetPositionAndRotation(
+        impl_->chassis_body_id,
+        JPH::RVec3(position[0], position[1], position[2]),
+        rot,
+        JPH::EActivation::Activate
+    );
+    bodyInterface.SetLinearAndAngularVelocity(
+        impl_->chassis_body_id,
+        JPH::Vec3::sZero(),
+        JPH::Vec3::sZero()
+    );
+    if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
+        bodyInterface.SetPositionAndRotation(
+            impl_->rear_chassis_body_id,
+            JPH::RVec3(position[0], position[1], position[2]),
+            rot,
+            JPH::EActivation::Activate
+        );
+        bodyInterface.SetLinearAndAngularVelocity(
+            impl_->rear_chassis_body_id,
+            JPH::Vec3::sZero(),
+            JPH::Vec3::sZero()
+        );
+        if (impl_->articulation_constraint) {
+            impl_->articulation_constraint->SetTargetOrientationCS(JPH::Quat::sIdentity());
+        }
+    }
     impl_->accumulator = 0.0f;
     impl_->syncRenderPosesToCurrent();
     return true;
@@ -2926,7 +4474,21 @@ bool PhysicsWorld::resetScene(std::string& error) {
     const VehicleSuspensionConfig savedConfig = *impl_->initial_vehicle_config;
     impl_->paused = impl_->config.start_paused;
     impl_->accumulator = 0.0f;
-    return createSuspendedVehicle(savedConfig, error);
+    if (!createSuspendedVehicle(savedConfig, error)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
+        impl_->pending_tree_contacts.clear();
+    }
+    impl_->pending_tree_uproot_events.clear();
+    for (std::size_t i = 0; i < impl_->destructible_trees.size(); ++i) {
+        if (!impl_->attachTreeBodyToWorld(impl_->destructible_trees[i], i, error)) {
+            return false;
+        }
+    }
+    impl_->physics_system->OptimizeBroadPhase();
+    return true;
 }
 
 bool PhysicsWorld::hasTerrainCollider() const noexcept {
@@ -2945,7 +4507,7 @@ std::size_t PhysicsWorld::wheelCount() const noexcept {
     if (!impl_ || !impl_->vehicle_constraint) {
         return 0;
     }
-    return impl_->vehicle_constraint->GetWheels().size();
+    return impl_->totalWheelCount();
 }
 
 std::array<float, 16> PhysicsWorld::chassisWorldMatrix() const noexcept {
@@ -2961,9 +4523,16 @@ std::array<float, 16> PhysicsWorld::chassisWorldMatrix() const noexcept {
     return toColumnMajorArray(bodyInterface.GetWorldTransform(impl_->chassis_body_id));
 }
 
+std::array<float, 16> PhysicsWorld::rearChassisWorldMatrix() const noexcept {
+    if (!impl_ || !impl_->is_articulated || !impl_->physics_system || impl_->rear_chassis_body_id.IsInvalid()) {
+        return chassisWorldMatrix();
+    }
+    const JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+    return toColumnMajorArray(bodyInterface.GetWorldTransform(impl_->rear_chassis_body_id));
+}
+
 std::array<float, 16> PhysicsWorld::wheelWorldMatrix(std::size_t wheelIndex) const noexcept {
-    if (!impl_ || !impl_->vehicle_constraint ||
-        wheelIndex >= impl_->vehicle_constraint->GetWheels().size()) {
+    if (!impl_ || !impl_->vehicle_constraint || wheelIndex >= impl_->totalWheelCount()) {
         return {
             1.0f, 0.0f, 0.0f, 0.0f,
             0.0f, 1.0f, 0.0f, 0.0f,
@@ -2971,12 +4540,7 @@ std::array<float, 16> PhysicsWorld::wheelWorldMatrix(std::size_t wheelIndex) con
             0.0f, 0.0f, 0.0f, 1.0f
         };
     }
-    const JPH::RMat44 wheelMat = impl_->vehicle_constraint->GetWheelWorldTransform(
-        static_cast<JPH::uint>(wheelIndex),
-        JPH::Vec3(1.0f, 0.0f, 0.0f),
-        JPH::Vec3(0.0f, 1.0f, 0.0f)
-    );
-    return toColumnMajorArray(wheelMat);
+    return toColumnMajorArray(impl_->getWheelWorldTransform(wheelIndex));
 }
 
 float PhysicsWorld::interpolationAlpha() const noexcept {
@@ -3000,6 +4564,26 @@ std::array<float, 16> PhysicsWorld::interpolatedChassisWorldMatrix() const noexc
         (impl_->curr_render_pose.chassis_pos - impl_->prev_render_pose.chassis_pos) * static_cast<JPH::Real>(alpha);
     JPH::Quat q0 = impl_->prev_render_pose.chassis_rot;
     JPH::Quat q1 = impl_->curr_render_pose.chassis_rot;
+    if (q0.Dot(q1) < 0.0f) {
+        q1 = -q1;
+    }
+    const JPH::Quat rot = q0.SLERP(q1, alpha).Normalized();
+    return toColumnMajorArray(JPH::RMat44::sRotationTranslation(rot, pos));
+}
+
+std::array<float, 16> PhysicsWorld::interpolatedRearChassisWorldMatrix() const noexcept {
+    if (!impl_ || !impl_->is_articulated) {
+        return interpolatedChassisWorldMatrix();
+    }
+    if (!impl_->curr_render_pose.valid || !impl_->prev_render_pose.valid) {
+        return rearChassisWorldMatrix();
+    }
+    const float alpha = interpolationAlpha();
+    const JPH::RVec3 pos =
+        impl_->prev_render_pose.rear_chassis_pos +
+        (impl_->curr_render_pose.rear_chassis_pos - impl_->prev_render_pose.rear_chassis_pos) * static_cast<JPH::Real>(alpha);
+    JPH::Quat q0 = impl_->prev_render_pose.rear_chassis_rot;
+    JPH::Quat q1 = impl_->curr_render_pose.rear_chassis_rot;
     if (q0.Dot(q1) < 0.0f) {
         q1 = -q1;
     }
@@ -3052,19 +4636,19 @@ std::array<float, 16> PhysicsWorld::interpolatedWheelWorldMatrix(std::size_t whe
 }
 
 bool PhysicsWorld::wheelHasContact(std::size_t wheelIndex) const noexcept {
-    if (!impl_ || !impl_->vehicle_constraint ||
-        wheelIndex >= impl_->vehicle_constraint->GetWheels().size()) {
+    if (!impl_ || !impl_->vehicle_constraint || wheelIndex >= impl_->totalWheelCount()) {
         return false;
     }
-    return impl_->vehicle_constraint->GetWheel(static_cast<JPH::uint>(wheelIndex))->HasContact();
+    const JPH::Wheel* w = impl_->getWheelPtr(wheelIndex);
+    return w && w->HasContact();
 }
 
 float PhysicsWorld::wheelSuspensionLength(std::size_t wheelIndex) const noexcept {
-    if (!impl_ || !impl_->vehicle_constraint ||
-        wheelIndex >= impl_->vehicle_constraint->GetWheels().size()) {
+    if (!impl_ || !impl_->vehicle_constraint || wheelIndex >= impl_->totalWheelCount()) {
         return 0.0f;
     }
-    return impl_->vehicle_constraint->GetWheel(static_cast<JPH::uint>(wheelIndex))->GetSuspensionLength();
+    const JPH::Wheel* w = impl_->getWheelPtr(wheelIndex);
+    return w ? w->GetSuspensionLength() : 0.0f;
 }
 
 VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
@@ -3074,14 +4658,14 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         return out;
     }
 
-    const auto& wheels = impl_->vehicle_constraint->GetWheels();
-    if (wheels.size() != 4) {
+    if (impl_->totalWheelCount() != 4) {
         return out;
     }
 
     static constexpr std::array<const char*, 4> kWheelLabels{"FL", "FR", "RL", "RR"};
     for (std::size_t i = 0; i < 4; ++i) {
-        const JPH::Wheel* w = wheels[i];
+        const JPH::Wheel* w = impl_->getWheelPtr(i);
+        if (!w) return out;
         const auto* wv = static_cast<const JPH::WheelWV*>(w);
         const JPH::WheelSettings* ws = w->GetSettings();
         const float len = w->GetSuspensionLength();
@@ -3106,6 +4690,8 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         wt.snow_depth_m = impl_->wheel_snow_depth_m[i];
         wt.wheel_sinkage_m = impl_->wheel_sinkage_m[i];
         wt.wheel_dig_rate_mps = impl_->wheel_dig_rate_mps[i];
+        wt.wheel_belly_unload = impl_->wheel_belly_unload[i];
+        wt.longitudinal_force_n = impl_->wheel_longitudinal_force_n[i];
         wt.has_contact = w->HasContact();
         wt.frozen_in_ice = impl_->wheel_frozen[i];
         if (wt.has_contact) {
@@ -3186,6 +4772,30 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         out.wheels,
         {fwd.GetX(), fwd.GetY(), fwd.GetZ()}
     );
+    out.force_budget = impl_->last_force_budget;
+    out.is_articulated = impl_->is_articulated;
+    if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
+        const JPH::BodyInterface& bi = impl_->physics_system->GetBodyInterface();
+        const JPH::Quat frontRot = bi.GetRotation(impl_->chassis_body_id).Normalized();
+        const JPH::Quat rearRot = bi.GetRotation(impl_->rear_chassis_body_id).Normalized();
+        out.rear_frame_world_matrix = toColumnMajorArray(bi.GetWorldTransform(impl_->rear_chassis_body_id));
+        const JPH::Quat qRel = frontRot.Conjugated() * rearRot;
+        const JPH::Vec3 fRel = qRel * JPH::Vec3(0.0f, 0.0f, -1.0f);
+        const JPH::Vec3 uRel = qRel * JPH::Vec3(0.0f, 1.0f, 0.0f);
+        out.articulation_yaw_deg = JPH::RadiansToDegrees(std::atan2(fRel.GetX(), -fRel.GetZ()));
+        out.articulation_roll_deg = JPH::RadiansToDegrees(std::atan2(uRel.GetX(), uRel.GetY()));
+        if (!impl_->four_wheel_drive_enabled && impl_->rear_vehicle_constraint) {
+            if (const auto* rearCtrl = static_cast<const JPH::WheeledVehicleController*>(
+                    impl_->rear_vehicle_constraint->GetController())) {
+                out.current_gear = rearCtrl->GetTransmission().GetCurrentGear();
+                out.engine_rpm = rearCtrl->GetEngine().GetCurrentRPM();
+            }
+        }
+    } else {
+        out.rear_frame_world_matrix = toColumnMajorArray(
+            impl_->physics_system->GetBodyInterface().GetWorldTransform(impl_->chassis_body_id)
+        );
+    }
     out.valid = true;
     return out;
 }
@@ -3411,7 +5021,8 @@ void PhysicsWorld::setSnowAccumulationSystem(offroad::world::SnowAccumulationSys
         impl_->wheel_snow_depth_m.fill(0.0f);
         impl_->wheel_snow_compaction.fill(0.0f);
         impl_->wheel_snow_wetness.fill(0.0f);
-        impl_->wheel_belly_unload.fill(0.0f);
+        impl_->last_force_budget = ForceBudgetTelemetry{};
+    impl_->wheel_longitudinal_force_n.fill(0.0f);
         impl_->wheel_has_last_snow_carve.fill(false);
         impl_->snow_actively_plowing = false;
         impl_->snow_reverse_plowing = false;
@@ -3448,8 +5059,7 @@ std::array<offroad::world::WheelContactSample, 4> PhysicsWorld::wheelContactSamp
         return samples;
     }
 
-    const auto& wheels = impl_->vehicle_constraint->GetWheels();
-    if (wheels.size() != 4) {
+    if (impl_->totalWheelCount() != 4) {
         return samples;
     }
 
@@ -3459,16 +5069,20 @@ std::array<offroad::world::WheelContactSample, 4> PhysicsWorld::wheelContactSamp
     const bool handbrakeActive = impl_->current_hand_brake_input > 0.05f;
 
     for (std::size_t i = 0; i < 4; ++i) {
-        const JPH::Wheel* w = wheels[i];
+        const JPH::Wheel* w = impl_->getWheelPtr(i);
         const auto* wv = static_cast<const JPH::WheelWV*>(w);
         offroad::world::WheelContactSample& s = samples[i];
         s.wheel_width_m = impl_->initial_vehicle_config.has_value()
             ? impl_->initial_vehicle_config->wheels[i].width
             : 0.260f;
+        s.tread_profile_id = impl_->initial_vehicle_config.has_value()
+            ? impl_->initial_vehicle_config->tread_profile_id
+            : 0u;
         s.normal_load_n = impl_->last_wheel_forces[i];
         s.longitudinal_slip = wv->mLongitudinalSlip;
         s.lateral_slip_deg = JPH::RadiansToDegrees(wv->mLateralSlip);
         s.angular_velocity_rad_s = w->GetAngularVelocity();
+        s.wheel_radius_m = impl_->wheel_radii[i];
         s.brake_active = brakeActive;
         s.handbrake_active = (i >= 2) ? handbrakeActive : false;
         s.vehicle_speed_mps = vehicleSpeedMps;
@@ -3478,11 +5092,10 @@ std::array<offroad::world::WheelContactSample, 4> PhysicsWorld::wheelContactSamp
             const JPH::Vec3 cn = w->GetContactNormal();
             const JPH::Vec3 clong = w->GetContactLongitudinal();
             const JPH::Vec3 clat = w->GetContactLateral().NormalizedOr(JPH::Vec3(1.0f, 0.0f, 0.0f));
-            const JPH::RVec3 hubPos = impl_->vehicle_constraint->GetWheelWorldTransform(
-                static_cast<JPH::uint>(i),
-                JPH::Vec3(1.0f, 0.0f, 0.0f),
-                JPH::Vec3(0.0f, 1.0f, 0.0f)
-            ).GetTranslation();
+            const JPH::Vec3 ptVel = bodyInterface.GetPointVelocity(impl_->getWheelBodyID(i), cp);
+            s.contact_longitudinal_speed_mps = ptVel.Dot(clong);
+            s.has_contact_longitudinal_speed = true;
+            const JPH::RVec3 hubPos = impl_->getWheelWorldTransform(i).GetTranslation();
             const JPH::Vec3 offset(cp - hubPos);
             const JPH::RVec3 centerContactPos =
                 cp - JPH::RVec3(clat * offset.Dot(clat));
@@ -3510,6 +5123,109 @@ float PhysicsWorld::accumulatorSeconds() const noexcept {
 const PhysicsConfig& PhysicsWorld::config() const noexcept {
     static const PhysicsConfig kDefault{};
     return impl_ ? impl_->config : kDefault;
+}
+
+std::optional<std::size_t> PhysicsWorld::createDestructibleTree(
+    const DestructibleTreeConfig& config,
+    std::string& error
+) {
+    if (!impl_ || !impl_->physics_system) {
+        error = "Cannot create destructible tree: PhysicsWorld is not initialized.";
+        return std::nullopt;
+    }
+    if (!std::isfinite(config.mass_kg) || config.mass_kg <= 0.0f) {
+        error = "Cannot create destructible tree: mass_kg must be finite and > 0.";
+        return std::nullopt;
+    }
+    JPH::RefConst<JPH::Shape> baseShape;
+    if (!buildJoltShapeFromColliders(config.colliders, false, baseShape, error)) {
+        return std::nullopt;
+    }
+    const JPH::Vec3 innerCom = baseShape->GetCenterOfMass();
+    const JPH::Vec3 targetCom(0.0f, config.com_height_m, 0.0f);
+    JPH::OffsetCenterOfMassShapeSettings comSettings(targetCom - innerCom, baseShape.GetPtr());
+    comSettings.SetEmbedded();
+    const JPH::ShapeSettings::ShapeResult comRes = comSettings.Create();
+    if (comRes.HasError()) {
+        error = std::string("Jolt tree CoM shape creation failed: ") + comRes.GetError().c_str();
+        return std::nullopt;
+    }
+
+    Impl::DestructibleTreeRecord rec{};
+    rec.config = config;
+    rec.shape = comRes.Get();
+    const std::size_t idx = impl_->destructible_trees.size();
+    impl_->destructible_trees.push_back(std::move(rec));
+    if (!impl_->attachTreeBodyToWorld(impl_->destructible_trees[idx], idx, error)) {
+        impl_->destructible_trees.pop_back();
+        return std::nullopt;
+    }
+    impl_->physics_system->OptimizeBroadPhase();
+    error.clear();
+    return idx;
+}
+
+void PhysicsWorld::clearDestructibleTrees() noexcept {
+    if (!impl_) {
+        return;
+    }
+    impl_->destroyDestructibleTrees();
+    if (impl_->physics_system) {
+        impl_->physics_system->OptimizeBroadPhase();
+    }
+}
+
+std::size_t PhysicsWorld::destructibleTreeCount() const noexcept {
+    return impl_ ? impl_->destructible_trees.size() : 0;
+}
+
+std::vector<DestructibleTreePose> PhysicsWorld::destructibleTreePoses() const {
+    std::vector<DestructibleTreePose> out;
+    if (!impl_) {
+        return out;
+    }
+    out.reserve(impl_->destructible_trees.size());
+    for (const auto& rec : impl_->destructible_trees) {
+        DestructibleTreePose pose{};
+        pose.state = rec.state;
+        pose.root_integrity = rec.root_integrity;
+        pose.bend_angle_rad = rec.bend_angle_rad;
+        pose.permanent_lean_rad = rec.permanent_lean_rad;
+        pose.fade_alpha = rec.fade_alpha;
+        pose.sink_offset_m = rec.sink_offset_m;
+        pose.has_collision_body = !rec.body_id.IsInvalid();
+        pose.collision_enabled = !rec.body_id.IsInvalid() &&
+            (rec.state == DestructibleTreeState::Standing ||
+             rec.state == DestructibleTreeState::Bending);
+        pose.world_position = rec.current_pos;
+        const JPH::RMat44 mat = JPH::RMat44::sRotationTranslation(
+            rec.current_rot,
+            JPH::RVec3(rec.current_pos[0], rec.current_pos[1], rec.current_pos[2])
+        );
+        pose.model_matrix = toColumnMajorArray(mat);
+        out.push_back(pose);
+    }
+    return out;
+}
+
+std::vector<TreeUprootEvent> PhysicsWorld::consumeTreeUprootEvents() {
+    std::vector<TreeUprootEvent> events;
+    if (!impl_) {
+        return events;
+    }
+    events.swap(impl_->pending_tree_uproot_events);
+    return events;
+}
+
+std::array<float, 3> PhysicsWorld::lastWheelDriveForceXZ() const noexcept {
+    if (!impl_) {
+        return {0.0f, 0.0f, 0.0f};
+    }
+    return {
+        impl_->smoothed_drive_force_xz.GetX(),
+        0.0f,
+        impl_->smoothed_drive_force_xz.GetZ()
+    };
 }
 
 } // namespace offroad::physics

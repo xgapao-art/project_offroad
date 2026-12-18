@@ -47,6 +47,7 @@ struct TrackMaskConfig {
     float world_size_z = 200.0f;
     std::uint32_t frames_in_flight = 2;
     std::size_t max_segments_per_frame = 2048;
+    bool use_overwrite_blend = false;
 };
 
 struct TrackMaskFormatSelection {

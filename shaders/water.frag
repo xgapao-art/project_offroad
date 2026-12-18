@@ -14,6 +14,8 @@ layout(set = 0, binding = 3) uniform WaterBubbleRings {
 layout(set = 0, binding = 4) uniform sampler2D iceStateMap;
 layout(set = 0, binding = 5) uniform sampler2D snowMaskMap;
 layout(set = 0, binding = 6) uniform sampler2D trackMask;
+layout(set = 0, binding = 7) uniform sampler2D trackProfileMask;
+layout(set = 0, binding = 8) uniform sampler2DArray treadHeightMaps;
 
 layout(push_constant) uniform WaterPushConstants {
     vec4 waterParams;   // x = water_level_y, y = world_min_x, z = world_min_z, w = inv_world_size_x
@@ -159,29 +161,46 @@ void computeTrackTangentTensorWater(
     outT = vec2(-outN.y, outN.x);
 }
 
-float evaluateMudTreadImprintWater(vec2 worldXZ, vec2 T, vec2 N, out vec2 outGradXZ) {
-    const vec2 s = vec2(1.0, 1.7320508);
-    vec2 p = worldXZ * 9.52;
-    vec4 hC = floor(vec4(p, p - vec2(0.5, 1.0)) / s.xyxy) + 0.5;
-    vec4 h = vec4(p - hC.xy * s, p - (hC.zw + 0.5) * s);
-    bool pickA = dot(h.xy, h.xy) < dot(h.zw, h.zw);
-    vec2 delta = pickA ? h.xy : h.zw;
-    float parity = pickA ? 1.0 : -1.0;
+float evaluateBakedTreadImprintWater(
+    vec2 worldXZ,
+    vec2 trackUV,
+    vec2 T,
+    vec2 N,
+    out vec2 outGradXZ
+) {
+    vec2 prof = texture(trackProfileMask, trackUV).rg;
+    int layer = clamp(int(floor(prof.r * 255.0 + 0.5)), 0, 1);
+    float invCirc = (layer == 1) ? (1.0 / 5.02655) : (1.0 / 2.44416);
+    float widthM = max(prof.g > 0.05 ? prof.g : ((layer == 1) ? 0.580 : 0.260), 0.18);
 
-    float dAlong = dot(delta, T);
-    float dAcross = dot(delta, N);
-    float chevronSkew = 0.28 * parity;
-    float lugAlong = dAlong + dAcross * chevronSkew;
-    vec2 q = abs(vec2(lugAlong, dAcross)) - vec2(0.145, 0.235);
-    float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - 0.04;
-    float lugRecess = 1.0 - smoothstep(-0.07, 0.055, sd);
-    float rimBell = smoothstep(-0.14, -0.025, sd) * (1.0 - smoothstep(-0.025, 0.08, sd));
-    vec2 gBox = (max(q.x, q.y) > 0.0)
-        ? normalize(max(q, vec2(1.0e-4))) * sign(vec2(lugAlong, dAcross))
-        : ((q.x > q.y) ? vec2(sign(lugAlong), 0.0) : vec2(0.0, sign(dAcross)));
-    vec2 gTN = vec2(gBox.x, gBox.y + gBox.x * chevronSkew);
-    outGradXZ = normalize(T * gTN.x + N * gTN.y + vec2(1.0e-5)) * rimBell;
-    return lugRecess;
+    float u = fract(dot(worldXZ, N) / widthM);
+    float v = fract(dot(worldXZ, T) * invCirc);
+    const float du = 1.0 / 128.0;
+    const float dv = 1.0 / 256.0;
+
+    float hC = texture(treadHeightMaps, vec3(u, v, float(layer))).r;
+    float hU = texture(treadHeightMaps, vec3(min(1.0 - 0.5 * du, u + du), v, float(layer))).r;
+    float hV = texture(treadHeightMaps, vec3(u, fract(v + dv), float(layer))).r;
+
+    float dHdU = (hU - hC) / (du * widthM);
+    float dHdV = (hV - hC) * invCirc / dv;
+    outGradXZ = -(N * dHdU + T * dHdV) * 0.045;
+    return hC;
+}
+
+float evaluateLongitudinalScrapeWater(vec2 worldXZ, vec2 T, vec2 N, out vec2 outGradXZ) {
+    float along = dot(worldXZ, T);
+    float across = dot(worldXZ, N);
+    float wander = (valueNoise(vec2(across * 6.5, along * 1.4)) - 0.5) * 0.22;
+    float p1 = (across + wander) * 38.0;
+    float p2 = (across - wander * 0.7) * 76.0 + 1.9;
+    float streak = valueNoise(vec2(across * 24.0, along * 2.2));
+    float g1 = sin(p1);
+    float g2 = sin(p2);
+    float groove = clamp(0.48 + 0.28 * g1 + 0.14 * g2 + 0.18 * (streak - 0.5), 0.0, 1.0);
+    float derivN = cos(p1) * 0.28 * 38.0 * 0.011 + cos(p2) * 0.14 * 76.0 * 0.006;
+    outGradXZ = N * clamp(derivN, -0.35, 0.35);
+    return groove;
 }
 
 void applySnowAndTrackOnIce(
@@ -263,9 +282,15 @@ void applySnowAndTrackOnIce(
             float worldStep = max(uvStep.x * 200.0, 1.0e-3);
             vec2 furrowGrad = (vec2(hR - hL, hB - hT) / (2.0 * worldStep)) * (trackReliefFade * snowTrackPresence * snowCov);
 
-            float treadBand = smoothstep(0.16, 0.60, trackSample.r) * (1.0 - 0.55 * smoothstep(0.35, 0.90, trackSample.g));
+            float trackSlip = smoothstep(0.03, 0.75, trackSample.g);
+            float trackPrintBand = smoothstep(0.14, 0.58, max(smoothstep(0.02, 0.72, trackSample.r), trackSlip));
+            float lugKeep = 1.0 - smoothstep(0.15, 0.55, trackSlip);
+            float smearBand = smoothstep(0.22, 0.72, trackSlip);
+            float treadBand = trackPrintBand * lugKeep;
+            float smearBandActive = trackPrintBand * smearBand;
             float lugRecess = 0.0;
-            if (treadBand > 0.01 && treadFade > 0.01 && trackDepth > 0.05) {
+            float scrapeGroove = 0.5;
+            if (trackPrintBand > 0.01 && treadFade > 0.01 && trackDepth > 0.05) {
                 vec2 sLT = texture(trackMask, trackUV + vec2(-uvStep.x, -uvStep.y)).rg;
                 vec2 sRT = texture(trackMask, trackUV + vec2( uvStep.x, -uvStep.y)).rg;
                 vec2 sLB = texture(trackMask, trackUV + vec2(-uvStep.x,  uvStep.y)).rg;
@@ -276,18 +301,28 @@ void applySnowAndTrackOnIce(
                 float dRB = max(smoothstep(0.02, 0.78, sRB.r), smoothstep(0.03, 0.80, sRB.g) * 0.90);
                 vec2 trackT, trackN;
                 computeTrackTangentTensorWater(trackDepth, dL, dR, dT, dB, dLT, dRT, dLB, dRB, trackT, trackN);
-                vec2 tGrad = vec2(0.0);
-                lugRecess = evaluateMudTreadImprintWater(worldXZ, trackT, trackN, tGrad);
-                furrowGrad += tGrad * (0.28 * treadBand * treadFade * snowTrackPresence * snowCov);
+                if (lugKeep > 0.01) {
+                    vec2 tGrad = vec2(0.0);
+                    lugRecess = evaluateBakedTreadImprintWater(worldXZ, trackUV, trackT, trackN, tGrad);
+                    furrowGrad += tGrad * (0.28 * treadBand * treadFade * snowTrackPresence * snowCov);
+                }
+                if (smearBand > 0.01) {
+                    vec2 sGrad = vec2(0.0);
+                    scrapeGroove = evaluateLongitudinalScrapeWater(worldXZ, trackT, trackN, sGrad);
+                    furrowGrad += sGrad * (0.22 * smearBandActive * treadFade * snowTrackPresence * snowCov);
+                }
             }
             outSnowGradFlat += vec3(furrowGrad.x, 0.0, furrowGrad.y);
 
             float treadActive = crispTrack * treadBand * treadFade;
+            float smearActive = crispTrack * smearBandActive * treadFade;
             vec3 snowPressedCol = mix(vec3(0.75, 0.81, 0.89), vec3(0.51, 0.57, 0.65), snowWetIce);
             vec3 snowRidgeCol   = mix(vec3(0.85, 0.90, 0.96), vec3(0.60, 0.66, 0.73), snowWetIce);
             vec3 snowPocketCol  = mix(vec3(0.56, 0.64, 0.75), vec3(0.37, 0.43, 0.51), snowWetIce);
             snowCol = mix(snowCol, snowPressedCol, crispTrack * 0.52);
             snowCol = mix(snowCol, mix(snowRidgeCol, snowPocketCol, lugRecess), treadActive * 0.76);
+            vec3 snowSmearedCol = mix(snowPressedCol * 0.92, snowRidgeCol * 0.97, scrapeGroove);
+            snowCol = mix(snowCol, snowSmearedCol, smearActive * 0.72);
         }
     }
 

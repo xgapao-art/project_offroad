@@ -198,6 +198,8 @@ target_link_libraries(project_offroad_assets
 add_library(project_offroad_world STATIC
     src/world/DirtClodSystem.cpp
     src/world/DirtClodSystem.hpp
+    src/world/TreeFractureSystem.cpp
+    src/world/TreeFractureSystem.hpp
     src/world/SurfaceMaterial.hpp
     src/world/ExhaustSmokeSystem.cpp
     src/world/ExhaustSmokeSystem.hpp
@@ -234,12 +236,17 @@ target_link_libraries(project_offroad_world
     PUBLIC
         project_offroad_assets
     PRIVATE
+        PNG::PNG
         project_offroad_warnings
 )
 
 add_library(project_offroad_vehicle STATIC
     src/vehicle/VehicleHierarchy.cpp
     src/vehicle/VehicleHierarchy.hpp
+    src/vehicle/VehicleSpec.cpp
+    src/vehicle/VehicleSpec.hpp
+    src/vehicle/WheelTreadBaker.cpp
+    src/vehicle/WheelTreadBaker.hpp
 )
 
 target_include_directories(project_offroad_vehicle
@@ -252,6 +259,7 @@ target_link_libraries(project_offroad_vehicle
         project_offroad_assets
         project_offroad_renderer
     PRIVATE
+        PNG::PNG
         project_offroad_warnings
 )
 
@@ -428,6 +436,7 @@ set(PROJECT_OFFROAD_SHADER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/overlay.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_mask.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_mask.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/track_profile.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smoke.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smoke.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mud.vert"
@@ -469,6 +478,7 @@ set(PROJECT_OFFROAD_STAGED_ASSETS
     "${CMAKE_CURRENT_SOURCE_DIR}/config/default_settings.json"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/tree_conifer_lowpoly.glb"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/defender90_prototype01.glb"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/kirovets_k700.glb"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/diesel_candidate03_loop_81p5-87s.wav"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_01_idle_0-6s.wav"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_acceleration_candidate_09-16s.wav"
@@ -497,6 +507,9 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/defender90_prototype01.glb"
         "$<TARGET_FILE_DIR:project_offroad>/assets/vehicles/defender90_prototype01.glb"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/kirovets_k700.glb"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/vehicles/kirovets_k700.glb"
     COMMAND ${CMAKE_COMMAND} -E make_directory
         "$<TARGET_FILE_DIR:project_offroad>/assets/audio"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

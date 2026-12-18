@@ -149,7 +149,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VehicleWetnessUploadData* vehicleWetness,
     const VehicleWetnessUploadData* lagoonIce,
     const PrecipitationDrawData* precipitation,
-    const VehicleWetnessUploadData* snowMask
+    const VehicleWetnessUploadData* snowMask,
+    VulkanTrackMask* trackProfileMask
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -178,7 +179,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         vehicleWetness,
         lagoonIce,
         precipitation,
-        snowMask
+        snowMask,
+        trackProfileMask
     );
 }
 
@@ -235,7 +237,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VehicleWetnessUploadData* vehicleWetness,
     const VehicleWetnessUploadData* lagoonIce,
     const PrecipitationDrawData* precipitation,
-    const VehicleWetnessUploadData* snowMask
+    const VehicleWetnessUploadData* snowMask,
+    VulkanTrackMask* trackProfileMask
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -507,6 +510,12 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
     }
 
+    if (trackProfileMask != nullptr) {
+        if (!trackProfileMask->recordUpdate(cmd, frameIndex, error)) {
+            return FrameStatus::Error;
+        }
+    }
+
     if (grassDeformMask != nullptr) {
         if (!grassDeformMask->recordUpdate(cmd, frameIndex, error)) {
             return FrameStatus::Error;
@@ -596,7 +605,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                     return;
                 }
                 for (const auto& draw : batch->commands) {
-                    if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
+                    if (draw.skip_shadow ||
+                        draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
                         draw.index_count == 0) {
                         continue;
                     }
@@ -618,7 +628,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                         sizeof(ShadowPushConstants),
                         &draw.shadow_push_constants
                     );
-                    ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+                    ops_.cmd_draw_indexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
                 }
             };
 
@@ -863,7 +873,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                         sizeof(StaticMeshPushConstants),
                         &draw.push_constants
                     );
-                    ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+                    ops_.cmd_draw_indexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
                 }
             }
 
@@ -1220,7 +1230,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                 sizeof(StaticMeshPushConstants),
                 &draw.push_constants
             );
-            ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+            ops_.cmd_draw_indexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
         }
     }
 
@@ -1460,7 +1470,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                 sizeof(StaticMeshPushConstants),
                 &draw.push_constants
             );
-            ops_.cmd_draw_indexed(cmd, draw.index_count, 1, 0, 0, 0);
+            ops_.cmd_draw_indexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
         }
     }
 

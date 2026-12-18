@@ -130,6 +130,29 @@ CliParseResult parseCliOptions(int argc, char const* const* argv) {
             continue;
         }
 
+        if (arg == "--vehicle" || arg.rfind("--vehicle=", 0) == 0) {
+            if (result.vehicle_id.has_value()) {
+                result.error_message = "Duplicate --vehicle option.";
+                return result;
+            }
+            std::string_view value;
+            if (arg.rfind("--vehicle=", 0) == 0) {
+                value = arg.substr(10);
+            } else {
+                if (i + 1 >= argc) {
+                    result.error_message = "Missing value for --vehicle option.";
+                    return result;
+                }
+                value = argv[++i];
+            }
+            if (value.empty()) {
+                result.error_message = "Empty value for --vehicle option.";
+                return result;
+            }
+            result.vehicle_id = std::string(value);
+            continue;
+        }
+
         result.error_message =
             "Unknown command-line argument: '" + std::string(arg) +
             "' (use --help for usage).";

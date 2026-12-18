@@ -71,6 +71,7 @@ struct DirtClodWheelInput {
     bool frozen_in_ice = false;
     std::array<float, 3> world_pos{0.0f, 0.0f, 0.0f};
     float angular_velocity_rad_s = 0.0f;
+    float wheel_radius_m = 0.39f;
     std::array<float, 3> longitudinal_world{0.0f, 0.0f, -1.0f};
     std::array<float, 3> wheel_velocity_mps{0.0f, 0.0f, 0.0f};
     SurfaceMaterialSample surface{};
@@ -128,6 +129,23 @@ public:
     void populate(const TerrainData& terrain, std::array<float, 2> avoidSpawnXZ = {0.0f, 0.0f});
     void reset() noexcept;
     void update(const DirtClodUpdateInput& input, float deltaSeconds) noexcept;
+    void emitTreeRootBurst(
+        const std::array<float, 3>& basePos,
+        const std::array<float, 3>& pushDirXZ,
+        const std::array<float, 3>& crownPos,
+        const SurfaceMaterialSample& groundSurface,
+        float snowDepthMeters,
+        float snowWetness
+    ) noexcept;
+    void emitTreeFractureSplinters(
+        const std::array<float, 3>& cutWorldPos,
+        const std::array<float, 3>& pushDirXZ,
+        float impactSpeedMps,
+        std::uint64_t seed,
+        float snowDepthMeters,
+        float snowWetness,
+        const std::array<float, 3>* crownPos = nullptr
+    ) noexcept;
 
     [[nodiscard]] const std::vector<DirtClod>& clods() const noexcept;
     [[nodiscard]] std::size_t intactClodCount() const noexcept;

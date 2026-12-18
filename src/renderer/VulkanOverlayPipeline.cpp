@@ -420,6 +420,35 @@ std::size_t buildOverlayTextVertices(
     }
 
     std::size_t writeIndex = 0;
+    if (style.backdrop_color[3] > 0.0f) {
+        std::size_t maxCols = 0;
+        std::size_t curCols = 0;
+        std::size_t lineCount = 1;
+        for (char ch : text) {
+            if (ch == '\n') {
+                maxCols = std::max(maxCols, curCols);
+                curCols = 0;
+                ++lineCount;
+            } else if (ch != '\r') {
+                ++curCols;
+            }
+        }
+        maxCols = std::max(maxCols, curCols);
+        if (maxCols > 0) {
+            const float pad = std::max(0.0f, style.backdrop_padding_px);
+            const float boxW = static_cast<float>(maxCols) * 6.0f * style.pixel_scale;
+            const float boxH = (static_cast<float>(lineCount - 1) * 10.0f + 7.0f) * style.pixel_scale;
+            emitQuad(
+                style.origin_x - pad,
+                style.origin_y - pad,
+                style.origin_x + boxW + pad,
+                style.origin_y + boxH + pad,
+                style.backdrop_color,
+                outVertices,
+                writeIndex
+            );
+        }
+    }
     if (style.shadow_offset_px != 0.0f && style.shadow_color[3] > 0.0f) {
         emitTextPass(
             text,

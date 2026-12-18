@@ -728,6 +728,74 @@ add_test(
     COMMAND snow_accumulation_tests
 )
 
+add_executable(destructible_tree_tests
+    destructible_tree_test.cpp
+)
+
+target_compile_definitions(destructible_tree_tests
+    PRIVATE
+        OFFROAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+target_link_libraries(destructible_tree_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_physics
+        project_offroad_vehicle
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Physics.DestructibleTree"
+    COMMAND destructible_tree_tests
+)
+
+add_executable(kirovets_k700_tests
+    kirovets_k700_test.cpp
+)
+
+target_compile_definitions(kirovets_k700_tests
+    PRIVATE
+        OFFROAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+target_link_libraries(kirovets_k700_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_physics
+        project_offroad_vehicle
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Vehicle.KirovetsK700"
+    COMMAND kirovets_k700_tests
+)
+
+add_executable(wheel_tread_baker_tests
+    wheel_tread_baker_test.cpp
+)
+
+target_compile_definitions(wheel_tread_baker_tests
+    PRIVATE
+        OFFROAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+target_link_libraries(wheel_tread_baker_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_vehicle
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Vehicle.WheelTreadBaker"
+    COMMAND wheel_tread_baker_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

@@ -129,6 +129,17 @@ public:
         float loadKg
     ) noexcept;
 
+    /// Interpolates carveWheelRut along a swept segment so fast wheel travel leaves continuous ruts.
+    void carveWheelRutSegment(
+        float startX,
+        float startZ,
+        float endX,
+        float endZ,
+        float wheelRadiusM,
+        float wheelWidthM,
+        float loadKg
+    ) noexcept;
+
     /// Clears a bumper-width swath and pushes a snow berm ahead/to the sides when snow exceeds bumper bottom height.
     BumperPlowResult pushSnowBumper(
         float bumperWorldX,
@@ -140,6 +151,19 @@ public:
         float travelSpeedMps,
         bool reverseMode,
         float dt
+    ) noexcept;
+
+    /// Compresses/flattens snow inside the moving chassis footprint down to at most
+    /// underbodyClearanceM (with smooth lateral bevel near outer edges) so no tall
+    /// center ridge protrudes above axles/hitch between the left/right tire ruts.
+    void flattenUnderbodySnow(
+        float centerWorldX,
+        float centerWorldZ,
+        float fwdX,
+        float fwdZ,
+        float halfWidthM,
+        float halfLengthM,
+        float underbodyClearanceM
     ) noexcept;
 
     void resetPlowState() noexcept;

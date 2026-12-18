@@ -78,7 +78,7 @@ int main() {
     sandBankCol.bounds.max[1] =  2.50f;
     sandBankCol.bounds.max[2] =  0.5f;
     sandBankCol.bounds.valid = true;
-    assert(world->createStaticPropCollider({sandBankCol}, {0.0f, sandY, -57.60f}, {0.0f, 0.0f, 0.0f, 1.0f}, err));
+    assert(world->createStaticPropCollider({sandBankCol}, {0.0f, sandY, -57.70f}, {0.0f, 0.0f, 0.0f, 1.0f}, err));
     world->setFourWheelDrive(true);
     world->setDiffLocks(true);
     world->setLowRange(true);

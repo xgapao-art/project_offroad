@@ -41,6 +41,8 @@ struct StaticMeshDrawCommand {
     VkPipeline shadow_pipeline = VK_NULL_HANDLE;
     VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
     bool skip_cubemap = false;
+    bool skip_shadow = false;
+    std::uint32_t first_index = 0;
 };
 
 struct StaticMeshDrawBatch {
@@ -139,6 +141,7 @@ struct WaterDrawData {
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VkBuffer index_buffer = VK_NULL_HANDLE;
     std::uint32_t index_count = 0;
+    std::uint32_t first_index = 0;
     WaterPushConstants push_constants{};
     float sim_delta_seconds = 0.0f;
     bool sim_paused = true;
@@ -383,7 +386,8 @@ public:
         const VehicleWetnessUploadData* vehicleWetness = nullptr,
         const VehicleWetnessUploadData* lagoonIce = nullptr,
         const PrecipitationDrawData* precipitation = nullptr,
-        const VehicleWetnessUploadData* snowMask = nullptr
+        const VehicleWetnessUploadData* snowMask = nullptr,
+        VulkanTrackMask* trackProfileMask = nullptr
     );
 
     [[nodiscard]]
@@ -426,7 +430,8 @@ public:
         const VehicleWetnessUploadData* vehicleWetness = nullptr,
         const VehicleWetnessUploadData* lagoonIce = nullptr,
         const PrecipitationDrawData* precipitation = nullptr,
-        const VehicleWetnessUploadData* snowMask = nullptr
+        const VehicleWetnessUploadData* snowMask = nullptr,
+        VulkanTrackMask* trackProfileMask = nullptr
     );
 
     [[nodiscard]]

@@ -40,6 +40,7 @@ struct ChassisBodyConfig {
     float rear_bumper_bottom_y = 0.320f;
     float underbody_clearance_m = 0.280f;
     float bumper_half_width_m = 0.875f;
+    float rear_bumper_half_width_m = 0.0f;
     float front_bumper_z_offset_m = 1.970f;
     float rear_bumper_z_offset_m = 1.980f;
     /// Optional data-driven COL_* shapes extracted from a GLB asset (root space).
@@ -85,6 +86,15 @@ struct VehicleSuspensionConfig {
     float rear_anti_roll_bar_stiffness_nm = 2600.0f;
     /// Engine peak torque (Nm) for low-speed off-road propulsion.
     float engine_max_torque_nm = 360.0f;
+    float engine_min_rpm = 900.0f;
+    float engine_max_rpm = 4500.0f;
+    float shift_up_rpm = 3400.0f;
+    float shift_down_rpm = 1400.0f;
+    float base_first_gear_ratio = 3.50f;
+    float base_reverse_gear_ratio = -3.60f;
+    std::array<float, 5> forward_gear_ratios{3.50f, 2.20f, 1.45f, 1.00f, 0.78f};
+    float wheel_inertia = 2.5f;
+    std::uint8_t tread_profile_id = 0;
     /// Reverse throttle cap [0, 1] for controlled reverse speed.
     float reverse_throttle_scale = 0.55f;
     /// Rate at which throttle ramps up per second.
@@ -103,6 +113,11 @@ struct VehicleSuspensionConfig {
     float rolling_resistance_coeff = 0.045f;
     /// Speed (m/s) below which rolling resistance ramps smoothly to zero to avoid static jitter.
     float rolling_resistance_blend_speed_mps = 0.15f;
+    /// Two-axis articulated frame configuration (e.g., Kirovets K-700).
+    bool is_articulated = false;
+    float max_articulation_steer_deg = 35.0f;
+    float max_articulation_roll_deg = 16.0f;
+    float hinge_y_m = 0.80f;
 };
 
 struct PhysicsStepResult {
@@ -125,6 +140,8 @@ struct WheelTelemetry {
     float snow_depth_m = 0.0f;
     float wheel_sinkage_m = 0.0f;
     float wheel_dig_rate_mps = 0.0f;
+    float wheel_belly_unload = 0.0f;
+    float longitudinal_force_n = 0.0f;
     bool has_contact = false;
     bool frozen_in_ice = false;
     std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
@@ -174,6 +191,16 @@ struct WaterInteractionSample {
     std::array<WaterWheelInteraction, 4> wheels{};
 };
 
+struct ForceBudgetTelemetry {
+    float tire_drive_force_n = 0.0f;
+    float gravity_parallel_n = 0.0f;
+    float sand_rolling_drag_n = 0.0f;
+    float rut_wall_drag_n = 0.0f;
+    float belly_drag_n = 0.0f;
+    float plow_drag_n = 0.0f;
+    float water_drag_n = 0.0f;
+};
+
 struct VehicleTelemetry {
     bool valid = false;
     std::array<WheelTelemetry, 4> wheels{};
@@ -212,6 +239,16 @@ struct VehicleTelemetry {
     std::array<float, 3> bumper_spray_dir_left_xz{-0.85f, 0.0f, -0.52f};
     std::array<float, 3> bumper_spray_dir_right_xz{0.85f, 0.0f, -0.52f};
     TerrainSlopeEstimate terrain_slope{};
+    ForceBudgetTelemetry force_budget{};
+    bool is_articulated = false;
+    float articulation_yaw_deg = 0.0f;
+    float articulation_roll_deg = 0.0f;
+    std::array<float, 16> rear_frame_world_matrix{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
 };
 
 struct DrivetrainState {
@@ -222,6 +259,62 @@ struct DrivetrainState {
     float center_limited_slip_ratio = std::numeric_limits<float>::max();
     float front_limited_slip_ratio = std::numeric_limits<float>::max();
     float rear_limited_slip_ratio = std::numeric_limits<float>::max();
+};
+
+enum class DestructibleTreeState : std::uint8_t {
+    Standing = 0,
+    Bending = 1,
+    Falling = 2,
+    Downed = 3,
+    Despawning = 4,
+    Removed = 5
+};
+
+struct DestructibleTreeConfig {
+    std::vector<offroad::assets::AssetColliderPart> colliders;
+    std::array<float, 3> world_position{0.0f, 0.0f, 0.0f};
+    float yaw_rad = 0.0f;
+    float mass_kg = 240.0f;
+    float com_height_m = 1.35f;
+    float crown_height_m = 2.60f;
+    float friction = 0.72f;
+    float restitution = 0.03f;
+    float min_bend_impulse_ns = 3200.0f;
+    float uproot_impulse_ns = 14000.0f;
+    float root_yield_force_n = 8800.0f;
+};
+
+struct DestructibleTreePose {
+    DestructibleTreeState state = DestructibleTreeState::Standing;
+    float root_integrity = 1.0f;
+    float bend_angle_rad = 0.0f;
+    float permanent_lean_rad = 0.0f;
+    float fade_alpha = 1.0f;
+    float sink_offset_m = 0.0f;
+    bool has_collision_body = true;
+    bool collision_enabled = true;
+    std::array<float, 3> world_position{0.0f, 0.0f, 0.0f};
+    std::array<float, 16> model_matrix{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+};
+
+struct TreeUprootEvent {
+    std::size_t tree_index = 0;
+    std::array<float, 3> base_position{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> crown_position{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> push_dir_xz{0.0f, 0.0f, -1.0f};
+    float yaw_rad = 0.0f;
+    float initial_bend_angle_rad = 0.0f;
+    float initial_tip_angular_vel_rad_s = 0.0f;
+    float impact_impulse_ns = 0.0f;
+    float uproot_impulse_ns = 14000.0f;
+    float impact_height_local_m = 0.65f;
+    float impact_speed_mps = 0.0f;
+    bool instant_impact = false;
 };
 
 /// Computes approximate longitudinal and lateral terrain slope from per-wheel contact normals.
@@ -267,6 +360,11 @@ public:
         std::string& error
     );
 
+    bool teleportVehicleTo(
+        const std::array<float, 3>& position,
+        float yawRad
+    ) noexcept;
+
     [[nodiscard]]
     bool createStaticPropCollider(
         const std::vector<offroad::assets::AssetColliderPart>& colliders,
@@ -281,6 +379,26 @@ public:
 
     [[nodiscard]]
     std::size_t staticPropColliderCount() const noexcept;
+
+    [[nodiscard]]
+    std::optional<std::size_t> createDestructibleTree(
+        const DestructibleTreeConfig& config,
+        std::string& error
+    );
+
+    void clearDestructibleTrees() noexcept;
+
+    [[nodiscard]]
+    std::size_t destructibleTreeCount() const noexcept;
+
+    [[nodiscard]]
+    std::vector<DestructibleTreePose> destructibleTreePoses() const;
+
+    [[nodiscard]]
+    std::vector<TreeUprootEvent> consumeTreeUprootEvents();
+
+    [[nodiscard]]
+    std::array<float, 3> lastWheelDriveForceXZ() const noexcept;
 
     /// Casts a ray through the physics scene and returns true if any body is hit,
     /// outputting normalized hit fraction in [0, 1].
@@ -400,6 +518,9 @@ public:
     std::array<float, 16> chassisWorldMatrix() const noexcept;
 
     [[nodiscard]]
+    std::array<float, 16> rearChassisWorldMatrix() const noexcept;
+
+    [[nodiscard]]
     std::array<float, 16> wheelWorldMatrix(std::size_t wheelIndex) const noexcept;
 
     /// Interpolation fraction alpha in [0, 1] between previous and current fixed physics states.
@@ -408,6 +529,9 @@ public:
 
     [[nodiscard]]
     std::array<float, 16> interpolatedChassisWorldMatrix() const noexcept;
+
+    [[nodiscard]]
+    std::array<float, 16> interpolatedRearChassisWorldMatrix() const noexcept;
 
     [[nodiscard]]
     std::array<float, 3> interpolatedChassisPosition() const noexcept;

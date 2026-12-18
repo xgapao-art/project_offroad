@@ -23,6 +23,7 @@ struct CliParseResult {
     bool frame_pacing_diag = false;
     GpuSelectionOverride gpu_override;
     std::optional<std::filesystem::path> asset_path;
+    std::optional<std::string> vehicle_id;
     std::string error_message;
 };
 

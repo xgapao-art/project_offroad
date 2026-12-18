@@ -692,7 +692,7 @@ void DirtClodSystem::emitSurfaceDebris(
         return;
     }
 
-    const float spinSpeed = angSpeed * 0.39f;
+    const float spinSpeed = angSpeed * std::clamp(wheel.wheel_radius_m, 0.25f, 1.50f);
     const float horizSpeed = std::hypot(wheel.wheel_velocity_mps[0], wheel.wheel_velocity_mps[2]);
     const float slipActivity = std::max(0.0f, spinSpeed - horizSpeed * 0.85f) + 0.35f * spinSpeed;
     if (slipActivity <= 1.2f) {
@@ -1118,6 +1118,189 @@ const std::vector<DirtClodShatterEvent>& DirtClodSystem::lastShatterEvents() con
 
 const DirtClodConfig& DirtClodSystem::config() const noexcept {
     return config_;
+}
+
+void DirtClodSystem::emitTreeRootBurst(
+    const std::array<float, 3>& basePos,
+    const std::array<float, 3>& pushDirXZ,
+    const std::array<float, 3>& crownPos,
+    const SurfaceMaterialSample& groundSurface,
+    float snowDepthMeters,
+    float snowWetness
+) noexcept {
+    const auto pDir = normalizeVec3({pushDirXZ[0], 0.0f, pushDirXZ[2]});
+    const std::array<float, 3> latDir{-pDir[2], 0.0f, pDir[0]};
+    constexpr int kRootFragments = 16;
+    for (int k = 0; k < kRootFragments; ++k) {
+        const std::size_t slot = acquireFragmentSlot();
+        auto& frag = fragments_[slot];
+        frag.active = true;
+        frag.age_sec = 0.0f;
+        frag.max_lifetime_sec = nextRange(prng_state_, config_.min_fragment_lifetime_sec, config_.max_fragment_lifetime_sec);
+        frag.current_scale_factor = 1.0f;
+        frag.mesh_variant = static_cast<std::uint8_t>(nextU32(prng_state_) % kMeshVariantCount);
+
+        // Blend ground surface with dark rootball earth so uprooting exposes soil clods even in snow
+        const bool soilRootClod = (k % 3 != 0) || snowDepthMeters <= 0.02f;
+        const std::array<float, 3> baseCol = soilRootClod
+            ? std::array<float, 3>{0.17f, 0.12f, 0.08f}
+            : groundSurface.base_color;
+        const float lumScale = 1.0f + nextRange(prng_state_, -0.12f, 0.12f);
+        frag.color = {
+            std::clamp(baseCol[0] * lumScale, 0.0f, 1.0f),
+            std::clamp(baseCol[1] * lumScale, 0.0f, 1.0f),
+            std::clamp(baseCol[2] * lumScale, 0.0f, 1.0f)
+        };
+        frag.roughness = soilRootClod ? 0.92f : std::clamp(groundSurface.roughness, 0.05f, 1.0f);
+        frag.air_drag = config_.air_drag_per_sec;
+        frag.bounce = soilRootClod ? config_.bounce_restitution : groundSurface.bounce;
+
+        const float sz = nextRange(prng_state_, 0.032f, 0.075f);
+        frag.base_scale = {sz, sz * nextRange(prng_state_, 0.65f, 1.05f), sz};
+
+        const float ang = nextRange(prng_state_, 0.0f, 2.0f * kPi);
+        const float rad = nextRange(prng_state_, 0.12f, 0.42f);
+        frag.pos = {
+            basePos[0] + std::cos(ang) * rad,
+            basePos[1] + nextRange(prng_state_, 0.04f, 0.22f),
+            basePos[2] + std::sin(ang) * rad
+        };
+
+        const float forwardBias = nextRange(prng_state_, 0.2f, 1.6f);
+        const float radialSpeed = nextRange(prng_state_, 0.9f, 2.8f);
+        frag.vel = {
+            std::cos(ang) * radialSpeed + pDir[0] * forwardBias,
+            nextRange(prng_state_, 2.0f, 4.4f),
+            std::sin(ang) * radialSpeed + pDir[2] * forwardBias
+        };
+        frag.rotation_rad = {
+            nextRange(prng_state_, 0.0f, 2.0f * kPi),
+            nextRange(prng_state_, 0.0f, 2.0f * kPi),
+            nextRange(prng_state_, 0.0f, 2.0f * kPi)
+        };
+        frag.angular_vel_rad_s = {
+            nextRange(prng_state_, -8.0f, 8.0f),
+            nextRange(prng_state_, -8.0f, 8.0f),
+            nextRange(prng_state_, -8.0f, 8.0f)
+        };
+        ++active_fragment_count_;
+    }
+
+    if (snowDepthMeters > 0.02f) {
+        const float snowLoad = std::clamp((snowDepthMeters - 0.02f) / 0.18f, 0.15f, 1.0f);
+        const int plumeCount = static_cast<int>(10 + std::round(12.0f * snowLoad));
+        for (int k = 0; k < plumeCount; ++k) {
+            const float ang = nextRange(prng_state_, 0.0f, 2.0f * kPi);
+            const float r = nextRange(prng_state_, 0.15f, 1.15f);
+            const std::array<float, 3> pPos{
+                crownPos[0] + std::cos(ang) * r,
+                crownPos[1] + nextRange(prng_state_, -0.55f, 0.75f),
+                crownPos[2] + std::sin(ang) * r
+            };
+            const std::array<float, 3> pVel{
+                std::cos(ang) * nextRange(prng_state_, 0.4f, 1.5f) + pDir[0] * 0.9f + latDir[0] * nextRange(prng_state_, -0.4f, 0.4f),
+                nextRange(prng_state_, -0.35f, 0.95f),
+                std::sin(ang) * nextRange(prng_state_, 0.4f, 1.5f) + pDir[2] * 0.9f + latDir[2] * nextRange(prng_state_, -0.4f, 0.4f)
+            };
+            const float startSz = nextRange(prng_state_, 0.24f, 0.46f);
+            const float endSz = startSz * nextRange(prng_state_, 2.4f, 3.8f);
+            const float alpha = nextRange(prng_state_, 0.28f, 0.48f) * snowLoad;
+            const float life = nextRange(prng_state_, 1.0f, 1.9f);
+            spawnSnowPlumeParticle(pPos, pVel, startSz, endSz, alpha, life, snowWetness);
+        }
+    }
+}
+
+void DirtClodSystem::emitTreeFractureSplinters(
+    const std::array<float, 3>& cutWorldPos,
+    const std::array<float, 3>& pushDirXZ,
+    float impactSpeedMps,
+    std::uint64_t seed,
+    float snowDepthMeters,
+    float snowWetness,
+    const std::array<float, 3>* crownPos
+) noexcept {
+    prng_state_ ^= static_cast<std::uint32_t>(seed ^ (seed >> 32)) | 1u;
+    const auto pDir = normalizeVec3({pushDirXZ[0], 0.0f, pushDirXZ[2]});
+    const float speedScale = std::clamp(0.75f + impactSpeedMps / 10.0f, 0.75f, 1.85f);
+    const int splinterCount = static_cast<int>(5 + (nextU32(prng_state_) % 6u));
+    for (int k = 0; k < splinterCount; ++k) {
+        const std::size_t slot = acquireFragmentSlot();
+        auto& frag = fragments_[slot];
+        frag.active = true;
+        frag.age_sec = 0.0f;
+        frag.max_lifetime_sec = nextRange(prng_state_, 1.2f, 2.5f);
+        frag.current_scale_factor = 1.0f;
+        frag.mesh_variant = static_cast<std::uint8_t>(nextU32(prng_state_) % kMeshVariantCount);
+
+        const bool innerWood = (k % 2 == 0);
+        const std::array<float, 3> baseCol = innerWood
+            ? std::array<float, 3>{0.58f, 0.44f, 0.28f}
+            : std::array<float, 3>{0.24f, 0.16f, 0.10f};
+        const float lumScale = 1.0f + nextRange(prng_state_, -0.14f, 0.14f);
+        frag.color = {
+            std::clamp(baseCol[0] * lumScale, 0.0f, 1.0f),
+            std::clamp(baseCol[1] * lumScale, 0.0f, 1.0f),
+            std::clamp(baseCol[2] * lumScale, 0.0f, 1.0f)
+        };
+        frag.roughness = 0.88f;
+        frag.air_drag = config_.air_drag_per_sec * 1.1f;
+        frag.bounce = 0.18f;
+
+        const float sz = nextRange(prng_state_, 0.018f, 0.048f);
+        frag.base_scale = {sz * 0.75f, sz * 1.85f, sz * 0.65f};
+
+        const float ang = nextRange(prng_state_, 0.0f, 2.0f * kPi);
+        const float rad = nextRange(prng_state_, 0.05f, 0.24f);
+        frag.pos = {
+            cutWorldPos[0] + std::cos(ang) * rad,
+            cutWorldPos[1] + nextRange(prng_state_, -0.06f, 0.08f),
+            cutWorldPos[2] + std::sin(ang) * rad
+        };
+
+        const float radSpeed = nextRange(prng_state_, 1.2f, 3.6f) * speedScale;
+        const float fwdBias = nextRange(prng_state_, 0.4f, 2.2f) * speedScale;
+        frag.vel = {
+            std::cos(ang) * radSpeed + pDir[0] * fwdBias,
+            nextRange(prng_state_, 1.4f, 4.2f) * speedScale,
+            std::sin(ang) * radSpeed + pDir[2] * fwdBias
+        };
+        frag.rotation_rad = {
+            nextRange(prng_state_, 0.0f, 2.0f * kPi),
+            nextRange(prng_state_, 0.0f, 2.0f * kPi),
+            nextRange(prng_state_, 0.0f, 2.0f * kPi)
+        };
+        frag.angular_vel_rad_s = {
+            nextRange(prng_state_, -14.0f, 14.0f),
+            nextRange(prng_state_, -14.0f, 14.0f),
+            nextRange(prng_state_, -14.0f, 14.0f)
+        };
+        ++active_fragment_count_;
+    }
+
+    if (crownPos != nullptr && snowDepthMeters > 0.02f) {
+        const float snowLoad = std::clamp((snowDepthMeters - 0.02f) / 0.18f, 0.15f, 1.0f);
+        const int puffCount = static_cast<int>(6 + std::round(8.0f * snowLoad));
+        for (int k = 0; k < puffCount; ++k) {
+            const float ang = nextRange(prng_state_, 0.0f, 2.0f * kPi);
+            const float r = nextRange(prng_state_, 0.15f, 1.0f);
+            const std::array<float, 3> pPos{
+                (*crownPos)[0] + std::cos(ang) * r,
+                (*crownPos)[1] + nextRange(prng_state_, -0.45f, 0.55f),
+                (*crownPos)[2] + std::sin(ang) * r
+            };
+            const std::array<float, 3> pVel{
+                std::cos(ang) * nextRange(prng_state_, 0.5f, 1.8f) + pDir[0] * 0.8f,
+                nextRange(prng_state_, -0.25f, 1.1f),
+                std::sin(ang) * nextRange(prng_state_, 0.5f, 1.8f) + pDir[2] * 0.8f
+            };
+            const float startSz = nextRange(prng_state_, 0.22f, 0.42f);
+            const float endSz = startSz * nextRange(prng_state_, 2.2f, 3.6f);
+            const float alpha = nextRange(prng_state_, 0.26f, 0.44f) * snowLoad;
+            const float life = nextRange(prng_state_, 0.9f, 1.7f);
+            spawnSnowPlumeParticle(pPos, pVel, startSz, endSz, alpha, life, snowWetness);
+        }
+    }
 }
 
 } // namespace offroad::world

@@ -405,6 +405,11 @@ void Window::processEvent(const SDL_Event& event) {
                            !SDL_TextInputActive(window_)) {
                     diff_lock_toggle_requested_ = true;
                 } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_V &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    vehicle_switch_requested_ = true;
+                } else if (!event.key.repeat &&
                            event.key.scancode == SDL_SCANCODE_F8) {
                     frame_pacing_diag_toggle_requested_ = true;
                 } else if (!event.key.repeat &&
@@ -521,6 +526,10 @@ bool Window::consumeDiffLockToggleRequested() noexcept {
 
 bool Window::consumeFramePacingDiagToggleRequested() noexcept {
     return std::exchange(frame_pacing_diag_toggle_requested_, false);
+}
+
+bool Window::consumeVehicleSwitchRequested() noexcept {
+    return std::exchange(vehicle_switch_requested_, false);
 }
 
 std::optional<int> Window::consumePrecipitationKeyRequested() noexcept {

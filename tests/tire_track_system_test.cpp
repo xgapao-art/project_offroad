@@ -332,6 +332,68 @@ void testPhysicsWorldIntegration() {
     check(trackSystem.totalSegmentsGenerated() == 0, "resetScene clears TireTrackSystem total count");
 }
 
+void testSlipDegradationAndOverwrite() {
+    offroad::world::TireTrackSystem sys;
+
+    // 1. Low-slip rolling over [0, 0] -> [0, -0.5]: preserves crisp tread (slip_intensity < 0.15)
+    for (int step = 0; step <= 5; ++step) {
+        auto samples = makeCarSamples(0.0f, -0.10f * static_cast<float>(step), 0.0f, true, 4.0f, 0.01f, 0.0f);
+        for (auto& s : samples) {
+            s.wheel_radius_m = 0.389f;
+            s.contact_longitudinal_speed_mps = 4.0f;
+            s.has_contact_longitudinal_speed = true;
+            s.angular_velocity_rad_s = 4.0f / 0.389f;
+        }
+        sys.update(samples);
+    }
+    const auto cleanSegs = sys.consumePendingSegments();
+    check(!cleanSegs.empty(), "low-slip rolling emits track segments");
+    float maxCleanSlip = 0.0f;
+    for (const auto& seg : cleanSegs) {
+        maxCleanSlip = std::max(maxCleanSlip, seg.slip_intensity);
+    }
+    check(maxCleanSlip < 0.15f, "low-slip rolling keeps slip_intensity < 0.15 (crisp tread)");
+
+    // 2. Stationary / crawling wheelspin over the existing clean track at z = -0.5:
+    //    even with Jolt longitudinal_slip = 0 and sand_factor = 0 (mud/snow),
+    //    kinematic spin |omega * r - v_long| / max(|v_long|, 0.5) pushes slip_intensity -> 1.0
+    auto spinSamples = makeCarSamples(0.0f, -0.50f, 0.0f, true, 0.05f, 0.0f, 0.0f);
+    for (auto& s : spinSamples) {
+        s.wheel_radius_m = 0.389f;
+        s.contact_longitudinal_speed_mps = 0.05f;
+        s.has_contact_longitudinal_speed = true;
+        s.angular_velocity_rad_s = 12.0f; // ~4.67 m/s rim speed while nearly stationary
+        s.sand_factor = 0.0f;
+    }
+    sys.update(spinSamples);
+    const auto spinSegs = sys.consumePendingSegments();
+    check(spinSegs.size() == 4, "stationary/crawling wheelspin stamps all 4 wheel patches");
+    for (const auto& seg : spinSegs) {
+        check(seg.slip_intensity >= 0.85f,
+              "high wheelspin pushes slip_intensity >= 0.85 (erases lugs)");
+        check(seg.slip_intensity > maxCleanSlip,
+              "re-spinning over clean track emits higher slip for VK_BLEND_OP_MAX overwrite");
+    }
+
+    // 3. High-speed wheelspin while moving also pushes slip_intensity -> 1.0
+    sys.reset();
+    for (int step = 0; step <= 2; ++step) {
+        auto fastSpin = makeCarSamples(0.0f, -0.15f * static_cast<float>(step), 0.0f, true, 6.0f, 0.0f, 0.0f);
+        for (auto& s : fastSpin) {
+            s.wheel_radius_m = 0.389f;
+            s.contact_longitudinal_speed_mps = 6.0f;
+            s.has_contact_longitudinal_speed = true;
+            s.angular_velocity_rad_s = 32.0f; // ~12.45 m/s rim speed vs 6.0 m/s ground speed
+        }
+        sys.update(fastSpin);
+    }
+    const auto fastSpinSegs = sys.consumePendingSegments();
+    check(!fastSpinSegs.empty(), "high-speed wheelspin emits segments");
+    for (const auto& seg : fastSpinSegs) {
+        check(seg.slip_intensity >= 0.85f, "high-speed wheelspin drives slip_intensity >= 0.85");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -344,6 +406,7 @@ int main() {
     testSlipAndBrakeIntensityAndWidth();
     testDeterminism();
     testPhysicsWorldIntegration();
+    testSlipDegradationAndOverwrite();
 
     if (gFailures == 0) {
         std::cout << "ALL TIRE TRACK TESTS PASSED\n";

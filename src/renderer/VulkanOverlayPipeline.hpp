@@ -46,6 +46,8 @@ struct OverlayTextStyle {
     float shadow_offset_px = 1.5f;
     std::array<float, 4> text_color{1.0f, 1.0f, 1.0f, 1.0f};
     std::array<float, 4> shadow_color{0.0f, 0.0f, 0.0f, 0.80f};
+    std::array<float, 4> backdrop_color{0.0f, 0.0f, 0.0f, 0.0f};
+    float backdrop_padding_px = 10.0f;
 };
 
 // Appends 2D triangle-list vertices for `text` using the embedded 5x7 ASCII

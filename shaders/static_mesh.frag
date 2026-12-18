@@ -28,6 +28,7 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 snowParams; // x=depth_m, y=wetness, z=vehicle_snow_scale, w=water_level_y
     vec4 snowCoat;
     vec4 lagoonBounds; // min_x, min_z, max_x, max_z
+    vec4 treadParams[2]; // x = 1/circumference_m, y = tread_width_m, z = outer_radius_m
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
@@ -35,6 +36,8 @@ layout(set = 0, binding = 6) uniform sampler2D sceneDepthSampler;
 layout(set = 0, binding = 7) uniform samplerCube envCubemapSampler;
 layout(set = 0, binding = 8) uniform sampler3D vehicleWetnessSampler;
 layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
+layout(set = 0, binding = 10) uniform sampler2D trackProfileMask;
+layout(set = 0, binding = 11) uniform sampler2DArray treadHeightMaps;
 layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
 layout(set = 1, binding = 1) uniform sampler2D metallicRoughnessMap;
 layout(set = 1, binding = 2) uniform sampler2D normalMap;
@@ -181,29 +184,46 @@ void computeTrackTangentTensor(
     outT = vec2(-outN.y, outN.x);
 }
 
-float evaluateMudTreadImprint(vec2 worldXZ, vec2 T, vec2 N, out vec2 outGradXZ) {
-    const vec2 s = vec2(1.0, 1.7320508);
-    vec2 p = worldXZ * 9.52;
-    vec4 hC = floor(vec4(p, p - vec2(0.5, 1.0)) / s.xyxy) + 0.5;
-    vec4 h = vec4(p - hC.xy * s, p - (hC.zw + 0.5) * s);
-    bool pickA = dot(h.xy, h.xy) < dot(h.zw, h.zw);
-    vec2 delta = pickA ? h.xy : h.zw;
-    float parity = pickA ? 1.0 : -1.0;
+float evaluateBakedTreadImprint(
+    vec2 worldXZ,
+    vec2 trackUV,
+    vec2 T,
+    vec2 N,
+    out vec2 outGradXZ
+) {
+    vec2 prof = texture(trackProfileMask, trackUV).rg;
+    int layer = clamp(int(floor(prof.r * 255.0 + 0.5)), 0, 1);
+    float invCirc = max(scene.treadParams[layer].x, 0.05);
+    float widthM = max(prof.g > 0.05 ? prof.g : scene.treadParams[layer].y, 0.18);
 
-    float dAlong = dot(delta, T);
-    float dAcross = dot(delta, N);
-    float chevronSkew = 0.28 * parity;
-    float lugAlong = dAlong + dAcross * chevronSkew;
-    vec2 q = abs(vec2(lugAlong, dAcross)) - vec2(0.145, 0.235);
-    float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - 0.04;
-    float lugRecess = 1.0 - smoothstep(-0.07, 0.055, sd);
-    float rimBell = smoothstep(-0.14, -0.025, sd) * (1.0 - smoothstep(-0.025, 0.08, sd));
-    vec2 gBox = (max(q.x, q.y) > 0.0)
-        ? normalize(max(q, vec2(1.0e-4))) * sign(vec2(lugAlong, dAcross))
-        : ((q.x > q.y) ? vec2(sign(lugAlong), 0.0) : vec2(0.0, sign(dAcross)));
-    vec2 gTN = vec2(gBox.x, gBox.y + gBox.x * chevronSkew);
-    outGradXZ = normalize(T * gTN.x + N * gTN.y + vec2(1.0e-5)) * rimBell;
-    return lugRecess;
+    float u = fract(dot(worldXZ, N) / widthM);
+    float v = fract(dot(worldXZ, T) * invCirc);
+    const float du = 1.0 / 128.0;
+    const float dv = 1.0 / 256.0;
+
+    float hC = texture(treadHeightMaps, vec3(u, v, float(layer))).r;
+    float hU = texture(treadHeightMaps, vec3(min(1.0 - 0.5 * du, u + du), v, float(layer))).r;
+    float hV = texture(treadHeightMaps, vec3(u, fract(v + dv), float(layer))).r;
+
+    float dHdU = (hU - hC) / (du * widthM);
+    float dHdV = (hV - hC) * invCirc / dv;
+    outGradXZ = -(N * dHdU + T * dHdV) * 0.045;
+    return hC;
+}
+
+float evaluateLongitudinalScrape(vec2 worldXZ, vec2 T, vec2 N, out vec2 outGradXZ) {
+    float along = dot(worldXZ, T);
+    float across = dot(worldXZ, N);
+    float wander = (valueNoise2D(vec2(across * 6.5, along * 1.4)) - 0.5) * 0.22;
+    float p1 = (across + wander) * 38.0;
+    float p2 = (across - wander * 0.7) * 76.0 + 1.9;
+    float streak = valueNoise2D(vec2(across * 24.0, along * 2.2));
+    float g1 = sin(p1);
+    float g2 = sin(p2);
+    float groove = clamp(0.48 + 0.28 * g1 + 0.14 * g2 + 0.18 * (streak - 0.5), 0.0, 1.0);
+    float derivN = cos(p1) * 0.28 * 38.0 * 0.011 + cos(p2) * 0.14 * 76.0 * 0.006;
+    outGradXZ = N * clamp(derivN, -0.35, 0.35);
+    return groove;
 }
 
 float evaluateSandFactor(vec2 worldXZ) {
@@ -221,7 +241,9 @@ void evaluateProceduralTerrainMaterial(
     out vec3 outAlbedo,
     out vec3 outShadingNormal,
     out vec4 outTrackData,
-    out vec2 outTrackGradXZ
+    out vec2 outTrackGradXZ,
+    out vec2 outTrackSmearData,
+    out float outMudSlipGloss
 ) {
     const mat2 rot1 = mat2(0.80, -0.60, 0.60, 0.80);
     const mat2 rot2 = mat2(0.60, 0.80, -0.80, 0.60);
@@ -432,6 +454,8 @@ void evaluateProceduralTerrainMaterial(
     vec2 trackGradXZ = vec2(0.0);
     float lugRecess = 0.0;
     float treadBand = 0.0;
+    float smearBandActive = 0.0;
+    float scrapeGroove = 0.5;
     float treadFade = 1.0 - smoothstep(0.045, 0.22, footprint);
     float trackReliefFade = 1.0 - smoothstep(0.25, 0.85, footprint);
     if (trackDepth > 0.001) {
@@ -463,9 +487,13 @@ void evaluateProceduralTerrainMaterial(
         // outShadingNormal = normalize(geomNormal - tangentGrad) corresponds to heightfield normal (-dH/dx, 1, -dH/dz)
         trackGradXZ = heightGrad * (trackReliefFade * (1.0 - stoneCoverage * 0.70));
 
-        // Procedural mud-terrain tread lug imprints aligned along high-res trackMask tangent tensor
-        treadBand = smoothstep(0.16, 0.60, trackCompaction) * (1.0 - 0.55 * smoothstep(0.35, 0.90, trackSlip));
-        if (treadBand > 0.01 && treadFade > 0.01 && trackDepth > 0.05) {
+        // Progressive slip-based tread transition: crisp lugs at low slip -> longitudinal scrape grooves at high slip
+        float trackPrintBand = smoothstep(0.14, 0.58, max(trackCompaction, trackSlip));
+        float lugKeep = 1.0 - smoothstep(0.15, 0.55, trackSlip);
+        float smearBand = smoothstep(0.22, 0.72, trackSlip);
+        treadBand = trackPrintBand * lugKeep;
+        smearBandActive = trackPrintBand * smearBand;
+        if (trackPrintBand > 0.01 && treadFade > 0.01 && trackDepth > 0.05) {
             vec2 sLT = texture(trackMask, trackUV + vec2(-uvStep.x, -uvStep.y)).rg;
             vec2 sRT = texture(trackMask, trackUV + vec2( uvStep.x, -uvStep.y)).rg;
             vec2 sLB = texture(trackMask, trackUV + vec2(-uvStep.x,  uvStep.y)).rg;
@@ -477,10 +505,19 @@ void evaluateProceduralTerrainMaterial(
             float dRB = max(smoothstep(0.02, 0.78, sRB.r), smoothstep(0.03, 0.80, sRB.g) * 0.90);
             vec2 trackT, trackN;
             computeTrackTangentTensor(dC, dL, dR, dT, dB, dLT, dRT, dLB, dRB, trackT, trackN);
-            vec2 treadGrad = vec2(0.0);
-            lugRecess = evaluateMudTreadImprint(worldXZ, trackT, trackN, treadGrad);
-            float reliefStr = treadBand * treadFade * (1.0 - stoneCoverage * 0.75 * (1.0 - snowGroundSuppress)) * mix(0.24, 0.34, max(sandFactor, snowGroundSuppress * 0.65));
-            trackGradXZ += treadGrad * reliefStr;
+            float surfaceMask = 1.0 - stoneCoverage * 0.75 * (1.0 - snowGroundSuppress);
+            if (lugKeep > 0.01) {
+                vec2 treadGrad = vec2(0.0);
+                lugRecess = evaluateBakedTreadImprint(worldXZ, trackUV, trackT, trackN, treadGrad);
+                float reliefStr = treadBand * treadFade * surfaceMask * mix(0.24, 0.34, max(sandFactor, snowGroundSuppress * 0.65));
+                trackGradXZ += treadGrad * reliefStr;
+            }
+            if (smearBand > 0.01) {
+                vec2 scrapeGrad = vec2(0.0);
+                scrapeGroove = evaluateLongitudinalScrape(worldXZ, trackT, trackN, scrapeGrad);
+                float smearReliefStr = smearBandActive * treadFade * surfaceMask * mix(0.22, 0.14, sandFactor);
+                trackGradXZ += scrapeGrad * smearReliefStr;
+            }
         }
 
         // Preserve recognizable stones while darkening/desaturating compacted soil (disabled when snow covers ground)
@@ -489,21 +526,26 @@ void evaluateProceduralTerrainMaterial(
         float lum = dot(ground, vec3(0.299, 0.587, 0.114));
         vec3 compactedSoil = mix(ground, vec3(lum), trackCompaction * kTrackCompactionDesat)
                            * vec3(0.64, 0.61, 0.58);
-        ground = mix(ground, compactedSoil, trackCompaction * kTrackCompactionDarken * trackSoilMask * (1.0 - 0.65 * sandFactor));
+        ground = mix(ground, compactedSoil, trackCompaction * kTrackCompactionDarken * trackSoilMask * (1.0 - 0.92 * sandFactor));
 
         // Natural shadowing in deep ruts (no artificial bright outline; berm highlight comes from 3D normal & sun)
         float centerTrough = smoothstep(0.28, 0.88, trackDepth);
-        float troughAO = mix(kTrackTroughAO, 0.28, sandFactor);
+        float troughAO = mix(kTrackTroughAO, 0.14, sandFactor);
         ground *= (1.0 - centerTrough * troughAO * trackSoilMask);
-        ground *= (1.0 - lugRecess * treadBand * treadFade * trackSoilMask * mix(0.20, 0.24, sandFactor));
+        ground *= (1.0 - lugRecess * treadBand * treadFade * trackSoilMask * mix(0.20, 0.12, sandFactor));
+        if (smearBandActive > 0.01 && treadFade > 0.01) {
+            float mudScrapeShade = mix(0.84, 1.03, scrapeGroove);
+            ground *= mix(1.0, mudScrapeShade, smearBandActive * treadFade * trackSoilMask * (1.0 - 0.65 * sandFactor));
+        }
         if (sandFactor > 0.01 && mudTintKeep > 0.01) {
-            vec3 dampSubSand = vec3(0.49, 0.38, 0.23);
-            ground = mix(ground, dampSubSand, centerTrough * sandFactor * 0.44 * mudTintKeep);
+            // Dry disturbed sand stays matte beige/tan (slightly warmer/deeper than surface crust, never wet dark mud)
+            vec3 disturbedDrySand = vec3(0.64, 0.52, 0.34);
+            ground = mix(ground, disturbedDrySand, centerTrough * sandFactor * 0.22 * mudTintKeep);
         }
 
-        // Darker scuffed appearance for G-channel slip/skid marks (warmer shadowed ochre on sand)
-        vec3 skidSoil = mix(ground, vec3(lum * 0.82), 0.35) * mix(vec3(0.46, 0.43, 0.40), vec3(0.72, 0.64, 0.52), sandFactor);
-        ground = mix(ground, skidSoil, trackSlip * kTrackSlipDarken * trackSoilMask * (1.0 - 0.45 * sandFactor));
+        // Darker scuffed appearance for G-channel slip/skid marks (warm matte tan on dry sand)
+        vec3 skidSoil = mix(ground, vec3(lum * 0.88), 0.25) * mix(vec3(0.46, 0.43, 0.40), vec3(0.86, 0.80, 0.70), sandFactor);
+        ground = mix(ground, skidSoil, trackSlip * kTrackSlipDarken * trackSoilMask * (1.0 - 0.70 * sandFactor));
     }
 
     // --- Stage 3: Material-specific tangent-plane normal perturbation ---
@@ -525,6 +567,8 @@ void evaluateProceduralTerrainMaterial(
     outAlbedo = ground;
     outTrackData = vec4(trackDepth, trackCompaction, lugRecess, treadBand * treadFade);
     outTrackGradXZ = trackGradXZ;
+    outTrackSmearData = vec2(smearBandActive * treadFade, scrapeGroove);
+    outMudSlipGloss = smearBandActive * treadFade * (1.0 - sandFactor) * (1.0 - snowGroundSuppress) * (1.0 - stoneCoverage * 0.65);
 }
 
 float hash31(vec3 p) {
@@ -564,6 +608,21 @@ float fbm3D(vec3 p) {
 }
 
 void main() {
+    if ((pc.flags.w & 0x40u) != 0u) {
+        float fadeAlpha = float((pc.flags.w >> 24u) & 0xFFu) / 255.0;
+        const mat4 bayer4 = mat4(
+            vec4( 0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0),
+            vec4(12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0),
+            vec4( 3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0),
+            vec4(15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0)
+        );
+        ivec2 pix = ivec2(mod(gl_FragCoord.xy, 4.0));
+        float threshold = bayer4[pix.x][pix.y] + (0.5 / 16.0);
+        if (fadeAlpha <= threshold) {
+            discard;
+        }
+    }
+
     vec3 geomNormal = normalize(inNormal);
     if (pc.flags.x != 0u && !gl_FrontFacing) {
         geomNormal = -geomNormal;
@@ -633,6 +692,7 @@ void main() {
     float terrainSnowMask = 0.0;
     float terrainSnowWet = scene.snowParams.y;
     float terrainSnowCompacted = 0.0;
+    float terrainMudSlipGloss = 0.0;
     if (pc.flags.y != 0u) {
         float snowDepth = scene.snowParams.x;
         float aboveWater = 1.0;
@@ -662,6 +722,7 @@ void main() {
 
         vec4 terrainTrackData = vec4(0.0);
         vec2 terrainTrackGradXZ = vec2(0.0);
+        vec2 terrainTrackSmearData = vec2(0.0);
         evaluateProceduralTerrainMaterial(
             inWorldPos.xz,
             geomNormal,
@@ -669,7 +730,9 @@ void main() {
             baseAlbedo,
             shadingNormal,
             terrainTrackData,
-            terrainTrackGradXZ
+            terrainTrackGradXZ,
+            terrainTrackSmearData,
+            terrainMudSlipGloss
         );
 
         if (snowDepth > 0.001) {
@@ -742,13 +805,17 @@ void main() {
                 if (crispTrack > 0.005) {
                     float lugRecess = terrainTrackData.z;
                     float treadActive = crispTrack * terrainTrackData.w;
+                    float smearActive = crispTrack * terrainTrackSmearData.x;
+                    float scrapeGroove = terrainTrackSmearData.y;
                     vec3 snowPressedCol = mix(vec3(0.75, 0.81, 0.89), vec3(0.51, 0.57, 0.65), snowWet);
                     vec3 snowRidgeCol   = mix(vec3(0.85, 0.90, 0.96), vec3(0.60, 0.66, 0.73), snowWet);
                     vec3 snowPocketCol  = mix(vec3(0.56, 0.64, 0.75), vec3(0.37, 0.43, 0.51), snowWet);
                     snowCol = mix(snowCol, snowPressedCol, crispTrack * 0.52);
                     vec3 treadPrintCol = mix(snowRidgeCol, snowPocketCol, lugRecess);
                     snowCol = mix(snowCol, treadPrintCol, treadActive * 0.76);
-                    terrainSnowCompacted = clamp(mix(0.45, 0.92, lugRecess) * crispTrack, 0.0, 1.0);
+                    vec3 snowSmearedCol = mix(snowPressedCol * 0.92, snowRidgeCol * 0.97, scrapeGroove);
+                    snowCol = mix(snowCol, snowSmearedCol, smearActive * 0.72);
+                    terrainSnowCompacted = clamp((mix(0.45, 0.92, lugRecess) * treadActive + 0.96 * smearActive) * crispTrack, 0.0, 1.0);
                 }
 
                 float sparkle = smoothstep(0.91, 0.99, noise3D(vec3(inWorldPos.xz * 26.0, 3.7))) * max(dot(shadingNormal, lightDir), 0.0);
@@ -910,40 +977,52 @@ void main() {
     float mudMask = 0.0;
     bool isEmissiveLit = max(pc.emissiveColor.r, max(pc.emissiveColor.g, pc.emissiveColor.b)) > 0.05;
     if (pc.emissiveColor.w > 0.5 && scene.vehicleBoundsMax.w > 0.5) {
-        vec3 vehLocal = (scene.vehicleInvWorld * vec4(inWorldPos, 1.0)).xyz;
+        // Articulated rear frame (flag bit 0x80) evaluates dirt/wetness/snow in its own
+        // local geometry space so coatings stay glued across yaw/roll hinge motion.
+        bool isRearArticulated = ((pc.flags.w & 0x80u) != 0u);
+        vec3 vehLocal = isRearArticulated
+            ? inLocalPos
+            : (scene.vehicleInvWorld * vec4(inWorldPos, 1.0)).xyz;
         vec3 boundsSpan = max(scene.vehicleBoundsMax.xyz - scene.vehicleBoundsMin.xyz, vec3(1.0e-4));
         vec3 uvw = clamp((vehLocal - scene.vehicleBoundsMin.xyz) / boundsSpan, 0.0, 1.0);
         vec2 state = texture(vehicleWetnessSampler, uvw).rg;
-        bool isRotatingWheel = (pc.flags.z == 3u || pc.flags.z == 4u) && (wheelAxisMode != 2u);
+        uint packedWheel = ((pc.flags.w & 0x40u) == 0u) ? ((pc.flags.w >> 24u) & 0xFu) : 0u;
+        bool isRotatingWheel = ((packedWheel >= 1u && packedWheel <= 4u) || pc.flags.z == 3u || pc.flags.z == 4u) && (wheelAxisMode != 2u);
         float rawWetness = state.r;
         float rawMud = state.g;
         vec3 noisePos = vehLocal;
         float sandDustLevel = 0.0;
         float snowCoatLevel = 0.0;
         if (isRotatingWheel) {
-            vec3 chassisPos = vehLocal;
             int wheelIdx = 0;
-            vec3 d0 = chassisPos - scene.wheelCenterLocal[0].xyz;
-            float bestDistSq = dot(d0, d0);
-            for (int wi = 1; wi < 4; ++wi) {
-                vec3 di = chassisPos - scene.wheelCenterLocal[wi].xyz;
-                float dSq = dot(di, di);
-                if (dSq < bestDistSq) {
-                    bestDistSq = dSq;
-                    wheelIdx = wi;
+            if (packedWheel >= 1u && packedWheel <= 4u) {
+                wheelIdx = int(packedWheel - 1u);
+            } else {
+                vec3 chassisPos = vehLocal;
+                vec3 d0 = chassisPos - scene.wheelCenterLocal[0].xyz;
+                float bestDistSq = dot(d0, d0);
+                for (int wi = 1; wi < 4; ++wi) {
+                    vec3 di = chassisPos - scene.wheelCenterLocal[wi].xyz;
+                    float dSq = dot(di, di);
+                    if (dSq < bestDistSq) {
+                        bestDistSq = dSq;
+                        wheelIdx = wi;
+                    }
                 }
             }
             sandDustLevel = scene.sandDust[wheelIdx];
             snowCoatLevel = scene.snowCoat[wheelIdx];
-            float r = clamp(length(chassisPos.yz - scene.wheelCenterLocal[wheelIdx].yz) / 0.39, 0.0, 1.0);
+            float wheelOuterR = (scene.treadParams[0].w > 0.10) ? scene.treadParams[0].w : 0.39;
+            float r = clamp(length(inLocalPos.yz) / wheelOuterR, 0.0, 1.0);
             float innerCleanR = scene.wheelCleanInnerR[wheelIdx];
             float cleanWave = (noise3D(inLocalPos * 18.0) - 0.5) * 0.04;
             float outerMud = scene.wheelOuterMud[wheelIdx];
             float innerMud = scene.wheelInnerMud[wheelIdx];
             if (outerMud < innerMud) {
-                float cleanZone = smoothstep(innerCleanR - 0.06, innerCleanR + 0.06, r + cleanWave);
+                float cleanZone = smoothstep(innerCleanR - 0.16, innerCleanR + 0.16, r + cleanWave);
                 rawMud = mix(innerMud, outerMud, cleanZone);
-                rawWetness = scene.wheelWetness[wheelIdx] * smoothstep(innerCleanR - 0.06, innerCleanR + 0.06, r);
+                float rimWetBlend = smoothstep(innerCleanR - 0.20, innerCleanR + 0.12, r + cleanWave * 0.5);
+                rawWetness = scene.wheelWetness[wheelIdx] * mix(0.28, 1.0, rimWetBlend);
             } else {
                 float dirtGradient = smoothstep(0.55, 0.78, r);
                 rawMud = mix(innerMud, outerMud, dirtGradient);
@@ -951,7 +1030,8 @@ void main() {
             }
             noisePos = inLocalPos;
         } else {
-            for (int wi = 0; wi < 4; ++wi) {
+            int wiStart = isRearArticulated ? 2 : 0;
+            for (int wi = wiStart; wi < 4; ++wi) {
                 float dWheel = length(vehLocal - scene.wheelCenterLocal[wi].xyz);
                 float wheelWeight = 1.0 - smoothstep(0.55, 1.85, dWheel);
                 sandDustLevel = max(sandDustLevel, scene.sandDust[wi] * wheelWeight);
@@ -1070,13 +1150,19 @@ void main() {
         float snowWet = scene.snowParams.y;
         float frontPlowMask = 0.0;
         if (pc.emissiveColor.w > 0.5) {
-            vec3 vehLocalSnow = (scene.vehicleInvWorld * vec4(inWorldPos, 1.0)).xyz;
-            vec3 localNormSnow = normalize(mat3(scene.vehicleInvWorld) * geomNormal);
-
+            uint packedWheelSnow = ((pc.flags.w & 0x40u) == 0u) ? ((pc.flags.w >> 24u) & 0xFu) : 0u;
+            bool isRearArticulatedSnow = ((pc.flags.w & 0x80u) != 0u);
+            bool isWheelSnowMesh = (packedWheelSnow >= 1u && packedWheelSnow <= 4u);
             modelSnowMask *= mix(scene.snowParams.z, min(1.25, scene.snowParams.z * 1.22), coverBoost);
+            vec3 vehLocalSnow = isRearArticulatedSnow
+                ? inLocalPos
+                : (scene.vehicleInvWorld * vec4(inWorldPos, 1.0)).xyz;
+            vec3 localNormSnow = isRearArticulatedSnow
+                ? geomNormal
+                : normalize(mat3(scene.vehicleInvWorld) * geomNormal);
 
             // A. Bottom-up front bumper top & face, lower nose, radiator grille slats & headlight surrounds
-            if (grillePack > 0.004 && vehLocalSnow.z < -1.66) {
+            if (!isRearArticulatedSnow && !isWheelSnowMesh && grillePack > 0.004 && vehLocalSnow.z < -1.66) {
                 float nGrille = fbm3D(vec3(vehLocalSnow.x * 7.5, vehLocalSnow.y * 9.0, vehLocalSnow.z * 7.5));
                 float packTopY = mix(0.40, 1.18, grillePack) + (nGrille - 0.48) * 0.16;
                 float inBumperOrGrilleZ = smoothstep(-1.66, -1.78, vehLocalSnow.z);
@@ -1088,7 +1174,7 @@ void main() {
             }
 
             // B. Front-to-back hood & wing-top bow wave spilling rearward from the packed grille/lip
-            if (hoodWave > 0.004 && vehLocalSnow.z < -0.40 && vehLocalSnow.y > 0.90 && vehLocalSnow.y < 1.32) {
+            if (!isRearArticulatedSnow && !isWheelSnowMesh && hoodWave > 0.004 && vehLocalSnow.z < -0.40 && vehLocalSnow.y > 0.90 && vehLocalSnow.y < 1.32) {
                 float waveEdgeNoise = (fbm3D(vec3(vehLocalSnow.x * 4.8, 0.0, vehLocalSnow.z * 4.8)) - 0.48) * 0.30
                                     + (noise3D(vec3(vehLocalSnow.x * 16.0, 0.0, vehLocalSnow.z * 16.0)) - 0.5) * 0.10;
                 float maxRearZ = mix(-0.72, -0.44, 1.0 - snowWet * 0.65);
@@ -1169,6 +1255,11 @@ void main() {
         float snowSpecPow = mix(10.0, 42.0, snowGloss);
         float snowSpecStr = mix(0.035, 0.16, snowGloss) * terrainSnowMask;
         lit += sunColor * (pow(NdotHs, snowSpecPow) * snowSpecStr * ndotl * shadow);
+    } else if (terrainMudSlipGloss > 0.01) {
+        vec3 Vm = normalize(scene.cameraPos.xyz - inWorldPos);
+        vec3 Hm = normalize(lightDir + Vm);
+        float NdotHm = max(dot(shadingNormal, Hm), 0.0);
+        lit += sunColor * (pow(NdotHm, 28.0) * 0.14 * terrainMudSlipGloss * ndotl * shadow);
     }
 
     if (pc.flags.z == 4u || (pc.emissiveColor.w > 0.5 && pc.flags.z == 0u && (effectiveWetness > 0.01 || pbrMetallic > 0.15 || hasMrTex || hasNormTex))) {

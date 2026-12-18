@@ -29,12 +29,16 @@ struct WheelContactSample {
     float longitudinal_slip = 0.0f;
     float lateral_slip_deg = 0.0f;
     float angular_velocity_rad_s = 0.0f;
+    float wheel_radius_m = 0.389f;
+    float contact_longitudinal_speed_mps = 0.0f;
+    bool has_contact_longitudinal_speed = false;
     bool brake_active = false;
     bool handbrake_active = false;
     float vehicle_speed_mps = 0.0f;
     float sand_factor = 0.0f;
     float dig_intensity = 0.0f;
     float wheel_sinkage_m = 0.0f;
+    std::uint8_t tread_profile_id = 0;
 };
 
 struct TireTrackSegment {
@@ -44,9 +48,11 @@ struct TireTrackSegment {
     std::array<float, 3> end_lateral{1.0f, 0.0f, 0.0f};
     std::array<float, 3> contact_normal{0.0f, 1.0f, 0.0f};
     float width_m = 0.260f;
+    float base_wheel_width_m = 0.260f;
     float compaction_intensity = 0.0f;
     float slip_intensity = 0.0f;
     std::uint8_t wheel_index = 0;
+    std::uint8_t tread_profile_id = 0;
 };
 
 class TireTrackSystem {
@@ -82,6 +88,8 @@ private:
         bool has_prev_dir = false;
         std::array<float, 3> prev_dir{0.0f, 0.0f, 0.0f};
         float last_dig_stamp_sinkage_m = 0.0f;
+        float last_spin_stamp_slip = 0.0f;
+        std::uint32_t stationary_spin_ticks = 0u;
     };
 
     void stampRutSegment(

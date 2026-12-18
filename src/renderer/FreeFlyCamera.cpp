@@ -184,6 +184,10 @@ void SceneCameraController::toggleMode() noexcept {
     setMode(mode_ == CameraMode::FreeFly ? CameraMode::ThirdPerson : CameraMode::FreeFly);
 }
 
+void SceneCameraController::setThirdPersonConfig(const ThirdPersonCameraConfig& config) noexcept {
+    tp_config_ = config;
+}
+
 void SceneCameraController::setMode(CameraMode mode) noexcept {
     if (mode_ == mode) {
         return;

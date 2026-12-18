@@ -94,6 +94,101 @@ void SnowAccumulationSystem::reset() noexcept {
     gpu_dirty_ = true;
 }
 
+void SnowAccumulationSystem::flattenUnderbodySnow(
+    float centerWorldX,
+    float centerWorldZ,
+    float fwdX,
+    float fwdZ,
+    float halfWidthM,
+    float halfLengthM,
+    float underbodyClearanceM
+) noexcept {
+    const float dirLen = std::hypot(fwdX, fwdZ);
+    if (depth_m_ <= 0.004f || dirLen <= 1.0e-5f ||
+        !std::isfinite(centerWorldX) || !std::isfinite(centerWorldZ) ||
+        !std::isfinite(halfWidthM) || !std::isfinite(halfLengthM) ||
+        !std::isfinite(underbodyClearanceM) || halfWidthM <= 0.0f || halfLengthM <= 0.0f) {
+        return;
+    }
+
+    const float maxSnowHeightM = std::max(0.03f, underbodyClearanceM * 0.70f);
+    const float fX = fwdX / dirLen;
+    const float fZ = fwdZ / dirLen;
+    const float rX = -fZ;
+    const float rZ = fX;
+
+    const float outerHalfW = halfWidthM * 1.18f;
+    const float outerHalfL = halfLengthM * 1.10f;
+    const int res = static_cast<int>(config_.resolution);
+    const float cellSize = config_.world_size_x / static_cast<float>(res);
+    const float extX = outerHalfW * std::abs(rX) + outerHalfL * std::abs(fX) + cellSize;
+    const float extZ = outerHalfW * std::abs(rZ) + outerHalfL * std::abs(fZ) + cellSize;
+    const int minX = std::max(0, static_cast<int>(std::floor((centerWorldX - extX - config_.world_min_x) / cellSize)));
+    const int maxX = std::min(res - 1, static_cast<int>(std::ceil((centerWorldX + extX - config_.world_min_x) / cellSize)));
+    const int minZ = std::max(0, static_cast<int>(std::floor((centerWorldZ - extZ - config_.world_min_z) / cellSize)));
+    const int maxZ = std::min(res - 1, static_cast<int>(std::ceil((centerWorldZ + extZ - config_.world_min_z) / cellSize)));
+    if (minX > maxX || minZ > maxZ) {
+        return;
+    }
+
+    const float baseTargetClear = (depth_m_ > maxSnowHeightM)
+        ? std::clamp(1.0f - maxSnowHeightM / depth_m_, 0.0f, 0.92f)
+        : 0.0f;
+
+    for (int gz = minZ; gz <= maxZ; ++gz) {
+        const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+        const float dz = cellZ - centerWorldZ;
+        for (int gx = minX; gx <= maxX; ++gx) {
+            const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+            const float dx = cellX - centerWorldX;
+            const float u = dx * rX + dz * rZ;
+            const float v = dx * fX + dz * fZ;
+            const float absU = std::abs(u);
+            const float absV = std::abs(v);
+            if (absU > outerHalfW || absV > outerHalfL) {
+                continue;
+            }
+            bool cellIce = false;
+            if (isOpenWaterCell(cellX, cellZ, ice_system_, cellIce)) {
+                continue;
+            }
+
+            // Wide, soft snow bevels so displaced tracks read like compacted powder instead of concrete walls
+            const float latBlend = 1.0f - smoothstepf(halfWidthM * 0.45f, outerHalfW, absU);
+            const float lonBlend = 1.0f - smoothstepf(halfLengthM * 0.65f, outerHalfL, absV);
+            const float blend = latBlend * lonBlend;
+            if (blend <= 0.001f) {
+                continue;
+            }
+
+            const std::size_t idx =
+                static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                static_cast<std::size_t>(gx);
+            bool cellChanged = false;
+            const float targetClear = baseTargetClear * blend;
+            if (targetClear > cleared_[idx] + 0.002f) {
+                cleared_[idx] = targetClear;
+                cellChanged = true;
+            }
+            const float targetBerm = berm_[idx] * (1.0f - blend * 0.96f);
+            if (berm_[idx] > targetBerm + 0.002f) {
+                berm_[idx] = targetBerm;
+                cellChanged = true;
+            }
+            const float targetCompact = 0.42f * blend;
+            if (targetCompact > compaction_[idx] + 0.002f) {
+                compaction_[idx] = targetCompact;
+                cellChanged = true;
+            }
+            if (cellChanged) {
+                updateCellBytes(idx);
+                markActiveCell(gx, gz);
+                markDirtyCell(gx, gz);
+            }
+        }
+    }
+}
+
 void SnowAccumulationSystem::resetPlowState() noexcept {
     front_pile_m3_ = 0.0f;
     rear_pile_m3_ = 0.0f;
@@ -568,6 +663,43 @@ void SnowAccumulationSystem::carveWheelRut(
     }
 }
 
+void SnowAccumulationSystem::carveWheelRutSegment(
+    float startX,
+    float startZ,
+    float endX,
+    float endZ,
+    float wheelRadiusM,
+    float wheelWidthM,
+    float loadKg
+) noexcept {
+    if (depth_m_ <= 0.004f ||
+        !std::isfinite(startX) || !std::isfinite(startZ) ||
+        !std::isfinite(endX) || !std::isfinite(endZ)) {
+        return;
+    }
+    const float dx = endX - startX;
+    const float dz = endZ - startZ;
+    const float dist = std::hypot(dx, dz);
+    const float cellSize = config_.world_size_x / static_cast<float>(std::max<std::uint32_t>(1u, config_.resolution));
+    const float maxStep = std::max(0.08f, 0.5f * cellSize);
+    if (dist <= maxStep) {
+        carveWheelRut(endX, endZ, wheelRadiusM, wheelWidthM, loadKg);
+        return;
+    }
+    const int steps = std::min(32, static_cast<int>(std::ceil(dist / maxStep)));
+    const float invSteps = 1.0f / static_cast<float>(steps);
+    for (int s = 1; s <= steps; ++s) {
+        const float t = static_cast<float>(s) * invSteps;
+        carveWheelRut(
+            startX + dx * t,
+            startZ + dz * t,
+            wheelRadiusM,
+            wheelWidthM,
+            loadKg
+        );
+    }
+}
+
 BumperPlowResult SnowAccumulationSystem::pushSnowBumper(
     float bumperWorldX,
     float bumperWorldZ,
@@ -628,7 +760,7 @@ BumperPlowResult SnowAccumulationSystem::pushSnowBumper(
     const float halfW = std::clamp(bumperHalfWidthM, 0.35f, 1.35f);
     const float sideSpillWidth = 0.88f;
     const float aheadMax = 1.05f;
-    const float backMin = -0.32f;
+    const float backMin = -0.32f - std::min(stepDistM, 0.75f);
 
     const float cutFloorY = std::max(0.04f, bumperBottomY * 0.85f);
     // Single bumper pass can clear down to cutFloorY, limited to at most ~0.30 m deep per sweep

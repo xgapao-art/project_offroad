@@ -145,6 +145,8 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
             state.has_anchor = false;
             state.has_prev_dir = false;
             state.last_dig_stamp_sinkage_m = 0.0f;
+            state.last_spin_stamp_slip = 0.0f;
+            state.stationary_spin_ticks = 0u;
             continue;
         }
 
@@ -158,6 +160,36 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
         const float sand = clamp01(sample.sand_factor);
         const float dig = std::clamp(sample.dig_intensity, 0.0f, 1.5f);
         const float sink = std::max(0.0f, sample.wheel_sinkage_m);
+
+        const float load_ratio = std::clamp(
+            sample.normal_load_n / std::max(1.0f, config_.reference_wheel_load_n),
+            0.0f,
+            1.5f);
+        const float speed_ratio = clamp01(
+            std::abs(sample.vehicle_speed_mps) / std::max(0.1f, config_.speed_reference_mps));
+        const float compaction_intensity = clamp01(
+            0.25f + 0.60f * (load_ratio / 1.5f) + 0.15f * speed_ratio + 0.32f * sand + 0.35f * dig);
+
+        const float v_long = sample.has_contact_longitudinal_speed
+            ? sample.contact_longitudinal_speed_mps
+            : sample.vehicle_speed_mps;
+        const float rim_speed = sample.angular_velocity_rad_s * std::max(0.05f, sample.wheel_radius_m);
+        const float v_ref = std::max(std::abs(v_long), 0.5f);
+        const float kinematic_spin = std::abs(rim_speed - v_long) / v_ref;
+        const float effective_long_slip = std::max(std::abs(sample.longitudinal_slip), kinematic_spin);
+        const float long_slip_norm = clamp01(effective_long_slip);
+        const float lat_slip_norm = clamp01(std::abs(sample.lateral_slip_deg) / 22.0f);
+        const float brake_boost =
+            (sample.handbrake_active ? 0.35f : 0.0f) +
+            (sample.brake_active ? 0.20f : 0.0f);
+        const float moving_scale = clamp01(std::abs(sample.vehicle_speed_mps) / 3.0f);
+        const float slip_intensity = clamp01(std::max(
+            long_slip_norm,
+            0.70f * long_slip_norm +
+            0.65f * lat_slip_norm +
+            brake_boost * std::max(0.20f, moving_scale) +
+            sand * (0.30f * long_slip_norm) +
+            0.35f * dig));
 
         // Stationary or slow digging in sand: carve a persistent pit in both GPU trackMask and CPU rut grid
         if (sand > 0.25f && (sink > 0.04f || dig > 0.05f)) {
@@ -182,13 +214,54 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
                 pitSeg.end_lateral = lateral;
                 pitSeg.contact_normal = normal;
                 pitSeg.width_m = pitWidth;
+                pitSeg.base_wheel_width_m = std::max(0.05f, sample.wheel_width_m);
                 pitSeg.compaction_intensity = clamp01(0.50f + 0.50f * (sink / 0.32f));
-                pitSeg.slip_intensity = clamp01(0.45f + 0.55f * std::min(dig + sink / 0.32f, 1.0f));
+                pitSeg.slip_intensity = std::max(slip_intensity, clamp01(0.45f + 0.55f * std::min(dig + sink / 0.32f, 1.0f)));
                 pitSeg.wheel_index = static_cast<std::uint8_t>(i);
+                pitSeg.tread_profile_id = sample.tread_profile_id;
                 pending_segments_.push_back(pitSeg);
                 ++total_segments_generated_;
                 state.last_dig_stamp_sinkage_m = sink;
+                state.last_spin_stamp_slip = pitSeg.slip_intensity;
             }
+        }
+
+        // Stationary or crawling wheelspin on mud/snow/sand: stamp/overwrite high-slip patch in trackMask
+        const bool crawlingOrStationary =
+            std::abs(v_long) < 0.8f && std::abs(sample.vehicle_speed_mps) < 0.8f;
+        if (crawlingOrStationary && slip_intensity > 0.35f && std::abs(rim_speed) > 0.35f) {
+            ++state.stationary_spin_ticks;
+            if (slip_intensity >= state.last_spin_stamp_slip + 0.08f || (state.stationary_spin_ticks % 6u) == 1u) {
+                const float base_width = std::max(0.05f, sample.wheel_width_m);
+                const float patch_width = base_width * (1.0f + (config_.slip_width_gain + 0.20f * sand) * slip_intensity + 0.18f * sand);
+                constexpr float kSpinPatchHalfLen = 0.16f;
+                TireTrackSegment spinSeg{};
+                spinSeg.start_pos = {
+                    sample.contact_pos[0] - longitudinal[0] * kSpinPatchHalfLen,
+                    sample.contact_pos[1],
+                    sample.contact_pos[2] - longitudinal[2] * kSpinPatchHalfLen
+                };
+                spinSeg.end_pos = {
+                    sample.contact_pos[0] + longitudinal[0] * kSpinPatchHalfLen,
+                    sample.contact_pos[1],
+                    sample.contact_pos[2] + longitudinal[2] * kSpinPatchHalfLen
+                };
+                spinSeg.start_lateral = lateral;
+                spinSeg.end_lateral = lateral;
+                spinSeg.contact_normal = normal;
+                spinSeg.width_m = patch_width;
+                spinSeg.base_wheel_width_m = base_width;
+                spinSeg.compaction_intensity = std::max(compaction_intensity, 0.55f);
+                spinSeg.slip_intensity = slip_intensity;
+                spinSeg.wheel_index = static_cast<std::uint8_t>(i);
+                spinSeg.tread_profile_id = sample.tread_profile_id;
+                pending_segments_.push_back(spinSeg);
+                ++total_segments_generated_;
+                state.last_spin_stamp_slip = slip_intensity;
+            }
+        } else {
+            state.last_spin_stamp_slip = 0.0f;
+            state.stationary_spin_ticks = 0u;
         }
 
         if (!state.has_anchor) {
@@ -234,28 +307,6 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
             continue;
         }
 
-        const float load_ratio = std::clamp(
-            sample.normal_load_n / std::max(1.0f, config_.reference_wheel_load_n),
-            0.0f,
-            1.5f);
-        const float speed_ratio = clamp01(
-            std::abs(sample.vehicle_speed_mps) / std::max(0.1f, config_.speed_reference_mps));
-        const float compaction_intensity = clamp01(
-            0.25f + 0.60f * (load_ratio / 1.5f) + 0.15f * speed_ratio + 0.32f * sand + 0.35f * dig);
-
-        const float long_slip_norm = clamp01(std::abs(sample.longitudinal_slip));
-        const float lat_slip_norm = clamp01(std::abs(sample.lateral_slip_deg) / 25.0f);
-        const float brake_boost =
-            (sample.handbrake_active ? 0.35f : 0.0f) +
-            (sample.brake_active ? 0.20f : 0.0f);
-        const float moving_scale = clamp01(std::abs(sample.vehicle_speed_mps) / 3.0f);
-        const float slip_intensity = clamp01(
-            0.65f * long_slip_norm +
-            0.55f * lat_slip_norm +
-            brake_boost * std::max(0.20f, moving_scale) +
-            sand * (0.20f + 0.45f * long_slip_norm) +
-            0.35f * dig);
-
         const float base_width = std::max(0.05f, sample.wheel_width_m);
         const float width_m = base_width * (1.0f + (config_.slip_width_gain + 0.20f * sand) * slip_intensity + 0.28f * sand + 0.22f * dig);
 
@@ -266,9 +317,11 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
         segment.end_lateral = lateral;
         segment.contact_normal = normal;
         segment.width_m = width_m;
+        segment.base_wheel_width_m = base_width;
         segment.compaction_intensity = compaction_intensity;
         segment.slip_intensity = slip_intensity;
         segment.wheel_index = static_cast<std::uint8_t>(i);
+        segment.tread_profile_id = sample.tread_profile_id;
 
         pending_segments_.push_back(segment);
         ++total_segments_generated_;

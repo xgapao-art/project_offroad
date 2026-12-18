@@ -98,6 +98,7 @@ public:
 
     void toggleMode() noexcept;
     void setMode(CameraMode mode) noexcept;
+    void setThirdPersonConfig(const ThirdPersonCameraConfig& config) noexcept;
     void reset() noexcept;
 
     void update(
