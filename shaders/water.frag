@@ -225,7 +225,7 @@ void applySnowAndTrackOnIce(
         return;
     }
 
-    vec2 snowUV = clamp((worldXZ - vec2(-80.0)) / 160.0, 0.0, 1.0);
+    vec2 snowUV = clamp((worldXZ - vec2(-100.0)) / 200.0, 0.0, 1.0);
     vec3 snowCell = texture(snowMaskMap, snowUV).rgb;
     float cleared = snowCell.r;
     float compacted = snowCell.g;
@@ -252,15 +252,17 @@ void applySnowAndTrackOnIce(
         float bT = texture(snowMaskMap, snowUV - vec2(0.0, uvStepB.y)).b;
         float bB = texture(snowMaskMap, snowUV + vec2(0.0, uvStepB.y)).b;
         float reliefD = min(snowDepthIce, 0.65) * 1.65;
-        float wStep = max(uvStep.x * 160.0, 1.0e-3);
-        float wStepB = max(uvStepB.x * 160.0, 1.0e-3);
+        float wStep = max(uvStep.x * 200.0, 1.0e-3);
+        float wStepB = max(uvStepB.x * 200.0, 1.0e-3);
         vec3 rGrad = vec3((-(cR - cL) * reliefD) / (2.0 * wStep), 0.0, (-(cB - cT) * reliefD) / (2.0 * wStep));
         vec3 bGrad = vec3(((bR - bL) * 0.90) / (2.0 * wStepB), 0.0, ((bB - bT) * 0.90) / (2.0 * wStepB));
         outSnowGradFlat = (rGrad + bGrad * 0.72) * snowCov;
     }
 
-    // Crisp tire tracks & staggered mud-terrain tread imprints from high-res trackMask
-    float snowTrackPresence = smoothstep(0.02, 0.16, max(cleared, compacted))
+    // Crisp tire tracks & staggered mud-terrain tread imprints from high-res trackMask,
+    // gated by snowMaskMap compaction so fresh snowfall (~3-6 cm) buries sharp tread stamps
+    // while cleared leaves a soft macro furrow depression until filled in.
+    float snowTrackPresence = smoothstep(0.06, 0.34, compacted)
                             * (1.0 - smoothstep(0.35, 0.85, max(0.0, snowDepthIce * (1.0 - cleared))));
     vec2 trackUV = (worldXZ - vec2(-100.0)) / 200.0;
     bool trackInBounds = all(greaterThanEqual(trackUV, vec2(0.0))) && all(lessThanEqual(trackUV, vec2(1.0)));

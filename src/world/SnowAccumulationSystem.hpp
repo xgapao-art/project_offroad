@@ -11,11 +11,11 @@
 namespace offroad::world {
 
 struct SnowAccumulationConfig {
-    std::uint32_t resolution = 512;
-    float world_min_x = -80.0f;
-    float world_min_z = -80.0f;
-    float world_size_x = 160.0f;
-    float world_size_z = 160.0f;
+    std::uint32_t resolution = 640;
+    float world_min_x = -100.0f;
+    float world_min_z = -100.0f;
+    float world_size_x = 200.0f;
+    float world_size_z = 200.0f;
 
     float max_depth_m = 2.00f;
     /// Maximum extra snow mound height represented by B=1.0 in snowMaskMap (m).
@@ -141,6 +141,7 @@ public:
     ) noexcept;
 
     /// Clears a bumper-width swath and pushes a snow berm ahead/to the sides when snow exceeds bumper bottom height.
+    /// maxPassCutM limits how deep a single bumper sweep can cut below the top snow surface (default 0.30 m for wheeled vehicles).
     BumperPlowResult pushSnowBumper(
         float bumperWorldX,
         float bumperWorldZ,
@@ -150,7 +151,8 @@ public:
         float bumperBottomY,
         float travelSpeedMps,
         bool reverseMode,
-        float dt
+        float dt,
+        float maxPassCutM = 0.30f
     ) noexcept;
 
     /// Sweeps the rotating chassis footprint (front bow, rear stern, and outer corners) during

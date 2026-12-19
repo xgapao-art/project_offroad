@@ -2798,15 +2798,19 @@ bool PhysicsWorld::stepFixed(float dt) {
                             const_cast<JPH::WheelWV*>(wv)->ApplyTorque(-omegaSign * resistTorque, dt);
                         }
 
+                        const bool lightWheeledStalled = !impl_->is_tracked &&
+                            impl_->chassis_mass_kg < 3800.0f &&
+                            impl_->snow_underbody_stuck &&
+                            groundSpeed < 0.12f;
                         if (impl_->snow_system && snowSample.global_depth_m > 0.004f &&
                             !snowSample.on_open_water &&
-                            (groundSpeed > 0.12f || absWheelOmega > 0.80f)) {
+                            (groundSpeed > 0.12f || (!lightWheeledStalled && absWheelOmega > 0.80f))) {
                             const bool hasPrev = impl_->wheel_has_last_snow_carve[i];
                             const float dxCarve = cpX - impl_->wheel_last_snow_carve_xz[i][0];
                             const float dzCarve = cpZ - impl_->wheel_last_snow_carve_xz[i][1];
                             const float distSq = dxCarve * dxCarve + dzCarve * dzCarve;
                             if (!hasPrev || distSq >= (0.05f * 0.05f) ||
-                                (absWheelOmega > 1.5f && snowSample.cleared_factor < 0.70f)) {
+                                (!lightWheeledStalled && absWheelOmega > 1.5f && snowSample.cleared_factor < 0.70f)) {
                                 if (hasPrev) {
                                     impl_->snow_system->carveWheelRutSegment(
                                         impl_->wheel_last_snow_carve_xz[i][0],
@@ -3542,6 +3546,20 @@ bool PhysicsWorld::stepFixed(float dt) {
         const float bx = static_cast<float>(activeBumperWorld.GetX());
         const float bz = static_cast<float>(activeBumperWorld.GetZ());
 
+        const float wheelScale = std::clamp(impl_->wheel_radii[0] / 0.389f, 0.7f, 2.5f);
+        const float massRatio = std::clamp(impl_->chassis_mass_kg / 1900.0f, 0.5f, 8.0f);
+        const float maxPassCutM = impl_->is_tracked ? 2.0f : (0.30f * wheelScale);
+        const float leadingProbeXPre = bx + travelDirX * 0.35f;
+        const float leadingProbeZPre = bz + travelDirZ * 0.35f;
+        const auto leadingPre = impl_->snow_system->sampleAt(leadingProbeXPre, leadingProbeZPre, impl_->ice_system);
+        const float preWallAboveBumperM = leadingPre.on_open_water
+            ? 0.0f
+            : std::max(0.0f, leadingPre.effective_depth_m - activeBumperBottom);
+        const bool wheeledStalledAtWall = !impl_->is_tracked && massRatio < 2.0f &&
+            impl_->snow_underbody_stuck &&
+            groundSpeed < 0.25f &&
+            preWallAboveBumperM > (0.45f * wheelScale);
+
         offroad::world::BumperPlowResult plowRes{};
         offroad::world::BumperPlowResult pivotRes{};
         const float hullHalfW = cfg.half_extents[0];
@@ -3564,7 +3582,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                     dt
                 );
                 plowRes = pivotRes;
-            } else {
+            } else if (!wheeledStalledAtWall) {
                 // For tracked vehicles (MT-LB: outer track edge ±1.425 m, hull ±1.430 m), clear slightly
                 // beyond the outer track/hull edge so side berms start cleanly outside the track strip.
                 const float bumperPlowHalfW = impl_->is_tracked
@@ -3579,8 +3597,13 @@ bool PhysicsWorld::stepFixed(float dt) {
                     activeBumperBottom,
                     plowSpeedMps,
                     reverseMode,
-                    dt
+                    dt,
+                    maxPassCutM
                 );
+            } else {
+                plowRes.pile_volume_m3 = impl_->snow_bumper_pile_m3;
+                plowRes.cutting_depth_m = preWallAboveBumperM;
+                plowRes.actively_plowing = true;
             }
         } else {
             impl_->snow_system->resetPlowState();
@@ -3591,7 +3614,9 @@ bool PhysicsWorld::stepFixed(float dt) {
         const auto centerSnow = impl_->snow_system->sampleAt(cx, cz, impl_->ice_system);
         // Flatten the trailing center snow ridge between left/right tire tracks down to underbody
         // clearance AFTER sampling centerSnow so belly high-centering physics remain intact.
-        if (impl_->snow_system->depthMeters() > 0.004f && groundSpeed > 0.05f) {
+        // Keep the active hull footprint clear even when STUCK/BELLY at very low crawl speed so
+        // uncarved snow never closes back over the vehicle as a flat lid.
+        if (impl_->snow_system->depthMeters() > 0.004f && (impl_->is_tracked || (groundSpeed > 0.05f && !wheeledStalledAtWall))) {
             if (hasRearArticulated) {
                 // Keep flattened underbody strip strictly between the wheel track centers (never wider than tires).
                 const float bellyHalfW = std::max(
@@ -3634,9 +3659,9 @@ bool PhysicsWorld::stepFixed(float dt) {
                 );
             } else if (impl_->is_tracked) {
                 // Flat-bottomed full-hull trench spanning past both outer track edges (±1.425 m)
-                // so track marks sit flat on the cleared bottom rather than perched on side ridges.
-                const float trackedBellyHalfW = std::max(1.58f, cfg.half_extents[0] + 0.15f);
-                const float trackedBellyHalfL = cfg.half_extents[2] * 0.92f;
+                // and slightly past bow/stern so no flat snow wall cuts across the hull in deep snow.
+                const float trackedBellyHalfW = std::max(1.58f, cfg.half_extents[0] + 0.18f);
+                const float trackedBellyHalfL = cfg.half_extents[2] * 1.04f;
                 impl_->snow_system->flattenUnderbodySnow(
                     static_cast<float>(rootPos.GetX()),
                     static_cast<float>(rootPos.GetZ()),
@@ -3663,8 +3688,6 @@ bool PhysicsWorld::stepFixed(float dt) {
             }
         }
         const float snowWet = centerSnow.wetness;
-        const float wheelScale = std::clamp(impl_->wheel_radii[0] / 0.389f, 0.7f, 2.5f);
-        const float massRatio = std::clamp(impl_->chassis_mass_kg / 1900.0f, 0.5f, 8.0f);
         const float heavySnowCompBonus = 0.22f * std::max(0.0f, wheelScale - 1.0f);
         const float effBellyClearance = std::max(
             0.20f,
@@ -3718,11 +3741,19 @@ bool PhysicsWorld::stepFixed(float dt) {
         impl_->snow_spray_dir_left_xz = {-activeRightX * 0.92f + travelDirX * 0.38f, 0.0f, -activeRightZ * 0.92f + travelDirZ * 0.38f};
         impl_->snow_spray_dir_right_xz = {activeRightX * 0.92f + travelDirX * 0.38f, 0.0f, activeRightZ * 0.92f + travelDirZ * 0.38f};
 
-        // Horizontal belly + bumper plow drag strictly when moving (zero forces when stationary < 0.05 m/s)
-        if (groundSpeed >= 0.05f && !centerSnow.on_open_water && impl_->snow_system->depthMeters() > 0.004f) {
-            const float speedRamp = std::clamp((groundSpeed - 0.05f) / 0.14f, 0.0f, 1.0f);
+        // Horizontal belly + bumper plow drag strictly when moving (for impassable light-wheeled walls,
+        // keep full static wall resistance as v -> 0 and prevent forward creep).
+        const bool deepWallStop = !impl_->is_tracked && massRatio < 2.0f && preWallAboveBumperM > (0.35f * wheelScale);
+        if (!centerSnow.on_open_water && impl_->snow_system->depthMeters() > 0.004f &&
+            (groundSpeed >= 0.05f || deepWallStop)) {
+            const float speedRamp = deepWallStop
+                ? 1.0f
+                : std::clamp((groundSpeed - 0.05f) / 0.14f, 0.0f, 1.0f);
             const float dragMassScale = std::sqrt(massRatio);
-            const float bellyDragN = std::clamp(scaledBellyExcess / 0.18f, 0.0f, 8.0f) * 3600.0f * dragMassScale;
+            const float effectiveBellyExcess = deepWallStop
+                ? std::max(scaledBellyExcess, std::max(0.0f, preWallAboveBumperM) * (1.0f + 1.45f * snowWet) * 0.55f)
+                : scaledBellyExcess;
+            const float bellyDragN = std::clamp(effectiveBellyExcess / 0.18f, 0.0f, 8.0f) * 3600.0f * dragMassScale;
             const float leadingProbeX = bx + travelDirX * 0.35f;
             const float leadingProbeZ = bz + travelDirZ * 0.35f;
             float leadingDepthM = 0.0f;
@@ -3756,7 +3787,10 @@ bool PhysicsWorld::stepFixed(float dt) {
             const float snowWallAboveBumperM = leadingOpenWater
                 ? 0.0f
                 : std::max(0.0f, leadingDepthM - activeBumperBottom);
-            const float plowWallScale = 1.0f + snowWallAboveBumperM * 1.40f;
+            const float wallExcessM = (!impl_->is_tracked && massRatio < 2.0f)
+                ? std::max(0.0f, snowWallAboveBumperM - 0.40f * wheelScale)
+                : 0.0f;
+            const float plowWallScale = 1.0f + snowWallAboveBumperM * 1.40f + wallExcessM * wallExcessM * 8.0f;
             const float rawPlowDragN = (
                 plowRes.cutting_depth_m * (3400.0f + 3600.0f * snowWet) +
                 plowRes.pile_volume_m3 * (4200.0f + 3800.0f * snowWet)) * dragMassScale * plowWallScale;
@@ -3768,23 +3802,46 @@ bool PhysicsWorld::stepFixed(float dt) {
             }
             const float rawDragN = (bellyDragN + plowDragN) * speedRamp;
             if (rawDragN > 1.0f) {
-                const float maxStepForceN = (0.65f * impl_->chassis_mass_kg * groundSpeed) / dt;
-                const float clampedDragN = std::min(rawDragN, maxStepForceN);
+                const float reportedDragN = deepWallStop
+                    ? rawDragN
+                    : std::min(rawDragN, (0.65f * impl_->chassis_mass_kg * groundSpeed) / dt);
                 const float totalRaw = bellyDragN + plowDragN;
                 if (totalRaw > 1.0e-4f) {
-                    impl_->last_force_budget.belly_drag_n += clampedDragN * (bellyDragN / totalRaw);
-                    impl_->last_force_budget.plow_drag_n += clampedDragN * (plowDragN / totalRaw);
+                    impl_->last_force_budget.belly_drag_n += reportedDragN * (bellyDragN / totalRaw);
+                    impl_->last_force_budget.plow_drag_n += reportedDragN * (plowDragN / totalRaw);
                 }
-                const JPH::Vec3 horizDir(chassisVel.GetX() / groundSpeed, 0.0f, chassisVel.GetZ() / groundSpeed);
-                const JPH::RVec3 forcePos = (plowDragN > bellyDragN)
-                    ? JPH::RVec3(bx, bumperY, bz)
-                    : JPH::RVec3(cx, static_cast<float>(rootPos.GetY()) + cfg.underbody_clearance_m, cz);
-                bodyInterface.AddForce(
-                    impl_->chassis_body_id,
-                    horizDir * (-clampedDragN),
-                    forcePos,
-                    JPH::EActivation::DontActivate
-                );
+                if (groundSpeed >= 0.002f) {
+                    const float maxStepForceN = (deepWallStop ? 0.95f : 0.65f) * (impl_->chassis_mass_kg * groundSpeed) / dt;
+                    const float clampedDragN = std::min(rawDragN, maxStepForceN);
+                    const JPH::Vec3 horizDir(chassisVel.GetX() / groundSpeed, 0.0f, chassisVel.GetZ() / groundSpeed);
+                    const float dragPosY = impl_->is_tracked
+                        ? (static_cast<float>(rootPos.GetY()) + cfg.underbody_clearance_m * 0.65f)
+                        : ((plowDragN > bellyDragN) ? bumperY : (static_cast<float>(rootPos.GetY()) + cfg.underbody_clearance_m));
+                    const JPH::RVec3 forcePos = (plowDragN > bellyDragN)
+                        ? JPH::RVec3(bx, dragPosY, bz)
+                        : JPH::RVec3(cx, dragPosY, cz);
+                    bodyInterface.AddForce(
+                        impl_->chassis_body_id,
+                        horizDir * (-clampedDragN),
+                        forcePos,
+                        JPH::EActivation::DontActivate
+                    );
+                }
+            }
+            // Hard wall hold when a light wheeled vehicle is already stalled against an impassable deep snow wall:
+            // cancel velocity into the wall while keeping vertical suspension and reverse back-out free.
+            if (wheeledStalledAtWall && std::abs(impl_->current_forward_input) > 0.05f) {
+                const float vIntoWall = chassisVel.GetX() * travelDirX + chassisVel.GetZ() * travelDirZ;
+                if (vIntoWall > 0.0f) {
+                    bodyInterface.SetLinearVelocity(
+                        impl_->chassis_body_id,
+                        JPH::Vec3(
+                            chassisVel.GetX() - travelDirX * vIntoWall,
+                            chassisVel.GetY(),
+                            chassisVel.GetZ() - travelDirZ * vIntoWall
+                        )
+                    );
+                }
             }
         } else if (impl_->is_tracked) {
             impl_->tracked_plow_drag_smooth_n = 0.0f;

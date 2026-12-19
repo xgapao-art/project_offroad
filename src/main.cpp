@@ -38,6 +38,7 @@
 #include "vehicle/VehicleSpec.hpp"
 #include "vehicle/WheelTreadBaker.hpp"
 #include "world/DirtClodSystem.hpp"
+#include "world/ProceduralBoulder.hpp"
 #include "world/TreeFractureSystem.hpp"
 #include "world/ExhaustSmokeSystem.hpp"
 #include "world/TireMudSystem.hpp"
@@ -3980,6 +3981,41 @@ int main(int argc, char** argv) {
         }
         uploadedPrimitives[terrainPrimIdx].is_terrain = true;
 
+        // Procedural static boulder obstacle for rigid-body crash testing (exact visual-collision match)
+        constexpr float kBoulderWorldX = 6.0f;
+        constexpr float kBoulderWorldZ = -15.0f;
+        const auto boulderMesh = offroad::world::buildProceduralBoulderMesh();
+        const float boulderWorldY =
+            terrainData->sampleHeight(kBoulderWorldX, kBoulderWorldZ) - boulderMesh.bounds.min[1] - 0.28f;
+        const std::array<float, 16> boulderModelMatrix{
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            kBoulderWorldX, boulderWorldY, kBoulderWorldZ, 1.0f
+        };
+        const std::array<float, 4> boulderBaseColor{0.36f, 0.34f, 0.31f, 1.0f};
+        std::string boulderUploadError;
+        if (!uploadIndexedMeshToGpu(
+                *logicalDevice,
+                *commandPool,
+                boulderMesh.vertices,
+                boulderMesh.indices,
+                boulderBaseColor,
+                boulderModelMatrix,
+                uploadedPrimitives,
+                boulderUploadError,
+                std::nullopt,
+                false,
+                false,
+                cli.verify_buffer_readback)) {
+            std::cerr << "Error uploading procedural boulder: " << boulderUploadError << '\n';
+            return 1;
+        }
+        std::cout << "Static boulder placed at (" << kBoulderWorldX << ", " << boulderWorldY << ", " << kBoulderWorldZ
+                  << "), size=(" << (boulderMesh.bounds.max[0] - boulderMesh.bounds.min[0]) << " x "
+                  << (boulderMesh.bounds.max[1] - boulderMesh.bounds.min[1]) << " x "
+                  << (boulderMesh.bounds.max[2] - boulderMesh.bounds.min[2]) << " m)\n";
+
         {
             const auto clodMeshes = offroad::world::buildProceduralDirtClodMeshes(dirtClodSystem.config().seed);
             const std::array<float, 4> clodDefaultColor{0.18f, 0.13f, 0.09f, 0.92f};
@@ -4591,6 +4627,24 @@ int main(int argc, char** argv) {
                     std::cerr << "Warning: failed to create static collider for '"
                               << assetPath << "': " << propPhysError << '\n';
                 }
+            }
+        }
+        {
+            offroad::assets::AssetColliderPart boulderCol{};
+            boulderCol.node_name = "StaticBoulder";
+            boulderCol.kind = offroad::assets::ColliderShapeKind::ConvexHull;
+            boulderCol.vertices = boulderMesh.collision_vertices;
+            boulderCol.bounds = boulderMesh.bounds;
+            std::string boulderPhysError;
+            if (!physicsWorld->createStaticPropCollider(
+                    {boulderCol},
+                    {kBoulderWorldX, boulderWorldY, kBoulderWorldZ},
+                    {0.0f, 0.0f, 0.0f, 1.0f},
+                    boulderPhysError,
+                    0.85f,
+                    0.05f)) {
+                std::cerr << "Warning: failed to create static boulder collider: "
+                          << boulderPhysError << '\n';
             }
         }
         const auto& vehiclePhysConfig = activeSlot().phys_config;

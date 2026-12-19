@@ -7,6 +7,7 @@ layout(location = 3) in vec3 inWorldPos;
 layout(location = 4) in vec3 inLocalPos;
 layout(location = 5) in vec4 inTangent;
 layout(location = 6) in vec2 inTexCoord0;
+layout(location = 7) in float inBaseNormalY;
 
 layout(set = 0, binding = 0) uniform sampler2DShadow shadowMap;
 layout(set = 0, binding = 1) uniform SceneUniforms {
@@ -706,13 +707,15 @@ void main() {
     if (pc.flags.y != 0u) {
         float snowDepth = scene.snowParams.x;
         float aboveWater = 1.0;
-        vec2 snowUV = (inWorldPos.xz - vec2(-80.0)) / 160.0;
+        vec2 snowUV = (inWorldPos.xz - vec2(-100.0)) / 200.0;
         bool inSnowGrid = (snowUV.x >= 0.0 && snowUV.x <= 1.0 && snowUV.y >= 0.0 && snowUV.y <= 1.0);
         vec3 snowCell = (snowDepth > 0.001 && inSnowGrid) ? texture(snowMaskMap, snowUV).rgb : vec3(0.0);
         float cleared = snowCell.r;
         float compacted = snowCell.g;
         float bermNorm = snowCell.b;
-        float slopeCover = smoothstep(0.42, 0.72, geomNormal.y);
+        // Use undisplaced bare-terrain slope so steep carved snow trench walls remain shaded snow
+        // instead of exposing bare dark brown dirt/soil.
+        float slopeCover = smoothstep(0.42, 0.72, inBaseNormalY);
         float effDepth = snowDepth * (1.0 - cleared) + bermNorm * 0.90;
         if (snowDepth > 0.001) {
             float inLagoon = 0.0;
@@ -752,12 +755,41 @@ void main() {
             float snowBlanket = smoothstep(0.010, 0.100, effDepth) * slopeCover * aboveWater;
             terrainSnowMask = smoothstep(0.004, 0.042 + (1.0 - patchNoise) * 0.024, effDepth) * slopeCover * aboveWater;
 
-            // Flatten bare-ground pebbles, dirt grit, and old dry-rut micro-normals toward a broad soft wind-drift normal
+            // Multi-scale world-space procedural snow normal: macro wind-blown sastrugi drifts,
+            // medium pillowy waves, and distance-faded fine crystalline grain (flattened inside compacted ruts).
+            float snowCamDist = length(scene.cameraPos.xyz - inWorldPos);
+            float snowMidFade = 1.0 - smoothstep(22.0, 80.0, snowCamDist);
+            float snowFineFade = 1.0 - smoothstep(7.0, 32.0, snowCamDist);
+            float snowSparkleFade = 1.0 - smoothstep(3.0, 26.0, snowCamDist);
+            float snowTrackPresence = smoothstep(0.06, 0.34, compacted)
+                                    * (1.0 - smoothstep(0.35, 0.85, max(0.0, snowDepth * (1.0 - cleared))));
+            float snowRutFlatten = clamp(max(smoothstep(0.05, 0.45, terrainTrackData.x) * snowTrackPresence, compacted * 0.85), 0.0, 1.0);
+            float snowPowderWeight = 1.0 - snowRutFlatten * 0.72;
+            float snowDriftHeight = 0.5;
+            float snowGrainHeight = 0.5;
             if (snowBlanket > 0.001) {
-                vec3 d1 = valueNoise2DGrad(inWorldPos.xz * 0.32);
+                // Anisotropic sastrugi ripples aligned gently along a natural prevailing breeze axis
+                const mat2 kSnowWindRot = mat2(0.866, -0.500, 0.500, 0.866);
+                const mat2 kSnowWindRotT = mat2(0.866, 0.500, -0.500, 0.866);
+                vec2 windXZ = kSnowWindRot * inWorldPos.xz;
+                vec2 sScale1 = vec2(0.18, 0.58);
+                vec2 sScale2 = vec2(0.42, 1.35);
+                vec3 s1 = valueNoise2DGrad(windXZ * sScale1 + vec2(3.1, 7.9));
+                vec3 s2 = valueNoise2DGrad(windXZ * sScale2 + vec2(11.7, 2.3));
+                vec2 sastrugiGradXZ = kSnowWindRotT * (s1.yz * sScale1 * 0.095 + s2.yz * sScale2 * 0.036);
+
                 vec3 d2 = valueNoise2DGrad(inWorldPos.xz * 0.85 + vec2(4.7, 11.3));
-                vec2 driftGradXZ = (d1.yz * 0.32 * 0.055 + d2.yz * 0.85 * 0.018) * (1.0 - smoothstep(0.05, 0.45, terrainTrackData.x) * 0.65);
-                vec3 driftGradWorld = vec3(driftGradXZ.x, 0.0, driftGradXZ.y);
+                vec2 pillowGradXZ = d2.yz * (0.85 * 0.028 * snowMidFade);
+
+                vec3 g1 = valueNoise2DGrad(inWorldPos.xz * 9.5 + vec2(1.9, 5.3));
+                vec3 g2 = valueNoise2DGrad(inWorldPos.xz * 23.0 + vec2(8.4, 14.1));
+                vec2 grainGradXZ = (g1.yz * 9.5 * 0.0065 + g2.yz * 23.0 * 0.0030) * snowFineFade * (0.60 + 0.40 * snowPowderWeight);
+
+                snowDriftHeight = clamp(s1.x * 0.55 + s2.x * 0.25 + d2.x * 0.20, 0.0, 1.0);
+                snowGrainHeight = clamp(g1.x * 0.60 + g2.x * 0.40, 0.0, 1.0);
+
+                vec2 totalSnowGradXZ = (sastrugiGradXZ + pillowGradXZ) * snowPowderWeight + grainGradXZ;
+                vec3 driftGradWorld = vec3(totalSnowGradXZ.x, 0.0, totalSnowGradXZ.y);
                 vec3 softSnowNormal = normalize(geomNormal - (driftGradWorld - geomNormal * dot(geomNormal, driftGradWorld)));
                 shadingNormal = normalize(mix(shadingNormal, softSnowNormal, snowBlanket));
             }
@@ -781,8 +813,8 @@ void main() {
                 float hR = -cR.r * reliefDepth;
                 float hT = -cT.r * reliefDepth;
                 float hB = -cB.r * reliefDepth;
-                float worldStep = max(uvStep.x * 160.0, 1.0e-3);
-                float worldStepB = max(uvStepB.x * 160.0, 1.0e-3);
+                float worldStep = max(uvStep.x * 200.0, 1.0e-3);
+                float worldStepB = max(uvStepB.x * 200.0, 1.0e-3);
                 vec3 snowGrad = vec3((hR - hL) / (2.0 * worldStep), 0.0, (hB - hT) / (2.0 * worldStep));
                 vec3 bermGrad = vec3(((bR - bL) * 0.90) / (2.0 * worldStepB), 0.0, ((bB - bT) * 0.90) / (2.0 * worldStepB));
                 vec3 combinedGrad = snowGrad + bermGrad * 0.72;
@@ -796,9 +828,8 @@ void main() {
             }
 
             // Crisp tire channel & staggered mud-terrain tread imprints driven strictly by high-res trackMask,
-            // gated softly by snowMaskMap active track corridor so buried pre-snow tracks stay hidden & deep snowfalls bury old ruts.
-            float snowTrackPresence = smoothstep(0.02, 0.16, max(cleared, compacted))
-                                    * (1.0 - smoothstep(0.35, 0.85, max(0.0, snowDepth * (1.0 - cleared))));
+            // gated by snowMaskMap compaction so fresh snowfall (~3-6 cm) buries sharp tread stamps
+            // while cleared leaves a soft macro furrow depression until filled in.
             float crispTrack = smoothstep(0.08, 0.62, terrainTrackData.x) * snowTrackPresence * slopeCover * aboveWater;
             if (crispTrack > 0.005) {
                 vec3 crispGradW = vec3(terrainTrackGradXZ.x, 0.0, terrainTrackGradXZ.y) * snowTrackPresence;
@@ -808,9 +839,23 @@ void main() {
 
             if (terrainSnowMask > 0.001) {
                 float snowWet = scene.snowParams.y;
-                vec3 dryPowderCol = vec3(0.91, 0.94, 0.98);
-                vec3 wetSlushCol = vec3(0.67, 0.72, 0.78);
+                vec3 dryCrestCol  = vec3(0.95, 0.97, 1.00);
+                vec3 dryTroughCol = vec3(0.76, 0.83, 0.92);
+                vec3 wetCrestCol  = vec3(0.72, 0.76, 0.82);
+                vec3 wetTroughCol = vec3(0.56, 0.62, 0.69);
+                float driftTintT = smoothstep(0.22, 0.82, snowDriftHeight) * (0.40 + 0.60 * snowPowderWeight);
+                float microGrainTint = (snowGrainHeight - 0.5) * 0.055 * snowFineFade * (1.0 - snowWet * 0.55);
+                vec3 dryPowderCol = mix(dryTroughCol, dryCrestCol, clamp(0.25 + 0.75 * driftTintT + microGrainTint, 0.0, 1.0));
+                vec3 wetSlushCol  = mix(wetTroughCol, wetCrestCol, clamp(0.25 + 0.75 * driftTintT + microGrainTint, 0.0, 1.0));
                 vec3 snowCol = mix(dryPowderCol, wetSlushCol, snowWet);
+
+                // Subtle cavity AO in cleared rut walls and soft shadowed troughs of pushed berms
+                float rutWallAO = smoothstep(0.08, 0.65, cleared) * (1.0 - smoothstep(0.72, 1.0, cleared)) * 0.10;
+                float bermBaseAO = smoothstep(0.02, 0.18, bermNorm) * (1.0 - smoothstep(0.18, 0.45, bermNorm)) * 0.07;
+                snowCol *= (1.0 - (rutWallAO + bermBaseAO) * (1.0 - snowWet * 0.30));
+
+                // Baseline compaction/sheen: untouched powder is matte, wind-crust crests & compacted snow have slight sheen
+                terrainSnowCompacted = clamp(compacted * 0.60 + smoothstep(0.68, 0.96, snowDriftHeight) * 0.16 * (1.0 - snowWet), 0.0, 1.0);
 
                 if (crispTrack > 0.005) {
                     float lugRecess = terrainTrackData.z;
@@ -825,11 +870,29 @@ void main() {
                     snowCol = mix(snowCol, treadPrintCol, treadActive * 0.76);
                     vec3 snowSmearedCol = mix(snowPressedCol * 0.92, snowRidgeCol * 0.97, scrapeGroove);
                     snowCol = mix(snowCol, snowSmearedCol, smearActive * 0.72);
-                    terrainSnowCompacted = clamp((mix(0.45, 0.92, lugRecess) * treadActive + 0.96 * smearActive) * crispTrack, 0.0, 1.0);
+                    terrainSnowCompacted = max(terrainSnowCompacted, clamp((mix(0.45, 0.92, lugRecess) * treadActive + 0.96 * smearActive) * crispTrack, 0.0, 1.0));
                 }
 
-                float sparkle = smoothstep(0.91, 0.99, noise3D(vec3(inWorldPos.xz * 26.0, 3.7))) * max(dot(shadingNormal, lightDir), 0.0);
-                snowCol += vec3(0.16, 0.18, 0.20) * sparkle * (1.0 - snowWet * 0.75) * (1.0 - crispTrack * 0.65);
+                // Sparse view-dependent crystalline micro-glints (attenuated in shadow, wet slush, ruts, and with distance)
+                if (snowSparkleFade > 0.005 && shadow > 0.05 && snowWet < 0.85) {
+                    vec3 Vsp = normalize(scene.cameraPos.xyz - inWorldPos);
+                    vec3 Hsp = normalize(lightDir + Vsp);
+                    vec2 cellA = floor(inWorldPos.xz * 38.0);
+                    float rndA1 = hash21(cellA + vec2(1.7, 9.2));
+                    float rndA2 = hash21(cellA + vec2(13.3, 4.1));
+                    float rndA3 = hash21(cellA + vec2(5.9, 17.8));
+                    vec3 microNA = normalize(shadingNormal + vec3(rndA1 - 0.5, (rndA2 - 0.5) * 0.35, rndA3 - 0.5) * 1.15);
+                    float glintA = pow(max(dot(microNA, Hsp), 0.0), 72.0) * step(0.76, rndA1);
+
+                    vec2 cellB = floor(inWorldPos.xz * 21.0 + vec2(7.3, 3.1));
+                    float rndB1 = hash21(cellB + vec2(2.4, 11.7));
+                    float rndB2 = hash21(cellB + vec2(15.1, 6.8));
+                    vec3 microNB = normalize(shadingNormal + vec3(rndB1 - 0.5, 0.15, rndB2 - 0.5) * 0.95);
+                    float glintB = pow(max(dot(microNB, Hsp), 0.0), 56.0) * step(0.84, rndB2);
+
+                    float sparkle = (glintA * 0.85 + glintB * 0.55) * max(dot(shadingNormal, lightDir), 0.0) * shadow;
+                    snowCol += vec3(0.28, 0.31, 0.35) * sparkle * snowSparkleFade * (1.0 - snowWet * 0.80) * (1.0 - crispTrack * 0.55);
+                }
                 // Darken exposed ground slightly right along rut walls where moisture/snow mix meets soil
                 float dampRim = smoothstep(0.15, 0.65, cleared) * (1.0 - terrainSnowMask) * aboveWater;
                 baseAlbedo *= (1.0 - 0.22 * dampRim);

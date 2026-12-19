@@ -198,6 +198,8 @@ target_link_libraries(project_offroad_assets
 add_library(project_offroad_world STATIC
     src/world/DirtClodSystem.cpp
     src/world/DirtClodSystem.hpp
+    src/world/ProceduralBoulder.cpp
+    src/world/ProceduralBoulder.hpp
     src/world/TreeFractureSystem.cpp
     src/world/TreeFractureSystem.hpp
     src/world/SurfaceMaterial.hpp

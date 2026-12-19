@@ -38,15 +38,15 @@ void main() {
     float snowDispIce = 0.0;
     float snowDepth = pc.windRippleOffset.z;
     if (snowDepth > 0.002 && iceSample.g > 0.35) {
-        vec2 snowUV = clamp((inWorldXZ - vec2(-80.0)) / 160.0, 0.0, 1.0);
-        float du = 0.18 / 160.0;
+        vec2 snowUV = clamp((inWorldXZ - vec2(-100.0)) / 200.0, 0.0, 1.0);
+        float du = 0.18 / 200.0;
         float cC = textureLod(snowMaskMap, snowUV, 0.0).r;
         float cL = textureLod(snowMaskMap, snowUV - vec2(du, 0.0), 0.0).r;
         float cR = textureLod(snowMaskMap, snowUV + vec2(du, 0.0), 0.0).r;
         float cT = textureLod(snowMaskMap, snowUV - vec2(0.0, du), 0.0).r;
         float cB = textureLod(snowMaskMap, snowUV + vec2(0.0, du), 0.0).r;
         float cleared = cC * 0.40 + (cL + cR + cT + cB) * 0.15;
-        float dB = 0.34 / 160.0;
+        float dB = 0.34 / 200.0;
         float pushedBerm = 0.25 * (
             textureLod(snowMaskMap, snowUV + vec2(-dB, -dB), 0.0).b +
             textureLod(snowMaskMap, snowUV + vec2( dB, -dB), 0.0).b +

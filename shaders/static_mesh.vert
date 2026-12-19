@@ -44,6 +44,7 @@ layout(location = 3) out vec3 outWorldPos;
 layout(location = 4) out vec3 outLocalPos;
 layout(location = 5) out vec4 outTangent;
 layout(location = 6) out vec2 outTexCoord0;
+layout(location = 7) out float outBaseNormalY;
 
 float evaluateSandFactorVert(vec2 worldXZ) {
     float mx = smoothstep(-23.0, -18.0, worldXZ.x) * (1.0 - smoothstep(18.0, 23.0, worldXZ.x));
@@ -102,11 +103,10 @@ float evaluateSnowDisplacement(vec2 worldXZ, float snowDepth, float slopeSnow, f
     if (snowDepth <= 0.002 || slopeSnow <= 0.001 || aboveWater <= 0.001) {
         return 0.0;
     }
-    vec2 snowUV = (worldXZ - vec2(-80.0)) / 160.0;
-    if (snowUV.x < 0.0 || snowUV.x > 1.0 || snowUV.y < 0.0 || snowUV.y > 1.0) {
-        return snowDepth * slopeSnow * aboveWater;
-    }
-    float du = 0.18 / 160.0;
+    vec2 snowUV = clamp((worldXZ - vec2(-100.0)) / 200.0, 0.0, 1.0);
+    // Soften trench-wall bevels proportionally in deep snow (> 0.35 m) to avoid razor-sharp vertical cliffs.
+    float deepWallSoft = clamp(snowDepth * 0.45, 0.0, 0.60);
+    float du = (0.18 + deepWallSoft) / 200.0;
     float cC = textureLod(snowMaskMap, snowUV, 0.0).r;
     float cL = textureLod(snowMaskMap, snowUV - vec2(du, 0.0), 0.0).r;
     float cR = textureLod(snowMaskMap, snowUV + vec2(du, 0.0), 0.0).r;
@@ -116,7 +116,7 @@ float evaluateSnowDisplacement(vec2 worldXZ, float snowDepth, float slopeSnow, f
 
     // 4-corner diagonal bilinear tent filter (~0.34 m half-span) on pushed berm so curved ridges
     // span terrain triangles smoothly with zero diagonal sawtooth spikes.
-    float dB = 0.34 / 160.0;
+    float dB = (0.34 + deepWallSoft * 0.40) / 200.0;
     float pushedBerm = 0.25 * (
         textureLod(snowMaskMap, snowUV + vec2(-dB, -dB), 0.0).b +
         textureLod(snowMaskMap, snowUV + vec2( dB, -dB), 0.0).b +
@@ -124,7 +124,7 @@ float evaluateSnowDisplacement(vec2 worldXZ, float snowDepth, float slopeSnow, f
         textureLod(snowMaskMap, snowUV + vec2( dB,  dB), 0.0).b
     );
 
-    float duW = 0.46 / 160.0;
+    float duW = (0.46 + deepWallSoft * 0.45) / 200.0;
     float wMax = max(
         max(textureLod(snowMaskMap, snowUV - vec2(duW, 0.0), 0.0).r, textureLod(snowMaskMap, snowUV + vec2(duW, 0.0), 0.0).r),
         max(textureLod(snowMaskMap, snowUV - vec2(0.0, duW), 0.0).r, textureLod(snowMaskMap, snowUV + vec2(0.0, duW), 0.0).r)
@@ -139,19 +139,20 @@ float evaluateSnowDisplacement(vec2 worldXZ, float snowDepth, float slopeSnow, f
 void main() {
     vec4 worldPos = pc.model * vec4(inPosition, 1.0);
     vec3 worldNormal = normalize(mat3(pc.model) * inNormal);
+    float baseNormalY = worldNormal.y;
 
     // Real 3D terrain vertex displacement for carved tire ruts, displaced side berms, and 3D snow depth
     if (pc.flags.y != 0u) {
         float sandF = evaluateSandFactorVert(worldPos.xz);
         float snowDepth = scene.snowParams.x;
         float aboveWater = evaluateSnowAboveWaterVert(worldPos.xz, worldPos.y);
-        float slopeSnow = smoothstep(0.42, 0.72, worldNormal.y);
+        float slopeSnow = smoothstep(0.42, 0.72, baseNormalY);
 
         float disp = evaluateRutDisplacement(worldPos.xz, sandF)
                    + evaluateSnowDisplacement(worldPos.xz, snowDepth, slopeSnow, aboveWater);
         if (abs(disp) > 1.0e-4) {
             worldPos.y += disp;
-            float eps = 0.25;
+            float eps = 0.25 + clamp(snowDepth * 0.20, 0.0, 0.30);
             float dX0 = evaluateRutDisplacement(worldPos.xz + vec2(-eps, 0.0), sandF)
                       + evaluateSnowDisplacement(worldPos.xz + vec2(-eps, 0.0), snowDepth, slopeSnow, aboveWater);
             float dX1 = evaluateRutDisplacement(worldPos.xz + vec2( eps, 0.0), sandF)
@@ -210,4 +211,5 @@ void main() {
         uv.y += scene.trackUvScroll.y;
     }
     outTexCoord0 = uv;
+    outBaseNormalY = baseNormalY;
 }

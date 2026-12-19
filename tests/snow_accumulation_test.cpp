@@ -765,6 +765,113 @@ int main() {
         assert(sFar.berm_height_m < 0.01f);
     }
 
+    // 16. Fresh snowfall rapidly buries compacted tread freshness while softening the macro furrow
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(0.18f, 0.05f);
+
+        for (int s = 0; s < 12; ++s) {
+            snow.carveWheelRut(dryX, dryZ + static_cast<float>(s) * 0.16f, 0.389f, 0.28f, 520.0f);
+        }
+        const auto freshRut = snow.sampleAt(dryX, dryZ + 0.80f);
+        assert(freshRut.compacted_ratio > 0.60f);
+        assert(freshRut.cleared_factor > 0.55f);
+
+        // Drop ~5.5 cm of fresh powder at -8 C
+        const float startDepth = snow.depthMeters();
+        while (snow.depthMeters() < startDepth + 0.055f) {
+            snow.update(-8.0f, 1.0f, 0.0f, 0.05f);
+        }
+        const auto buried = snow.sampleAt(dryX, dryZ + 0.80f);
+        assert(buried.compacted_ratio < 0.05f); // Fine tread marks buried after ~4.5 cm fresh snow
+        assert(buried.cleared_factor > 0.10f && buried.cleared_factor < freshRut.cleared_factor); // Shallower smooth furrow remains
+
+        // Shelter keeps tracks directly under a parked vehicle from being buried
+        SnowAccumulationSystem sheltered;
+        sheltered.configure(&(*terrain), nullptr);
+        sheltered.setUniformDepthForTest(0.18f, 0.05f);
+        sheltered.carveWheelRut(dryX, dryZ, 0.389f, 0.28f, 520.0f);
+        sheltered.carveWheelRut(dryX, dryZ + 6.0f, 0.389f, 0.28f, 520.0f);
+        SnowVehicleFootprint fp{};
+        fp.valid = true;
+        fp.center_xz = {dryX, dryZ};
+        fp.forward_xz = {0.0f, -1.0f};
+        fp.right_xz = {1.0f, 0.0f};
+        fp.half_width_m = 0.95f;
+        fp.half_length_m = 2.0f;
+        const float shStart = sheltered.depthMeters();
+        while (sheltered.depthMeters() < shStart + 0.055f) {
+            sheltered.update(-8.0f, 1.0f, 0.0f, 0.05f, &fp);
+        }
+        assert(sheltered.sampleAt(dryX, dryZ).compacted_ratio > 0.50f);
+        assert(sheltered.sampleAt(dryX, dryZ + 6.0f).compacted_ratio < 0.05f);
+    }
+
+    // 17. Full drivable terrain bounds ([-100, +100]^2): no dead zone beyond old +/-80 m border
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        assert(snow.config().world_min_x <= -100.0f && snow.config().world_min_x + snow.config().world_size_x >= 100.0f);
+        assert(snow.config().world_min_z <= -100.0f && snow.config().world_min_z + snow.config().world_size_z >= 100.0f);
+        snow.setUniformDepthForTest(1.63f, 0.0f);
+
+        const float edgeX = 90.0f;
+        const float edgeZ = 88.0f;
+        const auto plow = snow.pushSnowBumper(edgeX, edgeZ, 0.0f, -1.0f, 1.55f, 0.40f, 1.2f, false, 0.10f, 2.0f);
+        assert(plow.actively_plowing);
+        snow.flattenUnderbodySnow(edgeX, edgeZ, 0.0f, -1.0f, 1.60f, 3.30f, 0.40f, true);
+        const auto edgeAfter = snow.sampleAt(edgeX, edgeZ);
+        assert(edgeAfter.cleared_factor > 0.70f);
+        assert(edgeAfter.effective_depth_m < 0.45f);
+    }
+
+    // 18. Wheeled Defender 90 stalls against a 2.0 m snow wall instead of tunneling through it
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(2.00f, 0.10f);
+
+        // Default wheeled pushSnowBumper() respects the 0.30 m per-pass cap
+        snow.pushSnowBumper(dryX, dryZ, 0.0f, -1.0f, 0.875f, 0.360f, 1.0f, false, 0.10f);
+        const auto afterWheeledPass = snow.sampleAt(dryX, dryZ);
+        assert(afterWheeledPass.effective_depth_m > 1.60f);
+
+        PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        auto pwOpt = PhysicsWorld::create(pCfg, err);
+        assert(pwOpt.has_value());
+        PhysicsWorld& pw = *pwOpt;
+        assert(pw.createTerrainCollider(*terrain, err));
+
+        VehicleSuspensionConfig vCfg{};
+        vCfg.chassis.initial_position = {6.0f, terrain->sampleHeight(6.0f, 4.0f) + 0.08f, 4.0f};
+        assert(pw.createSuspendedVehicle(vCfg, err));
+        pw.setSnowAccumulationSystem(&snow);
+        pw.setFourWheelDrive(true);
+        pw.setLowRange(true);
+        pw.setDiffLocks(true);
+        pw.setDriveTarget(1.0f);
+
+        const float startZ = pw.chassisPosition()[2];
+        float underAfterSettle = 0.0f;
+        for (int i = 0; i < 240; ++i) { // 4.0 seconds
+            assert(pw.stepFixed(1.0f / 60.0f));
+            if (i == 120) {
+                underAfterSettle = snow.sampleAt(pw.chassisPosition()[0], pw.chassisPosition()[2]).effective_depth_m;
+            }
+        }
+        const auto tel = pw.vehicleTelemetry();
+        const float underEnd = snow.sampleAt(pw.chassisPosition()[0], pw.chassisPosition()[2]).effective_depth_m;
+        const float travelDist = std::abs(pw.chassisPosition()[2] - startZ);
+        assert(tel.chassis_speed_mps < 0.02f);
+        assert(travelDist < 0.40f);
+        assert(tel.underbody_stuck_in_snow);
+        assert(tel.force_budget.belly_drag_n > 2000.0f);
+        assert(tel.force_budget.plow_drag_n > 2000.0f);
+        assert(underEnd >= underAfterSettle - 0.05f); // No continuous wheelspin erosion while stalled
+    }
+
     std::cout << "SnowAccumulationSystem tests passed.\n";
     return 0;
 }
