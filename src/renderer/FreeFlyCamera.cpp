@@ -120,6 +120,18 @@ void FreeFlyCamera::update(const FreeFlyCameraInput& input, float deltaSeconds) 
     position_[2] += moveDir[2] * distance;
 }
 
+void FreeFlyCamera::dolly(float forwardDistance, float minHeightY) noexcept {
+    if (!std::isfinite(forwardDistance) || forwardDistance == 0.0f) {
+        return;
+    }
+    position_[0] += forward_[0] * forwardDistance;
+    position_[1] += forward_[1] * forwardDistance;
+    position_[2] += forward_[2] * forwardDistance;
+    if (std::isfinite(minHeightY)) {
+        position_[1] = std::max(position_[1], minHeightY);
+    }
+}
+
 void FreeFlyCamera::updateBasis() noexcept {
     const float cosPitch = std::cos(pitch_);
     forward_ = normalizeOrFallback(
@@ -181,7 +193,13 @@ SceneCameraController::SceneCameraController(
     }) {}
 
 void SceneCameraController::toggleMode() noexcept {
-    setMode(mode_ == CameraMode::FreeFly ? CameraMode::ThirdPerson : CameraMode::FreeFly);
+    switch (mode_) {
+        case CameraMode::FreeFly:     setMode(CameraMode::FollowClose); break;
+        case CameraMode::FollowClose: setMode(CameraMode::FollowFar);   break;
+        case CameraMode::FollowFar:   setMode(CameraMode::SideLeft);    break;
+        case CameraMode::SideLeft:    setMode(CameraMode::TopDown);     break;
+        case CameraMode::TopDown:     setMode(CameraMode::FreeFly);     break;
+    }
 }
 
 void SceneCameraController::setThirdPersonConfig(const ThirdPersonCameraConfig& config) noexcept {
@@ -192,16 +210,18 @@ void SceneCameraController::setMode(CameraMode mode) noexcept {
     if (mode_ == mode) {
         return;
     }
-    if (mode == CameraMode::ThirdPerson) {
-        // Seed third-person pose from current FreeFly pose for a smooth transition.
+    const bool wasFreeFly = (mode_ == CameraMode::FreeFly);
+    const bool toFreeFly = (mode == CameraMode::FreeFly);
+    if (wasFreeFly && !toFreeFly) {
+        // Seed vehicle-camera pose from current FreeFly pose for a smooth transition.
         tp_position_ = free_fly_.position();
         tp_target_ = {
             free_fly_.position()[0] + free_fly_.forward()[0] * tp_config_.follow_distance,
             free_fly_.position()[1] + free_fly_.forward()[1] * tp_config_.follow_distance,
             free_fly_.position()[2] + free_fly_.forward()[2] * tp_config_.follow_distance
         };
-    } else {
-        // Preserve current third-person pose when returning to FreeFlyCamera.
+    } else if (!wasFreeFly && toFreeFly) {
+        // Preserve current vehicle-camera pose when returning to FreeFlyCamera.
         free_fly_ = FreeFlyCamera::fromLookAt(
             tp_position_,
             tp_target_,
@@ -220,34 +240,63 @@ void SceneCameraController::reset() noexcept {
         initial_free_fly_.position()[1] + initial_free_fly_.forward()[1] * tp_config_.follow_distance,
         initial_free_fly_.position()[2] + initial_free_fly_.forward()[2] * tp_config_.follow_distance
     };
+    tp_heading_fwd_ = {0.0f, 0.0f, -1.0f};
+    reverse_view_active_ = false;
+    reverse_pending_timer_ = 0.0f;
+    reverse_pending_target_ = false;
+    reverse_orbit_angle_rad_ = 0.0f;
+    zoom_scale_ = 1.0f;
 }
 
 void SceneCameraController::update(
     const FreeFlyCameraInput& freeFlyInput,
     const std::array<float, 3>& vehiclePosition,
     const std::array<float, 3>& vehicleForwardWorld,
-    float deltaSeconds
+    float deltaSeconds,
+    const CameraVehicleMotion& motion
 ) noexcept {
+    const float zoomDy = std::isfinite(freeFlyInput.zoom_delta_y) ? freeFlyInput.zoom_delta_y : 0.0f;
     if (mode_ == CameraMode::FreeFly) {
         free_fly_.update(freeFlyInput, deltaSeconds);
+        if (zoomDy != 0.0f) {
+            constexpr float kFreeFlyZoomMetersPerPx = 0.08f;
+            // Drag up (dy < 0) -> dolly forward (zoom in); drag down (dy > 0) -> dolly backward.
+            const float dollyDist = -zoomDy * kFreeFlyZoomMetersPerPx;
+            float minY = -1.0e9f;
+            if (motion.sample_terrain_height) {
+                const auto& p = free_fly_.position();
+                const auto& f = free_fly_.forward();
+                const float g = motion.sample_terrain_height(
+                    p[0] + f[0] * dollyDist,
+                    p[2] + f[2] * dollyDist,
+                    motion.terrain_user_data
+                );
+                if (std::isfinite(g)) {
+                    minY = g + tp_config_.min_ground_clearance;
+                }
+            }
+            free_fly_.dolly(dollyDist, minY);
+        }
         return;
     }
 
-    // ThirdPerson mode: follow horizontal vehicle heading smoothly (ignore pitch/roll bumps).
+    if (zoomDy != 0.0f) {
+        constexpr float kOrbitZoomSensitivity = 0.004f;
+        zoom_scale_ = std::clamp(
+            zoom_scale_ * std::exp(zoomDy * kOrbitZoomSensitivity),
+            tp_config_.min_zoom_scale,
+            tp_config_.max_zoom_scale
+        );
+    }
+
+    // Horizontal heading (ignore pitch/roll bumps).
     const std::array<float, 3> headingFwd = normalizeOrFallback(
         {vehicleForwardWorld[0], 0.0f, vehicleForwardWorld[2]},
-        {0.0f, 0.0f, -1.0f}
+        tp_heading_fwd_
     );
-    const std::array<float, 3> desiredPos{
-        vehiclePosition[0] - headingFwd[0] * tp_config_.follow_distance,
-        vehiclePosition[1] + tp_config_.follow_height,
-        vehiclePosition[2] - headingFwd[2] * tp_config_.follow_distance
-    };
-    const std::array<float, 3> desiredTarget{
-        vehiclePosition[0],
-        vehiclePosition[1] + tp_config_.target_height_offset,
-        vehiclePosition[2]
-    };
+    tp_heading_fwd_ = headingFwd;
+    // Left flank vector in right-handed Y-up: up x forward = (0,1,0) x (fx,0,fz) = (fz, 0, -fx).
+    const std::array<float, 3> headingLeft{headingFwd[2], 0.0f, -headingFwd[0]};
 
     if (!std::isfinite(deltaSeconds) || deltaSeconds <= 0.0f) {
         return;
@@ -256,11 +305,134 @@ void SceneCameraController::update(
         ? std::min(deltaSeconds, tp_config_.max_delta_seconds)
         : deltaSeconds;
 
+    // Reverse auto-flip hysteresis for FollowClose / FollowFar:
+    // - Reverse trigger: reverse gear engaged (immediate) OR sustained v_fwd < -0.50 m/s for >= 0.20 s.
+    // - Forward trigger: not in reverse gear AND (forward gear engaged OR sustained v_fwd > +0.50 m/s for >= 0.20 s).
+    // - Inside the [-0.50, +0.50] m/s neutral deadband, hold previous side to avoid jitter.
+    constexpr float kReverseSpeedThreshMps = 0.50f;
+    constexpr float kReverseHoldSeconds = 0.20f;
+    bool targetReverse = reverse_view_active_;
+    bool immediateFlip = false;
+    if (motion.reverse_gear_active) {
+        targetReverse = true;
+        immediateFlip = true;
+    } else if (motion.signed_forward_speed_mps < -kReverseSpeedThreshMps) {
+        targetReverse = true;
+    } else if (motion.forward_gear_active) {
+        targetReverse = false;
+        immediateFlip = true;
+    } else if (motion.signed_forward_speed_mps > kReverseSpeedThreshMps) {
+        targetReverse = false;
+    }
+
+    if (targetReverse != reverse_view_active_) {
+        if (immediateFlip) {
+            reverse_view_active_ = targetReverse;
+            reverse_pending_timer_ = 0.0f;
+            reverse_pending_target_ = targetReverse;
+        } else {
+            if (reverse_pending_target_ != targetReverse) {
+                reverse_pending_target_ = targetReverse;
+                reverse_pending_timer_ = 0.0f;
+            }
+            reverse_pending_timer_ += clampedDt;
+            if (reverse_pending_timer_ >= kReverseHoldSeconds) {
+                reverse_view_active_ = targetReverse;
+                reverse_pending_timer_ = 0.0f;
+            }
+        }
+    } else {
+        reverse_pending_timer_ = 0.0f;
+        reverse_pending_target_ = reverse_view_active_;
+    }
+
+    // Smoothly arc around the vehicle's side (0 = behind, pi = in front looking backward)
+    // so the camera never slices straight through the cab on reversal.
+    constexpr float kPi = 3.14159265358979323846f;
+    const float desiredOrbit = reverse_view_active_ ? kPi : 0.0f;
+    const float orbitAlpha = 1.0f - std::exp(-5.0f * clampedDt);
+    reverse_orbit_angle_rad_ += (desiredOrbit - reverse_orbit_angle_rad_) * orbitAlpha;
+
+    std::array<float, 3> desiredPos = tp_position_;
+    std::array<float, 3> desiredTarget{
+        vehiclePosition[0],
+        vehiclePosition[1] + tp_config_.target_height_offset,
+        vehiclePosition[2]
+    };
+
+    if (mode_ == CameraMode::FollowClose || mode_ == CameraMode::FollowFar) {
+        const float baseDist = (mode_ == CameraMode::FollowFar)
+            ? (tp_config_.follow_distance * tp_config_.far_distance_mult)
+            : tp_config_.follow_distance;
+        const float baseHeight = (mode_ == CameraMode::FollowFar)
+            ? (tp_config_.follow_height * tp_config_.far_height_mult)
+            : tp_config_.follow_height;
+        const float dist = std::max(tp_config_.min_vehicle_clearance_m, baseDist * zoom_scale_);
+        const float height = std::max(tp_config_.min_ground_clearance, baseHeight * zoom_scale_);
+        const float ca = std::cos(reverse_orbit_angle_rad_);
+        const float sa = std::sin(reverse_orbit_angle_rad_);
+        // At 0 rad: -headingFwd (behind); at pi/2: +headingLeft (arcs around side); at pi: +headingFwd (front).
+        desiredPos = {
+            vehiclePosition[0] + (-headingFwd[0] * ca + headingLeft[0] * sa) * dist,
+            vehiclePosition[1] + height,
+            vehiclePosition[2] + (-headingFwd[2] * ca + headingLeft[2] * sa) * dist
+        };
+    } else if (mode_ == CameraMode::SideLeft) {
+        const float sideDist = std::max(tp_config_.min_side_clearance_m, tp_config_.side_distance * zoom_scale_);
+        const float sideHeightScale = 1.0f + (zoom_scale_ - 1.0f) * 0.35f;
+        const float sideHeight = std::max(tp_config_.min_ground_clearance, tp_config_.side_height * sideHeightScale);
+        desiredPos = {
+            vehiclePosition[0] + headingLeft[0] * sideDist,
+            vehiclePosition[1] + sideHeight,
+            vehiclePosition[2] + headingLeft[2] * sideDist
+        };
+        desiredTarget = {
+            vehiclePosition[0],
+            vehiclePosition[1] + tp_config_.target_height_offset,
+            vehiclePosition[2]
+        };
+    } else if (mode_ == CameraMode::TopDown) {
+        const float minTopH = std::max(8.0f, tp_config_.min_vehicle_clearance_m + 3.0f);
+        const float topH = std::max(minTopH, tp_config_.top_down_height * zoom_scale_);
+        desiredPos = {
+            vehiclePosition[0],
+            vehiclePosition[1] + topH,
+            vehiclePosition[2]
+        };
+        desiredTarget = {
+            vehiclePosition[0],
+            vehiclePosition[1],
+            vehiclePosition[2]
+        };
+    }
+
+    if (motion.sample_terrain_height) {
+        const float groundAtDesired = motion.sample_terrain_height(
+            desiredPos[0],
+            desiredPos[2],
+            motion.terrain_user_data
+        );
+        if (std::isfinite(groundAtDesired)) {
+            desiredPos[1] = std::max(desiredPos[1], groundAtDesired + tp_config_.min_ground_clearance);
+        }
+    }
+
     const float posAlpha = 1.0f - std::exp(-tp_config_.position_smoothing_hz * clampedDt);
     const float tgtAlpha = 1.0f - std::exp(-tp_config_.target_smoothing_hz * clampedDt);
     for (std::size_t i = 0; i < 3; ++i) {
         tp_position_[i] += (desiredPos[i] - tp_position_[i]) * posAlpha;
         tp_target_[i] += (desiredTarget[i] - tp_target_[i]) * tgtAlpha;
+    }
+
+    if (motion.sample_terrain_height) {
+        const float groundAtCam = motion.sample_terrain_height(
+            tp_position_[0],
+            tp_position_[2],
+            motion.terrain_user_data
+        );
+        if (std::isfinite(groundAtCam)) {
+            tp_position_[1] = std::max(tp_position_[1], groundAtCam + tp_config_.min_ground_clearance);
+        }
     }
 }
 
@@ -269,12 +441,31 @@ CameraMode SceneCameraController::mode() const noexcept {
 }
 
 const char* SceneCameraController::modeLabel() const noexcept {
-    return (mode_ == CameraMode::ThirdPerson) ? "FOLLOW" : "FREE-FLY";
+    switch (mode_) {
+        case CameraMode::FreeFly:     return "FREE FLY";
+        case CameraMode::FollowClose: return "FOLLOW";
+        case CameraMode::FollowFar:   return "FOLLOW FAR";
+        case CameraMode::SideLeft:    return "SIDE LEFT";
+        case CameraMode::TopDown:     return "TOP-DOWN";
+    }
+    return "FREE FLY";
+}
+
+bool SceneCameraController::isReverseViewActive() const noexcept {
+    return reverse_view_active_;
+}
+
+float SceneCameraController::zoomScale() const noexcept {
+    return zoom_scale_;
 }
 
 std::array<float, 16> SceneCameraController::viewMatrix() const noexcept {
     if (mode_ == CameraMode::FreeFly) {
         return free_fly_.viewMatrix();
+    }
+    if (mode_ == CameraMode::TopDown) {
+        // Horizontal vehicle heading as up vector keeps lookAt strictly orthogonal (zero gimbal lock).
+        return lookAt(tp_position_, tp_target_, tp_heading_fwd_);
     }
     return lookAt(tp_position_, tp_target_, free_fly_.worldUp());
 }

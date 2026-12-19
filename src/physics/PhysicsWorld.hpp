@@ -118,6 +118,16 @@ struct VehicleSuspensionConfig {
     float max_articulation_steer_deg = 35.0f;
     float max_articulation_roll_deg = 16.0f;
     float hinge_y_m = 0.80f;
+    /// Tracked vehicle configuration (e.g., MT-LB using Jolt TrackedVehicleController).
+    bool is_tracked = false;
+    float track_gauge_half_x_m = 1.25f;
+    float track_width_m = 0.35f;
+    float track_contact_length_m = 3.70f;
+    float track_uv_repeats_per_m = 2.29545f;
+    float track_sprocket_radius_m = 0.275f;
+    float track_idler_radius_m = 0.255f;
+    float track_wheel_equilibrium_sag_m = 0.30f;
+    std::array<std::array<float, 3>, 12> track_wheel_positions{};
 };
 
 struct PhysicsStepResult {
@@ -249,6 +259,15 @@ struct VehicleTelemetry {
         0.0f, 0.0f, 1.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 1.0f
     };
+    bool is_tracked = false;
+    std::uint32_t track_wheel_count = 0;
+    std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
+    std::array<float, 2> track_scroll_dist_m{0.0f, 0.0f};
+    std::array<float, 2> track_ratio{1.0f, 1.0f};
+    std::array<float, 12> track_wheel_length_m{};
+    std::array<float, 12> track_wheel_compression{};
+    std::array<float, 12> track_wheel_force_n{};
+    std::array<bool, 12> track_wheel_contact{};
 };
 
 struct DrivetrainState {

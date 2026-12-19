@@ -27,6 +27,7 @@
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Vehicle/TrackedVehicleController.h>
 #include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
 #include <Jolt/Physics/Vehicle/VehicleConstraint.h>
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
@@ -349,12 +350,37 @@ struct PhysicsWorld::Impl {
     float max_articulation_steer_rad = JPH::DegreesToRadians(35.0f);
     float max_articulation_roll_rad = JPH::DegreesToRadians(16.0f);
     float articulation_hinge_y_m = 0.80f;
+    bool is_tracked = false;
+    std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
+    std::array<float, 2> track_scroll_dist_m{0.0f, 0.0f};
+    std::array<float, 2> track_ratio{1.0f, 1.0f};
+    std::array<float, 12> track_wheel_forces{};
+    std::array<float, 12> track_wheel_lengths{};
+    float track_wheel_radius_m = 0.285f;
+    float track_gauge_half_x_m = 1.25f;
+    float track_width_m = 0.35f;
+    float track_contact_length_m = 3.70f;
+    bool track_low_gear_hold = false;
+    float tracked_plow_drag_smooth_n = 0.0f;
+    static constexpr std::size_t kTrackedStripSamplesPerSide = 9;
+    static constexpr std::size_t kTrackedStripTotalSamples = kTrackedStripSamplesPerSide * 2;
+    std::array<bool, kTrackedStripTotalSamples> tracked_strip_has_anchor{};
+    std::array<std::array<float, 3>, kTrackedStripTotalSamples> tracked_strip_anchor_pos{};
+    std::array<std::array<float, 3>, kTrackedStripTotalSamples> tracked_strip_anchor_lat{};
     std::vector<JPH::BodyID> static_prop_body_ids;
     JPH::Ref<JPH::VehicleCollisionTester> vehicle_collision_tester;
     JPH::Ref<JPH::VehicleConstraint> vehicle_constraint;
     JPH::Ref<JPH::VehicleConstraint> rear_vehicle_constraint;
 
+    static constexpr std::array<std::size_t, 4> kTrackCornerIndices{0u, 6u, 5u, 11u};
+
     JPH::Wheel* getWheelPtr(std::size_t wi) const noexcept {
+        if (is_tracked) {
+            if (vehicle_constraint && wi < 4 && kTrackCornerIndices[wi] < vehicle_constraint->GetWheels().size()) {
+                return vehicle_constraint->GetWheel(static_cast<JPH::uint>(kTrackCornerIndices[wi]));
+            }
+            return nullptr;
+        }
         if (is_articulated) {
             if (wi < 2 && vehicle_constraint && wi < vehicle_constraint->GetWheels().size()) {
                 return vehicle_constraint->GetWheel(static_cast<JPH::uint>(wi));
@@ -376,6 +402,16 @@ struct PhysicsWorld::Impl {
     }
 
     JPH::RMat44 getWheelWorldTransform(std::size_t wi) const noexcept {
+        if (is_tracked) {
+            if (vehicle_constraint && wi < 4 && kTrackCornerIndices[wi] < vehicle_constraint->GetWheels().size()) {
+                return vehicle_constraint->GetWheelWorldTransform(
+                    static_cast<JPH::uint>(kTrackCornerIndices[wi]),
+                    JPH::Vec3(1.0f, 0.0f, 0.0f),
+                    JPH::Vec3(0.0f, 1.0f, 0.0f)
+                );
+            }
+            return JPH::RMat44::sIdentity();
+        }
         if (is_articulated && wi >= 2 && wi < 4 && rear_vehicle_constraint &&
             (wi - 2) < rear_vehicle_constraint->GetWheels().size()) {
             return rear_vehicle_constraint->GetWheelWorldTransform(
@@ -395,6 +431,9 @@ struct PhysicsWorld::Impl {
     }
 
     std::size_t totalWheelCount() const noexcept {
+        if (is_tracked) {
+            return (vehicle_constraint && vehicle_constraint->GetWheels().size() >= 12) ? 4u : 0u;
+        }
         std::size_t count = vehicle_constraint ? vehicle_constraint->GetWheels().size() : 0;
         if (is_articulated && rear_vehicle_constraint) {
             count += rear_vehicle_constraint->GetWheels().size();
@@ -779,6 +818,15 @@ struct PhysicsWorld::Impl {
         }
         articulation_group_filter = nullptr;
         is_articulated = false;
+        is_tracked = false;
+        track_linear_vel_mps.fill(0.0f);
+        track_scroll_dist_m.fill(0.0f);
+        track_ratio = {1.0f, 1.0f};
+        track_wheel_forces.fill(0.0f);
+        track_wheel_lengths.fill(0.0f);
+        track_low_gear_hold = false;
+        tracked_plow_drag_smooth_n = 0.0f;
+        tracked_strip_has_anchor.fill(false);
         if (rear_vehicle_constraint) {
             physics_system->RemoveStepListener(rear_vehicle_constraint.GetPtr());
             physics_system->RemoveConstraint(rear_vehicle_constraint.GetPtr());
@@ -1320,6 +1368,162 @@ bool PhysicsWorld::createSuspendedVehicle(
         !std::isfinite(config.rear_anti_roll_bar_stiffness_nm) || config.rear_anti_roll_bar_stiffness_nm < 0.0f) {
         error = "Cannot create suspended vehicle: invalid anti-roll bar stiffness.";
         return false;
+    }
+
+    if (config.is_tracked) {
+        if (!createChassisBody(config.chassis, error)) {
+            return false;
+        }
+        JPH::VehicleConstraintSettings tvSettings;
+        tvSettings.mUp = JPH::Vec3(0.0f, 1.0f, 0.0f);
+        tvSettings.mForward = JPH::Vec3(0.0f, 0.0f, -1.0f);
+        tvSettings.mMaxPitchRollAngle = JPH::JPH_PI;
+        tvSettings.mWheels.reserve(12);
+        for (std::size_t i = 0; i < 12; ++i) {
+            const auto& wc = config.wheels[0];
+            auto* wtv = new JPH::WheelSettingsTV();
+            wtv->mPosition = JPH::Vec3(
+                config.track_wheel_positions[i][0],
+                config.track_wheel_positions[i][1],
+                config.track_wheel_positions[i][2]
+            );
+            wtv->mSuspensionDirection = JPH::Vec3(0.0f, -1.0f, 0.0f);
+            wtv->mSteeringAxis = JPH::Vec3(0.0f, 1.0f, 0.0f);
+            wtv->mWheelUp = JPH::Vec3(0.0f, 1.0f, 0.0f);
+            wtv->mWheelForward = JPH::Vec3(0.0f, 0.0f, -1.0f);
+            wtv->mSuspensionMinLength = wc.suspension_min_length;
+            wtv->mSuspensionMaxLength = wc.suspension_max_length;
+            wtv->mSuspensionSpring = JPH::SpringSettings(
+                JPH::ESpringMode::FrequencyAndDamping,
+                wc.spring_frequency_hz,
+                wc.spring_damping_ratio
+            );
+            wtv->mRadius = wc.radius;
+            wtv->mWidth = config.track_width_m;
+            wtv->mLongitudinalFriction = 0.95f;
+            wtv->mLateralFriction = 0.70f;
+            tvSettings.mWheels.push_back(wtv);
+        }
+
+        auto* tvCtrl = new JPH::TrackedVehicleControllerSettings();
+        tvCtrl->mEngine.mMaxTorque = config.engine_max_torque_nm;
+        tvCtrl->mEngine.mMinRPM = config.engine_min_rpm;
+        tvCtrl->mEngine.mMaxRPM = config.engine_max_rpm;
+        tvCtrl->mEngine.mInertia = 3.0f;
+        tvCtrl->mEngine.mNormalizedTorque.Clear();
+        tvCtrl->mEngine.mNormalizedTorque.AddPoint(0.0f, 0.80f);
+        tvCtrl->mEngine.mNormalizedTorque.AddPoint(0.45f, 1.0f);
+        tvCtrl->mEngine.mNormalizedTorque.AddPoint(1.0f, 0.82f);
+
+        tvCtrl->mTransmission.mMode = JPH::ETransmissionMode::Auto;
+        tvCtrl->mTransmission.mGearRatios = {
+            config.base_first_gear_ratio,
+            config.forward_gear_ratios[1],
+            config.forward_gear_ratios[2],
+            config.forward_gear_ratios[3],
+            config.forward_gear_ratios[4]
+        };
+        tvCtrl->mTransmission.mReverseGearRatios = { config.base_reverse_gear_ratio };
+        tvCtrl->mTransmission.mSwitchTime = 0.25f;
+        tvCtrl->mTransmission.mClutchReleaseTime = 0.20f;
+        tvCtrl->mTransmission.mSwitchLatency = 0.40f;
+        tvCtrl->mTransmission.mShiftUpRPM = config.shift_up_rpm;
+        tvCtrl->mTransmission.mShiftDownRPM = config.shift_down_rpm;
+        tvCtrl->mTransmission.mClutchStrength = 45.0f;
+
+        for (int side = 0; side < 2; ++side) {
+            auto& track = tvCtrl->mTracks[side];
+            const JPH::uint base = static_cast<JPH::uint>(side * 6);
+            track.mDrivenWheel = base;
+            track.mWheels = { base, base + 1, base + 2, base + 3, base + 4, base + 5 };
+            track.mInertia = 180.0f;
+            track.mAngularDamping = 0.15f;
+            track.mMaxBrakeTorque = config.wheels[0].max_brake_torque_nm;
+            track.mDifferentialRatio = 4.5f;
+        }
+        tvSettings.mController = tvCtrl;
+
+        JPH::VehicleConstraint* constraint = nullptr;
+        {
+            JPH::BodyLockWrite bodyLock(
+                impl_->physics_system->GetBodyLockInterface(),
+                impl_->chassis_body_id
+            );
+            if (!bodyLock.Succeeded()) {
+                error = "Failed to lock chassis body when creating TrackedVehicleController.";
+                return false;
+            }
+            constraint = new JPH::VehicleConstraint(bodyLock.GetBody(), tvSettings);
+        }
+        impl_->wheel_body_filter.owner = impl_.get();
+        auto* collisionTester = new JPH::VehicleCollisionTesterCastCylinder(Layers::MOVING);
+        collisionTester->SetBodyFilter(&impl_->wheel_body_filter);
+        constraint->SetVehicleCollisionTester(collisionTester);
+
+        impl_->vehicle_collision_tester = collisionTester;
+        impl_->vehicle_constraint = constraint;
+        impl_->is_tracked = true;
+        impl_->track_linear_vel_mps.fill(0.0f);
+        impl_->track_scroll_dist_m.fill(0.0f);
+        impl_->track_ratio = {1.0f, 1.0f};
+        impl_->track_wheel_forces.fill(0.0f);
+        impl_->track_wheel_lengths.fill(0.0f);
+        impl_->track_wheel_radius_m = config.wheels[0].radius;
+        impl_->track_gauge_half_x_m = config.track_gauge_half_x_m;
+        impl_->track_width_m = config.track_width_m;
+        impl_->track_contact_length_m = config.track_contact_length_m;
+
+        impl_->physics_system->AddConstraint(constraint);
+        impl_->physics_system->AddStepListener(constraint);
+
+        impl_->prev_wheel_lengths.fill(0.0f);
+        impl_->last_wheel_velocities.fill(0.0f);
+        impl_->last_wheel_forces.fill(0.0f);
+        impl_->has_prev_wheel_lengths = false;
+        impl_->prev_chassis_vel = JPH::Vec3::sZero();
+        impl_->has_prev_chassis_vel = false;
+        impl_->last_lateral_accel_mps2 = 0.0f;
+        impl_->target_steering_input = 0.0f;
+        impl_->current_steering_input = 0.0f;
+        impl_->target_drive_input = 0.0f;
+        impl_->current_forward_input = 0.0f;
+        impl_->current_brake_input = 0.0f;
+        impl_->target_hand_brake_input = 0.0f;
+        impl_->current_hand_brake_input = 0.0f;
+        impl_->steering_rise_rate_per_sec = config.steering_rise_rate_per_sec;
+        impl_->steering_return_rate_per_sec = config.steering_return_rate_per_sec;
+        impl_->steering_full_authority_speed_mps = config.steering_full_authority_speed_mps;
+        impl_->steering_high_speed_mps = config.steering_high_speed_mps;
+        impl_->steering_high_speed_scale = config.steering_high_speed_scale;
+        impl_->reverse_throttle_scale = config.reverse_throttle_scale;
+        impl_->throttle_rise_rate_per_sec = config.throttle_rise_rate_per_sec;
+        impl_->throttle_release_rate_per_sec = config.throttle_release_rate_per_sec;
+        impl_->brake_rate_per_sec = config.brake_rate_per_sec;
+        impl_->direction_switch_speed_threshold_mps = config.direction_switch_speed_threshold_mps;
+        impl_->pre_simulation_move_speed_mps = config.pre_simulation_move_speed_mps;
+        impl_->pre_simulation_yaw_speed_deg_per_sec = config.pre_simulation_yaw_speed_deg_per_sec;
+        impl_->rolling_resistance_coeff = config.rolling_resistance_coeff;
+        impl_->rolling_resistance_blend_speed_mps = config.rolling_resistance_blend_speed_mps;
+        impl_->chassis_mass_kg = config.chassis.mass_kg;
+        impl_->chassis_config = config.chassis;
+        for (std::size_t i = 0; i < 4; ++i) {
+            impl_->wheel_radii[i] = config.wheels[i].radius;
+            impl_->wheel_base_attachment_y[i] = config.wheels[i].attachment_position[1];
+            impl_->wheel_base_damping_ratio[i] = config.wheels[i].spring_damping_ratio;
+            impl_->wheel_base_max_steer_rad[i] = 0.0f;
+        }
+        impl_->wheel_frozen.fill(false);
+        impl_->wheel_ice_entrapment.fill(0.0f);
+        impl_->wheel_locked_steer_rad.fill(0.0f);
+        impl_->wheel_locked_angle_rad.fill(0.0f);
+        impl_->has_started_simulation = false;
+        impl_->placement_mode_active = impl_->paused;
+        impl_->four_wheel_drive_enabled = true;
+        impl_->diff_locks_enabled = true;
+        impl_->initial_vehicle_config = config;
+        impl_->syncRenderPosesToCurrent();
+        error.clear();
+        return true;
     }
 
     if (config.is_articulated) {
@@ -2285,7 +2489,68 @@ bool PhysicsWorld::stepFixed(float dt) {
         );
         impl_->current_hand_brake_input = impl_->target_hand_brake_input;
 
-        if (auto* controller = static_cast<JPH::WheeledVehicleController*>(
+        if (impl_->is_tracked) {
+            if (auto* tv = static_cast<JPH::TrackedVehicleController*>(
+                    impl_->vehicle_constraint->GetController())) {
+                float tvForward = impl_->current_forward_input;
+                float tvBrake = std::max(impl_->current_brake_input, impl_->current_hand_brake_input);
+                float leftRatio = 1.0f;
+                float rightRatio = 1.0f;
+                const float steer = effectiveRightInput; // -1 = left, +1 = right
+                const float absSteer = std::abs(steer);
+                if (absSteer > 0.01f) {
+                    if (std::abs(tvForward) <= 0.05f && tvBrake < 0.5f) {
+                        // Neutral / pivot turn in place: counter-rotate left and right tracks
+                        tvForward = std::min(1.0f, absSteer * 0.70f);
+                        leftRatio = (steer < 0.0f) ? -1.0f : 1.0f;
+                        rightRatio = -leftRatio;
+                    } else {
+                        // Differential turn while moving (never pass exact 0.0f per Jolt assert)
+                        const float inner = std::max(0.15f, 1.0f - absSteer * 1.15f);
+                        if (steer < 0.0f) {
+                            leftRatio = inner;
+                            rightRatio = 1.0f;
+                        } else {
+                            leftRatio = 1.0f;
+                            rightRatio = inner;
+                        }
+                    }
+                }
+                if (std::abs(tvForward) > 0.01f || absSteer > 0.01f) {
+                    impl_->physics_system->GetBodyInterface().ActivateBody(impl_->chassis_body_id);
+                }
+                auto& trans = tv->GetTransmission();
+                const bool wantsForward = tvForward > 0.05f && tvBrake < 0.5f;
+                const bool wantsReverse = tvForward < -0.05f && tvBrake < 0.5f;
+                const bool heavySnowPlow = impl_->snow_actively_plowing && impl_->snow_bumper_cutting_m > 0.08f;
+                if (wantsForward || wantsReverse) {
+                    if (chassisSpeedMps < 0.60f || impl_->low_range_enabled || heavySnowPlow) {
+                        impl_->track_low_gear_hold = true;
+                    } else if (chassisSpeedMps > 1.50f) {
+                        impl_->track_low_gear_hold = false;
+                    }
+                } else {
+                    impl_->track_low_gear_hold = false;
+                }
+                if (impl_->track_low_gear_hold && (wantsForward || wantsReverse)) {
+                    // Hold gear 1 / R with clutch locked when blocked, in L1, or plowing heavy snow
+                    // (with 0.60 <-> 1.50 m/s hysteresis) so auto-transmission doesn't cycle 1 <-> 2.
+                    trans.mMode = JPH::ETransmissionMode::Manual;
+                    trans.Set(wantsReverse ? -1 : 1, 1.0f);
+                } else {
+                    trans.mMode = JPH::ETransmissionMode::Auto;
+                }
+                impl_->track_ratio = {leftRatio, rightRatio};
+                if (impl_->ice_entrapment >= 0.99f) {
+                    // Vehicle is frozen solid in ice: lock tracks and prevent engine creep.
+                    tv->GetTracks()[0].mAngularVelocity = 0.0f;
+                    tv->GetTracks()[1].mAngularVelocity = 0.0f;
+                    tv->SetDriverInput(0.0f, 1.0f, 1.0f, 1.0f);
+                } else {
+                    tv->SetDriverInput(tvForward, leftRatio, rightRatio, tvBrake);
+                }
+            }
+        } else if (auto* controller = static_cast<JPH::WheeledVehicleController*>(
                 impl_->vehicle_constraint->GetController())) {
             float effectiveBrake = impl_->current_brake_input;
             if (std::abs(desiredForward) < 1.0e-3f &&
@@ -2385,7 +2650,7 @@ bool PhysicsWorld::stepFixed(float dt) {
             }
             impl_->has_prev_wheel_lengths = true;
 
-            if (impl_->rolling_resistance_coeff > 0.0f && !impl_->chassis_body_id.IsInvalid()) {
+            if (!impl_->is_tracked && impl_->rolling_resistance_coeff > 0.0f && !impl_->chassis_body_id.IsInvalid()) {
                 std::size_t contactCount = 0;
                 for (std::size_t i = 0; i < 4; ++i) {
                     if (wheels[i]->HasContact() && impl_->last_wheel_forces[i] > 0.0f) {
@@ -2883,13 +3148,18 @@ bool PhysicsWorld::stepFixed(float dt) {
             const float wx = static_cast<float>(wAttach.GetX());
             const float wz = static_cast<float>(wAttach.GetZ());
             wheelXZ[wi] = {wx, wz};
-            const float wy = static_cast<float>(wAttach.GetY()) - impl_->wheel_radii[wi] - 0.29f;
+            const float wheelOffsetY = impl_->is_tracked
+                ? std::max(0.15f, iceW->GetSuspensionLength())
+                : 0.29f;
+            const float wy = static_cast<float>(wAttach.GetY()) - impl_->wheel_radii[wi] - wheelOffsetY;
             const auto iceSample = impl_->ice_system->sampleAt(wx, wz);
 
+            const bool loadBearingIce = iceSample.supportsLoadKg(impl_->chassis_mass_kg);
+            const float sinkToleranceM = (impl_->is_tracked && loadBearingIce) ? 0.35f : 0.04f;
             const bool currentlySubmerged = !wasOnIce && iceSample.in_domain &&
-                (iceSample.water_depth_m > 0.01f) && (wy < iceSurfaceY - 0.04f);
+                (iceSample.water_depth_m > 0.01f) && (wy < iceSurfaceY - sinkToleranceM);
 
-            if (!currentlySubmerged && iceSample.supportsLoadKg(impl_->chassis_mass_kg)) {
+            if (!currentlySubmerged && loadBearingIce) {
                 impl_->wheel_on_ice[wi] = true;
                 impl_->wheel_submerged[wi] = false;
                 anyWheelOnIce = true;
@@ -2949,17 +3219,27 @@ bool PhysicsWorld::stepFixed(float dt) {
             (centerSample.water_depth_m > 0.01f) && (static_cast<float>(rootPos.GetY()) + 0.30f < iceSurfaceY - 0.02f);
         impl_->chassis_submerged = centerSubmerged;
 
-        // Front bumper fracture check when advancing into weak ice (above water or moving while submerged)
+        // Front bumper fracture check (plus rear bumper check for long tracked hulls like MT-LB
+        // so both ends fracture and spawn visible shards around the break-through perimeter).
+        const float hullHalfZ = impl_->initial_vehicle_config.has_value()
+            ? std::max(1.5f, impl_->initial_vehicle_config->chassis.half_extents[2])
+            : 1.95f;
+        const float bumperDiscR = impl_->is_tracked ? 1.45f : 1.05f;
         if (!centerSubmerged || groundSpeed > 0.35f) {
-            const JPH::RVec3 bumperWorld = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, 0.40f, -1.95f));
-            if (static_cast<float>(bumperWorld.GetY()) <= iceSurfaceY + 0.30f) {
-                const float bx = static_cast<float>(bumperWorld.GetX());
-                const float bz = static_cast<float>(bumperWorld.GetZ());
-                if (impl_->ice_system->fractureDisc(
-                        bx, bz, 1.05f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
-                    impl_->has_pending_ice_break = true;
-                    impl_->pending_ice_break_xz = {bx, bz};
-                    brokeAnyIceThisStep = true;
+            const int endCount = impl_->is_tracked ? 2 : 1;
+            for (int ei = 0; ei < endCount; ++ei) {
+                const float endSign = (ei == 0) ? -1.0f : 1.0f;
+                const float zOff = impl_->is_tracked ? (endSign * hullHalfZ) : -1.95f;
+                const JPH::RVec3 bumperWorld = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, 0.40f, zOff));
+                if (static_cast<float>(bumperWorld.GetY()) <= iceSurfaceY + 0.35f) {
+                    const float bx = static_cast<float>(bumperWorld.GetX());
+                    const float bz = static_cast<float>(bumperWorld.GetZ());
+                    if (impl_->ice_system->fractureDisc(
+                            bx, bz, bumperDiscR, fwd.GetX() * (-endSign), fwd.GetZ() * (-endSign), groundSpeed, impl_->chassis_mass_kg)) {
+                        impl_->has_pending_ice_break = true;
+                        impl_->pending_ice_break_xz = {bx, bz};
+                        brokeAnyIceThisStep = true;
+                    }
                 }
             }
         }
@@ -2971,10 +3251,13 @@ bool PhysicsWorld::stepFixed(float dt) {
                 const float centerSag = (!centerSample.grounded && ratio < 1.20f)
                     ? (0.04f * std::clamp(1.0f - (ratio - 1.0f) / 0.20f, 0.0f, 1.0f))
                     : 0.0f;
+                const float fwdYawLen = std::hypot(fwd.GetX(), fwd.GetZ());
+                const float flatYaw = (fwdYawLen > 1.0e-4f) ? std::atan2(-fwd.GetX(), -fwd.GetZ()) : 0.0f;
+                const JPH::Quat flatIceRot = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), flatYaw);
                 bodyInterface.SetPositionAndRotation(
                     impl_->ice_support_pad_ids[4],
                     JPH::RVec3(cx, iceSurfaceY - 0.05f - centerSag, cz),
-                    rootRot,
+                    flatIceRot,
                     JPH::EActivation::DontActivate
                 );
             } else {
@@ -3021,6 +3304,7 @@ bool PhysicsWorld::stepFixed(float dt) {
             ? impl_->initial_vehicle_config->base_first_gear_ratio
             : kBaseFirstGearRatio;
         float gearRatioAbs = baseFirstRatio;
+        if (!impl_->is_tracked) {
         if (auto* wvc = static_cast<JPH::WheeledVehicleController*>(
                 impl_->vehicle_constraint->GetController())) {
             maxEngTorque = wvc->GetEngine().mMaxTorque;
@@ -3037,6 +3321,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                 : ((std::abs(impl_->current_forward_input) > 0.05f || std::abs(impl_->target_drive_input) > 0.05f)
                     ? intendedFirstRatio
                     : 0.0f);
+        }
         }
         const float tractiveForceN = (std::abs(impl_->current_forward_input) * maxEngTorque * gearRatioAbs) /
             std::max(0.20f, impl_->wheel_radii[0]);
@@ -3160,6 +3445,21 @@ bool PhysicsWorld::stepFixed(float dt) {
                 wheels[wi]->SetRotationAngle(impl_->wheel_locked_angle_rad[wi]);
             }
         }
+        if (impl_->ice_entrapment >= 0.99f) {
+            // Hard-lock horizontal chassis motion and yaw for both wheeled and tracked vehicles
+            // when fully frozen in ice (100%); thawing above 0 C or scene reset releases it.
+            const JPH::Vec3 curLin = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+            bodyInterface.SetLinearVelocity(impl_->chassis_body_id, JPH::Vec3(0.0f, curLin.GetY(), 0.0f));
+            const JPH::Vec3 curAng = bodyInterface.GetAngularVelocity(impl_->chassis_body_id);
+            bodyInterface.SetAngularVelocity(impl_->chassis_body_id, JPH::Vec3(curAng.GetX(), 0.0f, curAng.GetZ()));
+            if (impl_->is_tracked && impl_->vehicle_constraint) {
+                if (auto* tv = static_cast<JPH::TrackedVehicleController*>(
+                        impl_->vehicle_constraint->GetController())) {
+                    tv->GetTracks()[0].mAngularVelocity = 0.0f;
+                    tv->GetTracks()[1].mAngularVelocity = 0.0f;
+                }
+            }
+        }
 
         if (brokeAnyIceThisStep || impl_->ice_entrapment > 0.01f || wasEntrapped ||
             anyWheelFrozen || wasAnyFrozen) {
@@ -3178,6 +3478,8 @@ bool PhysicsWorld::stepFixed(float dt) {
         bodyInterface.GetPositionAndRotation(impl_->chassis_body_id, rootPos, rootRot);
         rootRot = rootRot.Normalized();
         const JPH::Vec3 chassisVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+        const JPH::Vec3 chassisAngVel = bodyInterface.GetAngularVelocity(impl_->chassis_body_id);
+        const float yawRate = chassisAngVel.GetY();
         const float groundSpeed = std::hypot(chassisVel.GetX(), chassisVel.GetZ());
 
         const JPH::Vec3 fwdVec = rootRot * JPH::Vec3(0.0f, 0.0f, -1.0f);
@@ -3189,32 +3491,97 @@ bool PhysicsWorld::stepFixed(float dt) {
 
         const float signedFwdSpeed = chassisVel.GetX() * fwdX + chassisVel.GetZ() * fwdZ;
         const bool reverseMode = (signedFwdSpeed < -0.05f);
-        const float travelDirX = reverseMode ? -fwdX : fwdX;
-        const float travelDirZ = reverseMode ? -fwdZ : fwdZ;
+        const bool hasRearArticulated = impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid();
+        JPH::RVec3 rearPos = rootPos;
+        JPH::Quat rearRot = rootRot;
+        float rfX = fwdX;
+        float rfZ = fwdZ;
+        float plowSpeedMps = groundSpeed;
+        if (hasRearArticulated) {
+            bodyInterface.GetPositionAndRotation(impl_->rear_chassis_body_id, rearPos, rearRot);
+            rearRot = rearRot.Normalized();
+            const JPH::Vec3 rFwd = rearRot * JPH::Vec3(0.0f, 0.0f, -1.0f);
+            const float rfLen = std::hypot(rFwd.GetX(), rFwd.GetZ());
+            if (rfLen > 1.0e-4f) {
+                rfX = rFwd.GetX() / rfLen;
+                rfZ = rFwd.GetZ() / rfLen;
+            }
+            if (reverseMode) {
+                const JPH::Vec3 rearVel = bodyInterface.GetLinearVelocity(impl_->rear_chassis_body_id);
+                plowSpeedMps = std::hypot(rearVel.GetX(), rearVel.GetZ());
+            }
+        }
+
+        // On articulated vehicles (K-700), reversing plows with the actual articulated rear frame
+        // rather than projecting the front body backward (which swings >2 m sideways at ±35° steer).
+        const bool useRearBodyForPlow = hasRearArticulated && reverseMode;
+        const float travelDirX = reverseMode ? (useRearBodyForPlow ? -rfX : -fwdX) : fwdX;
+        const float travelDirZ = reverseMode ? (useRearBodyForPlow ? -rfZ : -fwdZ) : fwdZ;
+        const float activeRightX = useRearBodyForPlow ? -rfZ : rightX;
+        const float activeRightZ = useRearBodyForPlow ? rfX : rightZ;
 
         const auto& cfg = impl_->chassis_config;
         const float activeZLocal = reverseMode ? cfg.rear_bumper_z_offset_m : -cfg.front_bumper_z_offset_m;
         const float activeBumperBottom = reverseMode ? cfg.rear_bumper_bottom_y : cfg.front_bumper_bottom_y;
-        const float activeHalfWidth = (reverseMode && cfg.rear_bumper_half_width_m > 0.0f)
+        float activeHalfWidth = (reverseMode && cfg.rear_bumper_half_width_m > 0.0f)
             ? cfg.rear_bumper_half_width_m
             : cfg.bumper_half_width_m;
-        const JPH::RVec3 activeBumperWorld = rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, activeBumperBottom, activeZLocal));
+        if (useRearBodyForPlow && impl_->initial_vehicle_config.has_value()) {
+            // Keep K-700 reverse plow width aligned between rear tires (matching forward quality)
+            // instead of carving a 2.48 m+ wide flat-bottomed basin.
+            const float rearInnerTrackHalfW = std::max(
+                0.70f,
+                std::abs(impl_->initial_vehicle_config->wheels[2].attachment_position[0]) -
+                    impl_->initial_vehicle_config->wheels[2].width * 0.12f
+            );
+            activeHalfWidth = std::min(activeHalfWidth, std::max(cfg.bumper_half_width_m, rearInnerTrackHalfW));
+        }
+        const JPH::RVec3 activeBumperWorld = useRearBodyForPlow
+            ? (rearPos + JPH::RVec3(rearRot * JPH::Vec3(0.0f, activeBumperBottom, activeZLocal)))
+            : (rootPos + JPH::RVec3(rootRot * JPH::Vec3(0.0f, activeBumperBottom, activeZLocal)));
         const float bx = static_cast<float>(activeBumperWorld.GetX());
         const float bz = static_cast<float>(activeBumperWorld.GetZ());
 
         offroad::world::BumperPlowResult plowRes{};
+        offroad::world::BumperPlowResult pivotRes{};
+        const float hullHalfW = cfg.half_extents[0];
+        const float hullHalfL = cfg.half_extents[2];
+        const float pivotCornerSpeed = std::abs(yawRate) * std::hypot(hullHalfW, hullHalfL);
+        const bool isTrackedPivot = impl_->is_tracked && groundSpeed < 0.80f && std::abs(yawRate) > 0.15f;
         if (impl_->snow_system->depthMeters() > 0.004f) {
-            plowRes = impl_->snow_system->pushSnowBumper(
-                bx,
-                bz,
-                travelDirX,
-                travelDirZ,
-                activeHalfWidth,
-                activeBumperBottom,
-                groundSpeed,
-                reverseMode,
-                dt
-            );
+            if (isTrackedPivot) {
+                pivotRes = impl_->snow_system->sweepPivotHullSnow(
+                    static_cast<float>(rootPos.GetX()),
+                    static_cast<float>(rootPos.GetZ()),
+                    fwdX,
+                    fwdZ,
+                    hullHalfW,
+                    hullHalfL,
+                    cfg.underbody_clearance_m,
+                    chassisVel.GetX(),
+                    chassisVel.GetZ(),
+                    yawRate,
+                    dt
+                );
+                plowRes = pivotRes;
+            } else {
+                // For tracked vehicles (MT-LB: outer track edge ±1.425 m, hull ±1.430 m), clear slightly
+                // beyond the outer track/hull edge so side berms start cleanly outside the track strip.
+                const float bumperPlowHalfW = impl_->is_tracked
+                    ? std::max(activeHalfWidth, cfg.half_extents[0] + 0.22f)
+                    : activeHalfWidth;
+                plowRes = impl_->snow_system->pushSnowBumper(
+                    bx,
+                    bz,
+                    travelDirX,
+                    travelDirZ,
+                    bumperPlowHalfW,
+                    activeBumperBottom,
+                    plowSpeedMps,
+                    reverseMode,
+                    dt
+                );
+            }
         } else {
             impl_->snow_system->resetPlowState();
         }
@@ -3225,14 +3592,12 @@ bool PhysicsWorld::stepFixed(float dt) {
         // Flatten the trailing center snow ridge between left/right tire tracks down to underbody
         // clearance AFTER sampling centerSnow so belly high-centering physics remain intact.
         if (impl_->snow_system->depthMeters() > 0.004f && groundSpeed > 0.05f) {
-            if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
+            if (hasRearArticulated) {
+                // Keep flattened underbody strip strictly between the wheel track centers (never wider than tires).
                 const float bellyHalfW = std::max(
-                    0.85f,
-                    std::max(
-                        std::abs(impl_->initial_vehicle_config->wheels[0].attachment_position[0]) -
-                            impl_->initial_vehicle_config->wheels[0].width * 0.12f,
-                        cfg.rear_bumper_half_width_m * 0.92f
-                    )
+                    0.75f,
+                    std::abs(impl_->initial_vehicle_config->wheels[0].attachment_position[0]) -
+                        impl_->initial_vehicle_config->wheels[0].width * 0.18f
                 );
                 // Use live wheel-ground clearance capped safely at underbody_clearance_m so the
                 // flattened center strip always sits visibly beneath the axles, frame, and hitch.
@@ -3253,19 +3618,11 @@ bool PhysicsWorld::stepFixed(float dt) {
                     static_cast<float>(rootPos.GetZ()),
                     fwdX,
                     fwdZ,
-                    bellyHalfW + 0.12f,
-                    1.20f,
+                    bellyHalfW,
+                    1.05f,
                     frontClearance
                 );
-                JPH::RVec3 rPos = JPH::RVec3::sZero();
-                JPH::Quat rRot = JPH::Quat::sIdentity();
-                bodyInterface.GetPositionAndRotation(impl_->rear_chassis_body_id, rPos, rRot);
-                rRot = rRot.Normalized();
-                const JPH::Vec3 rFwd = rRot * JPH::Vec3(0.0f, 0.0f, -1.0f);
-                const float rfLen = std::hypot(rFwd.GetX(), rFwd.GetZ());
-                const float rfX = (rfLen > 1.0e-4f) ? (rFwd.GetX() / rfLen) : fwdX;
-                const float rfZ = (rfLen > 1.0e-4f) ? (rFwd.GetZ() / rfLen) : fwdZ;
-                const JPH::RVec3 rCenter = rPos + JPH::RVec3(rRot * JPH::Vec3(0.0f, 0.0f, 1.55f));
+                const JPH::RVec3 rCenter = rearPos + JPH::RVec3(rearRot * JPH::Vec3(0.0f, 0.0f, 1.55f));
                 impl_->snow_system->flattenUnderbodySnow(
                     static_cast<float>(rCenter.GetX()),
                     static_cast<float>(rCenter.GetZ()),
@@ -3274,6 +3631,21 @@ bool PhysicsWorld::stepFixed(float dt) {
                     bellyHalfW,
                     1.75f,
                     frontClearance
+                );
+            } else if (impl_->is_tracked) {
+                // Flat-bottomed full-hull trench spanning past both outer track edges (±1.425 m)
+                // so track marks sit flat on the cleared bottom rather than perched on side ridges.
+                const float trackedBellyHalfW = std::max(1.58f, cfg.half_extents[0] + 0.15f);
+                const float trackedBellyHalfL = cfg.half_extents[2] * 0.92f;
+                impl_->snow_system->flattenUnderbodySnow(
+                    static_cast<float>(rootPos.GetX()),
+                    static_cast<float>(rootPos.GetZ()),
+                    fwdX,
+                    fwdZ,
+                    trackedBellyHalfW,
+                    trackedBellyHalfL,
+                    cfg.underbody_clearance_m,
+                    true
                 );
             } else {
                 const float bellyHalfW = std::max(0.55f, cfg.bumper_half_width_m * 0.85f);
@@ -3335,34 +3707,65 @@ bool PhysicsWorld::stepFixed(float dt) {
         impl_->snow_bumper_pile_m3 = plowRes.pile_volume_m3;
         impl_->snow_bumper_cutting_m = plowRes.cutting_depth_m;
         impl_->snow_underbody_stuck = stuckNow;
-        impl_->snow_spray_speed_mps = groundSpeed;
+        impl_->snow_spray_speed_mps = isTrackedPivot
+            ? std::max(groundSpeed, pivotCornerSpeed * 0.65f)
+            : groundSpeed;
 
         const float hw = activeHalfWidth;
         const float bumperY = static_cast<float>(activeBumperWorld.GetY()) + 0.10f;
-        impl_->snow_corner_left_world = {bx - rightX * hw, bumperY, bz - rightZ * hw};
-        impl_->snow_corner_right_world = {bx + rightX * hw, bumperY, bz + rightZ * hw};
-        impl_->snow_spray_dir_left_xz = {-rightX * 0.92f + travelDirX * 0.38f, 0.0f, -rightZ * 0.92f + travelDirZ * 0.38f};
-        impl_->snow_spray_dir_right_xz = {rightX * 0.92f + travelDirX * 0.38f, 0.0f, rightZ * 0.92f + travelDirZ * 0.38f};
+        impl_->snow_corner_left_world = {bx - activeRightX * hw, bumperY, bz - activeRightZ * hw};
+        impl_->snow_corner_right_world = {bx + activeRightX * hw, bumperY, bz + activeRightZ * hw};
+        impl_->snow_spray_dir_left_xz = {-activeRightX * 0.92f + travelDirX * 0.38f, 0.0f, -activeRightZ * 0.92f + travelDirZ * 0.38f};
+        impl_->snow_spray_dir_right_xz = {activeRightX * 0.92f + travelDirX * 0.38f, 0.0f, activeRightZ * 0.92f + travelDirZ * 0.38f};
 
         // Horizontal belly + bumper plow drag strictly when moving (zero forces when stationary < 0.05 m/s)
         if (groundSpeed >= 0.05f && !centerSnow.on_open_water && impl_->snow_system->depthMeters() > 0.004f) {
             const float speedRamp = std::clamp((groundSpeed - 0.05f) / 0.14f, 0.0f, 1.0f);
             const float dragMassScale = std::sqrt(massRatio);
             const float bellyDragN = std::clamp(scaledBellyExcess / 0.18f, 0.0f, 8.0f) * 3600.0f * dragMassScale;
-            const auto leadingSnow = impl_->snow_system->sampleAt(
-                bx + travelDirX * 0.35f,
-                bz + travelDirZ * 0.35f,
-                impl_->ice_system
-            );
+            const float leadingProbeX = bx + travelDirX * 0.35f;
+            const float leadingProbeZ = bz + travelDirZ * 0.35f;
+            float leadingDepthM = 0.0f;
+            bool leadingOpenWater = false;
+            if (impl_->is_tracked) {
+                float depthSum = 0.0f;
+                for (float latFrac : {-0.75f, 0.0f, 0.75f}) {
+                    const auto s = impl_->snow_system->sampleAt(
+                        leadingProbeX + rightX * (hw * latFrac),
+                        leadingProbeZ + rightZ * (hw * latFrac),
+                        impl_->ice_system
+                    );
+                    if (s.on_open_water) {
+                        leadingOpenWater = true;
+                    } else {
+                        depthSum += s.effective_depth_m;
+                    }
+                }
+                leadingDepthM = depthSum / 3.0f;
+            } else {
+                const auto leadingSnow = impl_->snow_system->sampleAt(
+                    leadingProbeX,
+                    leadingProbeZ,
+                    impl_->ice_system
+                );
+                leadingOpenWater = leadingSnow.on_open_water;
+                leadingDepthM = leadingSnow.effective_depth_m;
+            }
             // Use actual remaining snow height at the active leading edge (direction-independent):
             // full drag when entering untouched deep snow, near zero inside any cleared track.
-            const float snowWallAboveBumperM = leadingSnow.on_open_water
+            const float snowWallAboveBumperM = leadingOpenWater
                 ? 0.0f
-                : std::max(0.0f, leadingSnow.effective_depth_m - activeBumperBottom);
+                : std::max(0.0f, leadingDepthM - activeBumperBottom);
             const float plowWallScale = 1.0f + snowWallAboveBumperM * 1.40f;
-            const float plowDragN = (
+            const float rawPlowDragN = (
                 plowRes.cutting_depth_m * (3400.0f + 3600.0f * snowWet) +
                 plowRes.pile_volume_m3 * (4200.0f + 3800.0f * snowWet)) * dragMassScale * plowWallScale;
+            float plowDragN = rawPlowDragN;
+            if (impl_->is_tracked) {
+                const float smoothAlpha = 1.0f - std::exp(-dt / 0.25f);
+                impl_->tracked_plow_drag_smooth_n += (rawPlowDragN - impl_->tracked_plow_drag_smooth_n) * smoothAlpha;
+                plowDragN = impl_->tracked_plow_drag_smooth_n;
+            }
             const float rawDragN = (bellyDragN + plowDragN) * speedRamp;
             if (rawDragN > 1.0f) {
                 const float maxStepForceN = (0.65f * impl_->chassis_mass_kg * groundSpeed) / dt;
@@ -3383,8 +3786,11 @@ bool PhysicsWorld::stepFixed(float dt) {
                     JPH::EActivation::DontActivate
                 );
             }
+        } else if (impl_->is_tracked) {
+            impl_->tracked_plow_drag_smooth_n = 0.0f;
         }
     } else {
+        impl_->tracked_plow_drag_smooth_n = 0.0f;
         impl_->wheel_belly_unload.fill(0.0f);
         impl_->snow_actively_plowing = false;
         impl_->snow_reverse_plowing = false;
@@ -3496,7 +3902,7 @@ bool PhysicsWorld::stepFixed(float dt) {
         impl_->temp_allocator.get(),
         impl_->job_system.get()
     );
-    if (impl_->vehicle_constraint && !impl_->chassis_body_id.IsInvalid()) {
+    if (!impl_->is_tracked && impl_->vehicle_constraint && !impl_->chassis_body_id.IsInvalid()) {
         const std::size_t wheelTotal = impl_->totalWheelCount();
         const float substepDt = dt / static_cast<float>(cCollisionSteps);
         float totalDriveN = 0.0f;
@@ -3819,7 +4225,32 @@ bool PhysicsWorld::stepFixed(float dt) {
                     : 0.0f;
             }
         }
-        if (!impl_->low_range_enabled && impl_->current_forward_input > 0.25f &&
+        if (impl_->is_tracked) {
+            if (const auto* tv = static_cast<const JPH::TrackedVehicleController*>(
+                    impl_->vehicle_constraint->GetController())) {
+                const auto& tracks = tv->GetTracks();
+                for (int s = 0; s < 2; ++s) {
+                    const float linVel = tracks[s].mAngularVelocity * impl_->track_wheel_radius_m;
+                    impl_->track_linear_vel_mps[s] = std::isfinite(linVel) ? linVel : 0.0f;
+                    impl_->track_scroll_dist_m[s] += impl_->track_linear_vel_mps[s] * dt;
+                }
+            }
+            const auto& tvWheels = impl_->vehicle_constraint->GetWheels();
+            constexpr int kCollisionSteps = 2;
+            const float substepDt = dt / static_cast<float>(kCollisionSteps);
+            for (std::size_t wi = 0; wi < 12 && wi < tvWheels.size(); ++wi) {
+                const JPH::Wheel* w = tvWheels[wi];
+                impl_->track_wheel_lengths[wi] = w->GetSuspensionLength();
+                impl_->track_wheel_forces[wi] = w->HasContact()
+                    ? (w->GetSuspensionLambda() / substepDt)
+                    : 0.0f;
+            }
+            for (std::size_t ci = 0; ci < 4; ++ci) {
+                const std::size_t wi = Impl::kTrackCornerIndices[ci];
+                impl_->last_wheel_forces[ci] = impl_->track_wheel_forces[wi];
+            }
+        }
+        if (!impl_->is_tracked && !impl_->low_range_enabled && impl_->current_forward_input > 0.25f &&
             !impl_->chassis_body_id.IsInvalid()) {
             const JPH::Vec3 curVel = impl_->physics_system->GetBodyInterface().GetLinearVelocity(impl_->chassis_body_id);
             const float curGroundSpeed = std::hypot(curVel.GetX(), curVel.GetZ());
@@ -3840,7 +4271,92 @@ bool PhysicsWorld::stepFixed(float dt) {
     }
 
     if (impl_->tire_track_system) {
+        // Always run the original TireTrackSystem::update() path for all vehicles so MT-LB
+        // keeps identical crisp straight-line transverse grouser marks.
         impl_->tire_track_system->update(wheelContactSamples());
+
+        // Only fill interior track stations (1..7) when MT-LB is genuinely pivoting in place.
+        if (impl_->is_tracked && impl_->vehicle_constraint && impl_->vehicle_constraint->GetWheels().size() >= 12) {
+            const auto& tvWheels = impl_->vehicle_constraint->GetWheels();
+            const std::uint8_t profId = impl_->initial_vehicle_config.has_value()
+                ? impl_->initial_vehicle_config->tread_profile_id
+                : 2u;
+            const float trackWidthM = std::max(0.18f, impl_->track_width_m);
+            const JPH::BodyInterface& bi = impl_->physics_system->GetBodyInterface();
+            const JPH::Vec3 cVel = bi.GetLinearVelocity(impl_->chassis_body_id);
+            const float chassisHorizSpeed = std::hypot(cVel.GetX(), cVel.GetZ());
+            const float absYawRate = std::abs(bi.GetAngularVelocity(impl_->chassis_body_id).GetY());
+            const bool oppositeTracks = (impl_->track_ratio[0] * impl_->track_ratio[1]) < -0.1f;
+            const bool allowPivotFill = oppositeTracks || (absYawRate > 0.18f && chassisHorizSpeed < 1.2f);
+
+            for (std::size_t side = 0; side < 2; ++side) {
+                const JPH::Wheel* wFront = tvWheels[side * 6];
+                const JPH::Wheel* wRear = tvWheels[side * 6 + 5];
+                if (!wFront->HasContact() || !wRear->HasContact()) {
+                    for (std::size_t st = 0; st < Impl::kTrackedStripSamplesPerSide; ++st) {
+                        impl_->tracked_strip_has_anchor[side * Impl::kTrackedStripSamplesPerSide + st] = false;
+                    }
+                    continue;
+                }
+                const JPH::RVec3 pFront = wFront->GetContactPosition();
+                const JPH::RVec3 pRear = wRear->GetContactPosition();
+                const JPH::Vec3 cn = wFront->GetContactNormal();
+                const JPH::Vec3 clat = wFront->GetContactLateral().NormalizedOr(JPH::Vec3(1.0f, 0.0f, 0.0f));
+                float loadSum = 0.0f;
+                for (std::size_t k = 0; k < 6; ++k) {
+                    if (tvWheels[side * 6 + k]->HasContact()) {
+                        loadSum += impl_->track_wheel_forces[side * 6 + k];
+                    }
+                }
+                const float baseComp = std::clamp(0.55f + 0.35f * ((loadSum / 6.0f) / 10000.0f), 0.55f, 0.95f);
+
+                for (std::size_t st = 1; st + 1 < Impl::kTrackedStripSamplesPerSide; ++st) {
+                    const std::size_t slot = side * Impl::kTrackedStripSamplesPerSide + st;
+                    const float frac = static_cast<float>(st) / static_cast<float>(Impl::kTrackedStripSamplesPerSide - 1);
+                    const JPH::RVec3 curP = pFront + (pRear - pFront) * frac;
+                    const std::array<float, 3> curPos{
+                        static_cast<float>(curP.GetX()),
+                        static_cast<float>(curP.GetY()),
+                        static_cast<float>(curP.GetZ())
+                    };
+                    const std::array<float, 3> curLat{clat.GetX(), clat.GetY(), clat.GetZ()};
+                    if (!impl_->tracked_strip_has_anchor[slot] || !allowPivotFill) {
+                        impl_->tracked_strip_has_anchor[slot] = true;
+                        impl_->tracked_strip_anchor_pos[slot] = curPos;
+                        impl_->tracked_strip_anchor_lat[slot] = curLat;
+                        continue;
+                    }
+                    const auto& ancPos = impl_->tracked_strip_anchor_pos[slot];
+                    const float dx = curPos[0] - ancPos[0];
+                    const float dy = curPos[1] - ancPos[1];
+                    const float dz = curPos[2] - ancPos[2];
+                    if (std::sqrt(dx * dx + dy * dy + dz * dz) < 0.08f) {
+                        continue;
+                    }
+
+                    offroad::world::TireTrackSegment seg{};
+                    seg.start_pos = ancPos;
+                    seg.end_pos = curPos;
+                    seg.start_lateral = impl_->tracked_strip_anchor_lat[slot];
+                    seg.end_lateral = curLat;
+                    seg.contact_normal = {cn.GetX(), cn.GetY(), cn.GetZ()};
+                    seg.width_m = trackWidthM * 1.08f;
+                    seg.base_wheel_width_m = trackWidthM;
+                    seg.compaction_intensity = baseComp;
+                    seg.slip_intensity = 0.45f;
+                    seg.wheel_index = static_cast<std::uint8_t>(side * 2);
+                    seg.tread_profile_id = profId;
+                    const float sandF = offroad::world::getSandFactor(
+                        0.5f * (seg.start_pos[0] + seg.end_pos[0]),
+                        0.5f * (seg.start_pos[2] + seg.end_pos[2])
+                    );
+                    impl_->tire_track_system->stampDirectSegment(seg, sandF);
+
+                    impl_->tracked_strip_anchor_pos[slot] = curPos;
+                    impl_->tracked_strip_anchor_lat[slot] = curLat;
+                }
+            }
+        }
     }
 
     return true;
@@ -3996,6 +4512,9 @@ void PhysicsWorld::setLowRange(bool enabled) noexcept {
         return;
     }
     impl_->low_range_enabled = enabled;
+    if (impl_->is_tracked) {
+        return;
+    }
     if (impl_->vehicle_constraint) {
         const float baseMaxTorque = impl_->initial_vehicle_config.has_value()
             ? impl_->initial_vehicle_config->engine_max_torque_nm
@@ -4077,6 +4596,10 @@ void PhysicsWorld::setFourWheelDrive(bool enabled) noexcept {
     if (!impl_) {
         return;
     }
+    if (impl_->is_tracked) {
+        impl_->four_wheel_drive_enabled = true;
+        return;
+    }
     impl_->four_wheel_drive_enabled = enabled;
     if (impl_->is_articulated) {
         const float baseMaxTorque = impl_->initial_vehicle_config.has_value()
@@ -4099,7 +4622,7 @@ void PhysicsWorld::setFourWheelDrive(bool enabled) noexcept {
 }
 
 void PhysicsWorld::toggleFourWheelDrive() noexcept {
-    if (!impl_) {
+    if (!impl_ || impl_->is_tracked) {
         return;
     }
     setFourWheelDrive(!impl_->four_wheel_drive_enabled);
@@ -4111,6 +4634,10 @@ bool PhysicsWorld::isFourWheelDrive() const noexcept {
 
 void PhysicsWorld::setDiffLocks(bool enabled) noexcept {
     if (!impl_) {
+        return;
+    }
+    if (impl_->is_tracked) {
+        impl_->diff_locks_enabled = true;
         return;
     }
     impl_->diff_locks_enabled = enabled;
@@ -4135,7 +4662,7 @@ void PhysicsWorld::setDiffLocks(bool enabled) noexcept {
 }
 
 void PhysicsWorld::toggleDiffLocks() noexcept {
-    if (!impl_) {
+    if (!impl_ || impl_->is_tracked) {
         return;
     }
     setDiffLocks(!impl_->diff_locks_enabled);
@@ -4159,7 +4686,7 @@ DrivetrainState PhysicsWorld::drivetrainState() const noexcept {
     state.center_limited_slip_ratio = impl_->four_wheel_drive_enabled ? kLockedSlip : kOpenSlip;
     state.front_limited_slip_ratio = impl_->diff_locks_enabled ? kLockedSlip : kOpenSlip;
     state.rear_limited_slip_ratio = impl_->diff_locks_enabled ? kLockedSlip : kOpenSlip;
-    if (impl_->vehicle_constraint) {
+    if (!impl_->is_tracked && impl_->vehicle_constraint) {
         if (const auto* controller = static_cast<const JPH::WheeledVehicleController*>(
                 impl_->vehicle_constraint->GetController())) {
             state.center_limited_slip_ratio = controller->GetDifferentialLimitedSlipRatio();
@@ -4215,6 +4742,9 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     impl_->snow_bumper_pile_m3 = 0.0f;
     impl_->snow_bumper_cutting_m = 0.0f;
     impl_->snow_spray_speed_mps = 0.0f;
+    impl_->track_low_gear_hold = false;
+    impl_->tracked_plow_drag_smooth_n = 0.0f;
+    impl_->tracked_strip_has_anchor.fill(false);
     if (impl_->snow_system) {
         impl_->snow_system->resetPlowState();
     }
@@ -4666,7 +5196,7 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
     for (std::size_t i = 0; i < 4; ++i) {
         const JPH::Wheel* w = impl_->getWheelPtr(i);
         if (!w) return out;
-        const auto* wv = static_cast<const JPH::WheelWV*>(w);
+        const auto* wv = impl_->is_tracked ? nullptr : static_cast<const JPH::WheelWV*>(w);
         const JPH::WheelSettings* ws = w->GetSettings();
         const float len = w->GetSuspensionLength();
         const float maxLen = ws->mSuspensionMaxLength;
@@ -4684,8 +5214,8 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         wt.spring_force_n = impl_->last_wheel_forces[i];
         wt.steer_angle_deg = JPH::RadiansToDegrees(w->GetSteerAngle());
         wt.angular_velocity_rad_s = w->GetAngularVelocity();
-        wt.longitudinal_slip = wv->mLongitudinalSlip;
-        wt.lateral_slip_deg = JPH::RadiansToDegrees(wv->mLateralSlip);
+        wt.longitudinal_slip = wv ? wv->mLongitudinalSlip : 0.0f;
+        wt.lateral_slip_deg = wv ? JPH::RadiansToDegrees(wv->mLateralSlip) : 0.0f;
         wt.sand_factor = impl_->wheel_sand_factor[i];
         wt.snow_depth_m = impl_->wheel_snow_depth_m[i];
         wt.wheel_sinkage_m = impl_->wheel_sinkage_m[i];
@@ -4726,7 +5256,31 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
     out.throttle_input = std::abs(impl_->current_forward_input);
     out.brake_input = impl_->current_brake_input;
     out.hand_brake_input = impl_->current_hand_brake_input;
-    if (const auto* controller = static_cast<const JPH::WheeledVehicleController*>(
+    if (impl_->is_tracked) {
+        if (const auto* tv = static_cast<const JPH::TrackedVehicleController*>(
+                impl_->vehicle_constraint->GetController())) {
+            out.current_gear = tv->GetTransmission().GetCurrentGear();
+            out.engine_rpm = tv->GetEngine().GetCurrentRPM();
+        }
+        out.is_tracked = true;
+        out.track_wheel_count = 12;
+        out.track_linear_vel_mps = impl_->track_linear_vel_mps;
+        out.track_scroll_dist_m = impl_->track_scroll_dist_m;
+        out.track_ratio = impl_->track_ratio;
+        const auto& tvWheels = impl_->vehicle_constraint->GetWheels();
+        for (std::size_t wi = 0; wi < 12 && wi < tvWheels.size(); ++wi) {
+            const JPH::Wheel* w = tvWheels[wi];
+            const JPH::WheelSettings* ws = w->GetSettings();
+            const float len = w->GetSuspensionLength();
+            const float travel = ws->mSuspensionMaxLength - ws->mSuspensionMinLength;
+            out.track_wheel_length_m[wi] = len;
+            out.track_wheel_compression[wi] = (travel > 1e-6f)
+                ? std::clamp((ws->mSuspensionMaxLength - len) / travel, 0.0f, 1.0f)
+                : 0.0f;
+            out.track_wheel_force_n[wi] = impl_->track_wheel_forces[wi];
+            out.track_wheel_contact[wi] = w->HasContact();
+        }
+    } else if (const auto* controller = static_cast<const JPH::WheeledVehicleController*>(
             impl_->vehicle_constraint->GetController())) {
         out.current_gear = controller->GetTransmission().GetCurrentGear();
         out.engine_rpm = controller->GetEngine().GetCurrentRPM();
@@ -4995,7 +5549,7 @@ void PhysicsWorld::setLagoonIceSystem(offroad::world::LagoonIceSystem* iceSystem
         for (std::size_t i = 0; i < 5; ++i) {
             const JPH::Vec3 halfExtents = (i < 4)
                 ? JPH::Vec3(0.55f, 0.05f, 0.55f)
-                : JPH::Vec3(0.90f, 0.05f, 1.80f);
+                : JPH::Vec3(1.60f, 0.05f, 2.40f);
             auto* box = new JPH::BoxShapeSettings(halfExtents);
             JPH::BodyCreationSettings bs(
                 box,
@@ -5070,7 +5624,7 @@ std::array<offroad::world::WheelContactSample, 4> PhysicsWorld::wheelContactSamp
 
     for (std::size_t i = 0; i < 4; ++i) {
         const JPH::Wheel* w = impl_->getWheelPtr(i);
-        const auto* wv = static_cast<const JPH::WheelWV*>(w);
+        const auto* wv = impl_->is_tracked ? nullptr : static_cast<const JPH::WheelWV*>(w);
         offroad::world::WheelContactSample& s = samples[i];
         s.wheel_width_m = impl_->initial_vehicle_config.has_value()
             ? impl_->initial_vehicle_config->wheels[i].width
@@ -5079,8 +5633,8 @@ std::array<offroad::world::WheelContactSample, 4> PhysicsWorld::wheelContactSamp
             ? impl_->initial_vehicle_config->tread_profile_id
             : 0u;
         s.normal_load_n = impl_->last_wheel_forces[i];
-        s.longitudinal_slip = wv->mLongitudinalSlip;
-        s.lateral_slip_deg = JPH::RadiansToDegrees(wv->mLateralSlip);
+        s.longitudinal_slip = wv ? wv->mLongitudinalSlip : 0.0f;
+        s.lateral_slip_deg = wv ? JPH::RadiansToDegrees(wv->mLateralSlip) : 0.0f;
         s.angular_velocity_rad_s = w->GetAngularVelocity();
         s.wheel_radius_m = impl_->wheel_radii[i];
         s.brake_active = brakeActive;

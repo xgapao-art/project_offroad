@@ -340,6 +340,16 @@ void TireTrackSystem::update(const std::array<WheelContactSample, kWheelCount>& 
     }
 }
 
+void TireTrackSystem::stampDirectSegment(const TireTrackSegment& segment, float sandFactor) {
+    pending_segments_.push_back(segment);
+    ++total_segments_generated_;
+    const float baseDepth = (0.045f + 0.085f * segment.compaction_intensity) * (1.0f + 0.45f * std::clamp(sandFactor, 0.0f, 1.0f));
+    const float targetDepthM = std::clamp(baseDepth, 0.0f, kRutGridMaxDepthM);
+    if (targetDepthM > 0.005f) {
+        stampRutSegment(segment.start_pos, segment.end_pos, segment.width_m, targetDepthM);
+    }
+}
+
 void TireTrackSystem::reset() {
     for (auto& state : wheel_states_) {
         state = WheelTrackState{};

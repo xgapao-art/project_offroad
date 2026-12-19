@@ -74,8 +74,74 @@ VehicleSpec kirovetsK700Spec() noexcept {
     return spec;
 }
 
+VehicleSpec mtLbSpec() noexcept {
+    VehicleSpec spec{};
+    spec.kind = VehicleKind::MtLb;
+    spec.id = "mtlb";
+    spec.display_name = "MT-LB";
+    spec.asset_relative_path = "assets/vehicles/mt_lb.glb";
+
+    spec.mass_kg = 11900.0f;
+    spec.chassis_half_extents = {1.430f, 0.730f, 3.225f};
+    spec.chassis_center_offset_y = 1.130f;
+    spec.com_offset_y = 0.850f;
+    spec.underbody_clearance_m = 0.400f;
+    spec.front_bumper_bottom_y = 0.400f;
+    spec.rear_bumper_bottom_y = 0.400f;
+    spec.front_bumper_half_width_m = 1.430f;
+    spec.rear_bumper_half_width_m = 1.430f;
+    spec.front_bumper_z_offset_m = 3.225f;
+    spec.rear_bumper_z_offset_m = 3.225f;
+
+    spec.snow_footprint_half_x_m = 1.430f;
+    spec.snow_footprint_half_z_m = 3.225f;
+
+    spec.wheel_radius_m = 0.285f;
+    spec.wheel_width_m = 0.350f;
+    spec.suspension_min_length_m = 0.12f;
+    spec.suspension_max_length_m = 0.48f;
+    spec.suspension_equilibrium_sag_m = 0.30f;
+    spec.spring_frequency_hz = 0.85f;
+    spec.spring_damping_ratio = 0.95f;
+    spec.max_steer_angle_deg = 0.0f;
+    spec.max_brake_torque_nm = 12000.0f;
+    spec.max_hand_brake_torque_nm = 18000.0f;
+    spec.wheel_inertia = 10.0f;
+    spec.front_anti_roll_bar_stiffness_nm = 0.0f;
+    spec.rear_anti_roll_bar_stiffness_nm = 0.0f;
+
+    // YaMZ-238V V8 diesel (~240 hp): 885 Nm peak, idle 650 RPM, max 2100 RPM
+    spec.engine_max_torque_nm = 885.0f;
+    spec.engine_min_rpm = 650.0f;
+    spec.engine_max_rpm = 2100.0f;
+    spec.shift_up_rpm = 1800.0f;
+    spec.shift_down_rpm = 950.0f;
+    spec.base_first_gear_ratio = 5.20f;
+    spec.base_reverse_gear_ratio = -5.40f;
+    spec.final_drive_ratio = 1.0f;
+    spec.forward_gear_ratios = {5.20f, 3.10f, 2.00f, 1.35f, 0.95f};
+
+    spec.exhaust_local_pos = {0.85f, 1.35f, 0.20f};
+    spec.exhaust_local_dir = {0.5f, 0.8f, 0.3f};
+
+    spec.camera_follow_distance = 11.5f;
+    spec.camera_follow_height = 3.8f;
+    spec.camera_target_height_offset = 1.25f;
+
+    spec.is_tracked = true;
+    spec.track_gauge_half_x_m = 1.25f;
+    spec.track_width_m = 0.35f;
+    spec.track_contact_length_m = 3.70f;
+    spec.track_uv_repeats_per_m = 2.29545f;
+    spec.track_sprocket_radius_m = 0.275f;
+    spec.track_idler_radius_m = 0.255f;
+    return spec;
+}
+
 VehicleSpec vehicleSpecForKind(VehicleKind kind) noexcept {
     switch (kind) {
+    case VehicleKind::MtLb:
+        return mtLbSpec();
     case VehicleKind::KirovetsK700:
         return kirovetsK700Spec();
     case VehicleKind::Defender90:
@@ -95,6 +161,9 @@ std::optional<VehicleKind> parseVehicleKind(std::string_view text) noexcept {
     }
     if (lower == "k700" || lower == "kirovets" || lower == "kirovets_k700" || lower == "k-700") {
         return VehicleKind::KirovetsK700;
+    }
+    if (lower == "mtlb" || lower == "mt-lb" || lower == "mt_lb") {
+        return VehicleKind::MtLb;
     }
     return std::nullopt;
 }
@@ -137,6 +206,67 @@ offroad::physics::VehicleSuspensionConfig buildVehicleSuspensionConfig(
     cfg.max_articulation_steer_deg = spec.max_articulation_steer_deg;
     cfg.max_articulation_roll_deg = spec.max_articulation_roll_deg;
     cfg.hinge_y_m = spec.hinge_y_m;
+    cfg.is_tracked = spec.is_tracked;
+    cfg.track_gauge_half_x_m = spec.track_gauge_half_x_m;
+    cfg.track_width_m = spec.track_width_m;
+    cfg.track_contact_length_m = spec.track_contact_length_m;
+    cfg.track_uv_repeats_per_m = spec.track_uv_repeats_per_m;
+    cfg.track_sprocket_radius_m = spec.track_sprocket_radius_m;
+    cfg.track_idler_radius_m = spec.track_idler_radius_m;
+    cfg.track_wheel_equilibrium_sag_m = spec.suspension_equilibrium_sag_m;
+
+    if (spec.is_tracked) {
+        // Populate 4 representative corner wheel configs (L0, R0, L5, R5) + all 12 road wheel attachments
+        static constexpr std::array<const char*, 4> kCornerNames{
+            "Wheel_L0", "Wheel_R0", "Wheel_L5", "Wheel_R5"
+        };
+        for (std::size_t w = 0; w < 4; ++w) {
+            auto& wc = cfg.wheels[w];
+            wc.radius = spec.wheel_radius_m;
+            wc.width = spec.wheel_width_m;
+            wc.suspension_min_length = spec.suspension_min_length_m;
+            wc.suspension_max_length = spec.suspension_max_length_m;
+            wc.spring_frequency_hz = spec.spring_frequency_hz;
+            wc.spring_damping_ratio = spec.spring_damping_ratio;
+            wc.max_steer_angle_deg = 0.0f;
+            wc.max_brake_torque_nm = spec.max_brake_torque_nm;
+            wc.max_hand_brake_torque_nm = spec.max_hand_brake_torque_nm;
+            for (const auto& node : asset.nodes) {
+                if (node.name == kCornerNames[w]) {
+                    const auto localMat = offroad::assets::toLocalMatrix(node.transform);
+                    wc.attachment_position = {
+                        localMat[12],
+                        localMat[13] + spec.suspension_equilibrium_sag_m,
+                        localMat[14]
+                    };
+                    break;
+                }
+            }
+        }
+        static constexpr std::array<const char*, 12> kTrackWheelNames{
+            "Wheel_L0", "Wheel_L1", "Wheel_L2", "Wheel_L3", "Wheel_L4", "Wheel_L5",
+            "Wheel_R0", "Wheel_R1", "Wheel_R2", "Wheel_R3", "Wheel_R4", "Wheel_R5"
+        };
+        for (std::size_t w = 0; w < 12; ++w) {
+            cfg.track_wheel_positions[w] = {
+                (w < 6) ? -spec.track_gauge_half_x_m : spec.track_gauge_half_x_m,
+                0.317f + spec.suspension_equilibrium_sag_m,
+                -1.85f + static_cast<float>(w % 6) * 0.74f
+            };
+            for (const auto& node : asset.nodes) {
+                if (node.name == kTrackWheelNames[w]) {
+                    const auto localMat = offroad::assets::toLocalMatrix(node.transform);
+                    cfg.track_wheel_positions[w] = {
+                        localMat[12],
+                        localMat[13] + spec.suspension_equilibrium_sag_m,
+                        localMat[14]
+                    };
+                    break;
+                }
+            }
+        }
+        return cfg;
+    }
 
     static constexpr std::array<const char*, 4> kWheelNames{
         "Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"

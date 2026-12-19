@@ -68,7 +68,8 @@ std::array<float, 2> normalizeXZOr(
 
 std::optional<TrackMaskFormatSelection> selectTrackMaskFormat(
     VkPhysicalDevice physicalDevice,
-    std::string& capabilityReport
+    std::string& capabilityReport,
+    bool preferRgba8 = false
 ) noexcept {
     capabilityReport.clear();
     if (physicalDevice == VK_NULL_HANDLE) {
@@ -76,12 +77,19 @@ std::optional<TrackMaskFormatSelection> selectTrackMaskFormat(
         return std::nullopt;
     }
 
-    static constexpr std::array<VkFormat, 4> kCandidates = {
+    static constexpr std::array<VkFormat, 4> kDefaultCandidates = {
         VK_FORMAT_R8G8_UNORM,
         VK_FORMAT_R8G8B8A8_UNORM,
         VK_FORMAT_R16G16_UNORM,
         VK_FORMAT_R16G16_SFLOAT
     };
+    static constexpr std::array<VkFormat, 4> kRgba8Candidates = {
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_R8G8_UNORM,
+        VK_FORMAT_R16G16_UNORM,
+        VK_FORMAT_R16G16_SFLOAT
+    };
+    const auto& kCandidates = preferRgba8 ? kRgba8Candidates : kDefaultCandidates;
 
     constexpr VkFormatFeatureFlags kRequired =
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
@@ -153,26 +161,28 @@ void appendTrackMaskQuadVertices(
     const float halfWidth = std::max(0.025f, segment.width_m * 0.5f);
     const float comp = std::clamp(segment.compaction_intensity, 0.0f, 1.0f);
     const float slip = std::clamp(segment.slip_intensity, 0.0f, 1.0f);
+    const float encDirX = std::clamp(dir[0] * 0.5f + 0.5f, 0.0f, 1.0f);
+    const float encDirZ = std::clamp(dir[1] * 0.5f + 0.5f, 0.0f, 1.0f);
 
     const TrackMaskVertex sL{
         startX - latStart[0] * halfWidth,
         startZ - latStart[1] * halfWidth,
-        comp, slip, -1.0f, 0.0f
+        comp, slip, -1.0f, 0.0f, encDirX, encDirZ
     };
     const TrackMaskVertex sR{
         startX + latStart[0] * halfWidth,
         startZ + latStart[1] * halfWidth,
-        comp, slip, 1.0f, 0.0f
+        comp, slip, 1.0f, 0.0f, encDirX, encDirZ
     };
     const TrackMaskVertex eL{
         endX - latEnd[0] * halfWidth,
         endZ - latEnd[1] * halfWidth,
-        comp, slip, -1.0f, 1.0f
+        comp, slip, -1.0f, 1.0f, encDirX, encDirZ
     };
     const TrackMaskVertex eR{
         endX + latEnd[0] * halfWidth,
         endZ + latEnd[1] * halfWidth,
-        comp, slip, 1.0f, 1.0f
+        comp, slip, 1.0f, 1.0f, encDirX, encDirZ
     };
 
     outVertices.push_back(sL);
@@ -217,7 +227,7 @@ std::optional<VulkanTrackMask> VulkanTrackMask::create(
     }
 
     std::string capReport;
-    const auto formatSel = selectTrackMaskFormat(physicalDevice, capReport);
+    const auto formatSel = selectTrackMaskFormat(physicalDevice, capReport, config.use_rgba8_format);
     if (!formatSel.has_value()) {
         error = "No suitable format for VulkanTrackMask: " + capReport;
         return std::nullopt;
@@ -375,10 +385,11 @@ std::optional<VulkanTrackMask> VulkanTrackMask::create(
     binding.stride = sizeof(TrackMaskVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-    std::array<VkVertexInputAttributeDescription, 3> attrs{};
+    std::array<VkVertexInputAttributeDescription, 4> attrs{};
     attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TrackMaskVertex, world_x)};
     attrs[1] = {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TrackMaskVertex, compaction)};
     attrs[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TrackMaskVertex, local_u)};
+    attrs[3] = {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(TrackMaskVertex, dir_x)};
 
     VkPipelineVertexInputStateCreateInfo vertexInput{};
     vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -418,8 +429,10 @@ std::optional<VulkanTrackMask> VulkanTrackMask::create(
     colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_MAX;
-    colorBlendAttachment.colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+    colorBlendAttachment.colorWriteMask = config.use_rgba8_format
+        ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
+        : (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT);
 
     VkPipelineColorBlendStateCreateInfo colorBlending{};
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;

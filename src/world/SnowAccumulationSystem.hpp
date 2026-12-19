@@ -153,6 +153,23 @@ public:
         float dt
     ) noexcept;
 
+    /// Sweeps the rotating chassis footprint (front bow, rear stern, and outer corners) during
+    /// pivots and tight turns, computing true corner velocities (v_chassis + omega x r) and
+    /// building a smoothed perimeter snow berm outside the swept corner radius.
+    BumperPlowResult sweepPivotHullSnow(
+        float centerWorldX,
+        float centerWorldZ,
+        float fwdX,
+        float fwdZ,
+        float halfWidthM,
+        float halfLengthM,
+        float underbodyClearanceM,
+        float chassisVelX,
+        float chassisVelZ,
+        float yawRateRadS,
+        float dt
+    ) noexcept;
+
     /// Compresses/flattens snow inside the moving chassis footprint down to at most
     /// underbodyClearanceM (with smooth lateral bevel near outer edges) so no tall
     /// center ridge protrudes above axles/hitch between the left/right tire ruts.
@@ -163,7 +180,8 @@ public:
         float fwdZ,
         float halfWidthM,
         float halfLengthM,
-        float underbodyClearanceM
+        float underbodyClearanceM,
+        bool flatBottomFullWidth = false
     ) noexcept;
 
     void resetPlowState() noexcept;

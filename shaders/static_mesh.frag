@@ -28,7 +28,8 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 snowParams; // x=depth_m, y=wetness, z=vehicle_snow_scale, w=water_level_y
     vec4 snowCoat;
     vec4 lagoonBounds; // min_x, min_z, max_x, max_z
-    vec4 treadParams[2]; // x = 1/circumference_m, y = tread_width_m, z = outer_radius_m
+    vec4 treadParams[3]; // x = 1/circumference_m, y = tread_width_m, z = outer_radius_m
+    vec4 trackUvScroll; // x=left_v_offset, y=right_v_offset
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
@@ -191,10 +192,19 @@ float evaluateBakedTreadImprint(
     vec2 N,
     out vec2 outGradXZ
 ) {
-    vec2 prof = texture(trackProfileMask, trackUV).rg;
-    int layer = clamp(int(floor(prof.r * 255.0 + 0.5)), 0, 1);
+    vec4 prof = texture(trackProfileMask, trackUV);
+    int layer = clamp(int(floor(prof.r * 255.0 + 0.5)), 0, 2);
     float invCirc = max(scene.treadParams[layer].x, 0.05);
     float widthM = max(prof.g > 0.05 ? prof.g : scene.treadParams[layer].y, 0.18);
+
+    // Prefer exact per-texel segment travel direction encoded in prof.ba (keeps grousers
+    // strictly transverse across all headings and inside saturated track centers).
+    vec2 segDir = prof.ba * 2.0 - 1.0;
+    float segLen = length(segDir);
+    if (segLen > 0.25) {
+        T = segDir / segLen;
+        N = vec2(-T.y, T.x);
+    }
 
     float u = fract(dot(worldXZ, N) / widthM);
     float v = fract(dot(worldXZ, T) * invCirc);
@@ -993,6 +1003,11 @@ void main() {
         vec3 noisePos = vehLocal;
         float sandDustLevel = 0.0;
         float snowCoatLevel = 0.0;
+        bool isTrackedBelt = (!isRotatingWheel) && ((pc.flags.w & 0x30000000u) != 0u);
+        float beltBand = 0.0;
+        float beltClumps = 0.0;
+        float beltStreaks = 0.0;
+        float beltLinkRecess = 1.0;
         if (isRotatingWheel) {
             int wheelIdx = 0;
             if (packedWheel >= 1u && packedWheel <= 4u) {
@@ -1013,6 +1028,11 @@ void main() {
             sandDustLevel = scene.sandDust[wheelIdx];
             snowCoatLevel = scene.snowCoat[wheelIdx];
             float wheelOuterR = (scene.treadParams[0].w > 0.10) ? scene.treadParams[0].w : 0.39;
+            if ((pc.flags.w & 0x40000000u) != 0u && scene.trackUvScroll.z > 0.10) {
+                wheelOuterR = scene.trackUvScroll.z;
+            } else if ((pc.flags.w & 0x80000000u) != 0u && scene.trackUvScroll.w > 0.10) {
+                wheelOuterR = scene.trackUvScroll.w;
+            }
             float r = clamp(length(inLocalPos.yz) / wheelOuterR, 0.0, 1.0);
             float innerCleanR = scene.wheelCleanInnerR[wheelIdx];
             float cleanWave = (noise3D(inLocalPos * 18.0) - 0.5) * 0.04;
@@ -1029,6 +1049,34 @@ void main() {
                 rawWetness = scene.wheelWetness[wheelIdx] * (1.0 - smoothstep(0.15, 0.55, outerMud));
             }
             noisePos = inLocalPos;
+        } else if (isTrackedBelt) {
+            // Embed scrolled track UV.y onto a periodic circle so every mud/dirt/wetness/sand/snow
+            // patch travels 1:1 with the steel links with zero loop seam jump.
+            const float kTwoPi = 6.28318530718;
+            const float kLoopRepeats = 28.0;
+            float loopAngle = inTexCoord0.y * (kTwoPi / kLoopRepeats);
+            float trackUvRep = max(scene.treadParams[2].x, 0.05);
+            float trackWidthM = max(scene.treadParams[2].y, 0.18);
+            float loopRadius = kLoopRepeats / (kTwoPi * trackUvRep);
+            noisePos = vec3(
+                (inTexCoord0.x - 0.5) * trackWidthM,
+                sin(loopAngle) * loopRadius,
+                cos(loopAngle) * loopRadius
+            );
+            // Use side-uniform track accumulation (never static vehLocal 3D grid or wheelCenterLocal=(0,0,0) falloff)
+            // so dirt/sand/snow bands ride cleanly around the entire belt instead of pooling at mid-hull.
+            bool isLeftBelt = ((pc.flags.w & 0x10000000u) != 0u);
+            int sideF = isLeftBelt ? 0 : 1;
+            int sideR = isLeftBelt ? 2 : 3;
+            rawWetness = max(scene.wheelWetness[sideF], scene.wheelWetness[sideR]);
+            rawMud = max(scene.wheelOuterMud[sideF], scene.wheelOuterMud[sideR]);
+            sandDustLevel = max(scene.sandDust[sideF], scene.sandDust[sideR]);
+            snowCoatLevel = max(scene.snowCoat[sideF], scene.snowCoat[sideR]);
+            beltBand = fbm3D(vec3(noisePos.x * 1.8, noisePos.y * 2.1, noisePos.z * 2.1)) / 0.875;
+            beltClumps = fbm3D(vec3(noisePos.x * 5.0, noisePos.y * 5.5, noisePos.z * 5.5)) / 0.875;
+            beltStreaks = fbm3D(vec3(noisePos.x * 8.5, noisePos.y * 7.2, noisePos.z * 7.2)) / 0.875;
+            // Sample scrolling link/grouser crevice depth from Tex_Track_Albedo (p50=0.022 recess, p90=0.111 bar crest).
+            beltLinkRecess = 1.0 - smoothstep(0.022, 0.085, dot(baseAlbedo, vec3(0.299, 0.587, 0.114)));
         } else {
             int wiStart = isRearArticulated ? 2 : 0;
             for (int wi = wiStart; wi < 4; ++wi) {
@@ -1039,24 +1087,32 @@ void main() {
             }
         }
 
-        float wetNoise = fbm3D(noisePos * 5.5);
-        float edgeNoise = (wetNoise - 0.5) * 0.06;
+        float wetNoise = isTrackedBelt ? fbm3D(noisePos * 2.6) : fbm3D(noisePos * 5.5);
+        float edgeNoise = (wetNoise - 0.5) * (isTrackedBelt ? 0.28 : 0.06);
         float waterlineMask = isRotatingWheel
             ? smoothstep(0.02, 0.12, rawWetness)
-            : smoothstep(0.06, 0.14, rawWetness + edgeNoise);
+            : smoothstep(isTrackedBelt ? 0.04 : 0.06, 0.14, rawWetness + edgeNoise);
         float dryProgress = isRotatingWheel
             ? rawWetness
             : smoothstep(0.0, 0.75, rawWetness);
         effectiveWetness = isEmissiveLit ? 0.0 : (waterlineMask * dryProgress);
 
         // Organic mud clumps + diagonal wheel-flung streaks + soft dust haze (linear progression 0.0..0.95)
-        float clumps = fbm3D(noisePos * 14.0) / 0.875;
-        float streaks = fbm3D(vec3(noisePos.x * 22.0, noisePos.y * 28.0 - noisePos.z * 14.0, noisePos.z * 12.0)) / 0.875;
-        float dustFilm = fbm3D(noisePos * 7.5) / 0.875;
-        float splatterPattern = clumps * 0.55 + streaks * 0.45;
-        float mudThresh = mix(0.82, 0.14, clamp(rawMud, 0.0, 0.95));
+        float clumps = isTrackedBelt ? beltClumps : (fbm3D(noisePos * 14.0) / 0.875);
+        float streaks = isTrackedBelt
+            ? beltStreaks
+            : (fbm3D(vec3(noisePos.x * 22.0, noisePos.y * 28.0 - noisePos.z * 14.0, noisePos.z * 12.0)) / 0.875);
+        float dustFilm = isTrackedBelt ? beltBand : (fbm3D(noisePos * 7.5) / 0.875);
+        float splatterPattern = isTrackedBelt
+            ? (beltBand * 0.52 + beltClumps * 0.34 + beltStreaks * 0.14)
+            : (clumps * 0.55 + streaks * 0.45);
+        float mudThresh = isTrackedBelt
+            ? mix(0.80, 0.36, clamp(rawMud, 0.0, 0.95))
+            : mix(0.82, 0.14, clamp(rawMud, 0.0, 0.95));
         float splatterMask = smoothstep(mudThresh - 0.16, mudThresh + 0.16, splatterPattern) * smoothstep(0.01, 0.12, rawMud);
-        float dustHaze = clamp(rawMud * 0.24 * dustFilm, 0.0, 0.22);
+        float dustHaze = isTrackedBelt
+            ? clamp(rawMud * 0.12 * beltBand, 0.0, 0.14)
+            : clamp(rawMud * 0.24 * dustFilm, 0.0, 0.22);
 
         if (pc.flags.z == 2u) {
             // More mud splatters near lower edges of windows, softer dust higher up
@@ -1067,26 +1123,43 @@ void main() {
         }
         float sandActive = clamp(sandDustLevel / 0.45, 0.0, 1.0);
         if (sandActive > 0.01) {
-            // Granular sand grain noise so dust looks like fine sand particles & wheel-arch splatters
-            float sandGrain = noise3D(noisePos * 42.0) * 0.60 + noise3D(noisePos * 95.0) * 0.40;
-            float grainMask = smoothstep(0.28, 0.78, sandGrain);
-            float sandCap = (pc.flags.z == 3u || pc.flags.z == 4u)
-                ? 0.42
-                : ((pc.flags.z == 2u) ? 0.05 : 0.40);
-            float sandLocalMask = sandActive * sandCap * (0.35 + 0.65 * grainMask);
-            mudMask = max(mudMask * (1.0 - 0.55 * sandActive), sandLocalMask);
-            mudMask = min(mudMask, mix(0.90, sandCap, sandActive));
+            if (isTrackedBelt) {
+                // Link-scale moving sand patches (avoid high-freq aliasing & flat washout floor on thin scrolling belts)
+                float sandPatch = smoothstep(0.28, 0.72, beltBand * 0.65 + beltClumps * 0.35);
+                float sandLocalMask = sandActive * mix(0.06, 0.82, sandPatch);
+                mudMask = max(mudMask * (1.0 - 0.45 * sandActive), sandLocalMask);
+                mudMask = min(mudMask, mix(0.90, 0.84, sandActive));
+            } else {
+                // Granular sand grain noise so dust looks like fine sand particles & wheel-arch splatters
+                float sandGrain = noise3D(noisePos * 42.0) * 0.60 + noise3D(noisePos * 95.0) * 0.40;
+                float grainMask = smoothstep(0.28, 0.78, sandGrain);
+                float sandCap = (pc.flags.z == 3u || pc.flags.z == 4u)
+                    ? 0.42
+                    : ((pc.flags.z == 2u) ? 0.05 : 0.40);
+                float sandLocalMask = sandActive * sandCap * (0.35 + 0.65 * grainMask);
+                mudMask = max(mudMask * (1.0 - 0.55 * sandActive), sandLocalMask);
+                mudMask = min(mudMask, mix(0.90, sandCap, sandActive));
+            }
         }
 
         float snowCoatActive = clamp(snowCoatLevel / 0.85, 0.0, 1.0);
         if (snowCoatActive > 0.01) {
-            float snowGrain = noise3D(noisePos * 28.0) * 0.60 + noise3D(noisePos * 72.0) * 0.40;
-            float snowClumpMask = smoothstep(0.22, 0.72, snowGrain);
-            float snowCap = (pc.flags.z == 4u)
-                ? 0.88
-                : ((pc.flags.z == 3u) ? 0.48 : ((pc.flags.z == 2u) ? 0.06 : 0.55));
-            float snowLocalMask = snowCoatActive * snowCap * (0.45 + 0.55 * snowClumpMask);
-            mudMask = max(mudMask, snowLocalMask);
+            if (isTrackedBelt) {
+                // Pack snow clearly into scrolling link recesses & edges while keeping raised steel grouser crests dark & distinct.
+                float snowPatch = smoothstep(0.20, 0.62, beltBand * 0.58 + beltClumps * 0.42);
+                float baseCling = mix(0.26, 0.94, snowPatch);
+                float snowLocalMask = snowCoatActive * baseCling * mix(0.22, 1.0, beltLinkRecess);
+                mudMask = max(mudMask, snowLocalMask);
+            } else {
+                float snowGrain = noise3D(noisePos * 28.0) * 0.60 + noise3D(noisePos * 72.0) * 0.40;
+                float snowClumpMask = smoothstep(0.22, 0.72, snowGrain);
+                bool isTrackedChainWheel = isRotatingWheel && (scene.trackUvScroll.z > 0.10);
+                float snowCap = (pc.flags.z == 4u)
+                    ? 0.88
+                    : ((pc.flags.z == 3u) ? 0.48 : ((pc.flags.z == 2u) ? 0.06 : (isTrackedChainWheel ? 0.68 : 0.55)));
+                float snowLocalMask = snowCoatActive * snowCap * (0.45 + 0.55 * snowClumpMask);
+                mudMask = max(mudMask, snowLocalMask);
+            }
         }
 
         if (!isEmissiveLit) {
@@ -1130,7 +1203,12 @@ void main() {
     float windshieldDust = (pc.emissiveColor.w > 0.5) ? scene.wheelCenterLocal[1].w : 0.0;
     if (pc.flags.y == 0u && snowEligibleObj && !isEmissiveLit &&
         (scene.snowParams.x > 0.004 || grillePack > 0.004 || hoodWave > 0.004 || windshieldDust > 0.004)) {
-        float coverBoost = (pc.emissiveColor.w > 0.5)
+        uint packedWheelSnow = ((pc.flags.w & 0x40u) == 0u) ? ((pc.flags.w >> 24u) & 0xFu) : 0u;
+        bool isWheelSnowMesh = (pc.emissiveColor.w > 0.5) && (packedWheelSnow >= 1u && packedWheelSnow <= 4u);
+        bool isTrackedVehicleSnow = (pc.emissiveColor.w > 0.5) && (scene.trackUvScroll.z > 0.10);
+        bool isTrackedBeltSnowFlag = isTrackedVehicleSnow && (!isWheelSnowMesh) && ((pc.flags.w & 0x30000000u) != 0u);
+        bool isTrackedWheelSnowFlag = isTrackedVehicleSnow && isWheelSnowMesh;
+        float coverBoost = (pc.emissiveColor.w > 0.5 && !isTrackedBeltSnowFlag && !isTrackedWheelSnowFlag)
             ? smoothstep(0.25, 0.85, max(scene.snowParams.z, max(grillePack, hoodWave)))
             : 0.0;
         float snowThicknessWeight = smoothstep(0.004, 0.08, scene.snowParams.x);
@@ -1150,10 +1228,16 @@ void main() {
         float snowWet = scene.snowParams.y;
         float frontPlowMask = 0.0;
         if (pc.emissiveColor.w > 0.5) {
-            uint packedWheelSnow = ((pc.flags.w & 0x40u) == 0u) ? ((pc.flags.w >> 24u) & 0xFu) : 0u;
             bool isRearArticulatedSnow = ((pc.flags.w & 0x80u) != 0u);
-            bool isWheelSnowMesh = (packedWheelSnow >= 1u && packedWheelSnow <= 4u);
-            modelSnowMask *= mix(scene.snowParams.z, min(1.25, scene.snowParams.z * 1.22), coverBoost);
+            if (isTrackedBeltSnowFlag || isTrackedWheelSnowFlag) {
+                bool isLeftTrackedSide = isTrackedBeltSnowFlag
+                    ? ((pc.flags.w & 0x10000000u) != 0u)
+                    : ((packedWheelSnow == 1u) || (packedWheelSnow == 3u));
+                float sideFrostKeep = isLeftTrackedSide ? scene.wheelCenterLocal[2].w : scene.wheelCenterLocal[3].w;
+                modelSnowMask *= sideFrostKeep;
+            } else {
+                modelSnowMask *= mix(scene.snowParams.z, min(1.25, scene.snowParams.z * 1.22), coverBoost);
+            }
             vec3 vehLocalSnow = isRearArticulatedSnow
                 ? inLocalPos
                 : (scene.vehicleInvWorld * vec4(inWorldPos, 1.0)).xyz;
@@ -1162,7 +1246,7 @@ void main() {
                 : normalize(mat3(scene.vehicleInvWorld) * geomNormal);
 
             // A. Bottom-up front bumper top & face, lower nose, radiator grille slats & headlight surrounds
-            if (!isRearArticulatedSnow && !isWheelSnowMesh && grillePack > 0.004 && vehLocalSnow.z < -1.66) {
+            if (!isRearArticulatedSnow && !isWheelSnowMesh && !isTrackedBeltSnowFlag && grillePack > 0.004 && vehLocalSnow.z < -1.66) {
                 float nGrille = fbm3D(vec3(vehLocalSnow.x * 7.5, vehLocalSnow.y * 9.0, vehLocalSnow.z * 7.5));
                 float packTopY = mix(0.40, 1.18, grillePack) + (nGrille - 0.48) * 0.16;
                 float inBumperOrGrilleZ = smoothstep(-1.66, -1.78, vehLocalSnow.z);
@@ -1174,7 +1258,7 @@ void main() {
             }
 
             // B. Front-to-back hood & wing-top bow wave spilling rearward from the packed grille/lip
-            if (!isRearArticulatedSnow && !isWheelSnowMesh && hoodWave > 0.004 && vehLocalSnow.z < -0.40 && vehLocalSnow.y > 0.90 && vehLocalSnow.y < 1.32) {
+            if (!isRearArticulatedSnow && !isWheelSnowMesh && !isTrackedBeltSnowFlag && hoodWave > 0.004 && vehLocalSnow.z < -0.40 && vehLocalSnow.y > 0.90 && vehLocalSnow.y < 1.32) {
                 float waveEdgeNoise = (fbm3D(vec3(vehLocalSnow.x * 4.8, 0.0, vehLocalSnow.z * 4.8)) - 0.48) * 0.30
                                     + (noise3D(vec3(vehLocalSnow.x * 16.0, 0.0, vehLocalSnow.z * 16.0)) - 0.5) * 0.10;
                 float maxRearZ = mix(-0.72, -0.44, 1.0 - snowWet * 0.65);
@@ -1191,7 +1275,7 @@ void main() {
             }
 
             // C. Lower windshield cowl/wipers & leading roof brow dusting (stronger in dry snow)
-            if (windshieldDust > 0.004) {
+            if (!isTrackedBeltSnowFlag && !isTrackedWheelSnowFlag && windshieldDust > 0.004) {
                 float wsNoise = fbm3D(vec3(vehLocalSnow.x * 6.5, vehLocalSnow.y * 8.0, vehLocalSnow.z * 6.5));
                 float cowlDust = smoothstep(-0.66, -0.42, vehLocalSnow.z) * (1.0 - smoothstep(-0.34, -0.18, vehLocalSnow.z))
                                * smoothstep(1.12, 1.22, vehLocalSnow.y) * (1.0 - smoothstep(1.28, 1.56, vehLocalSnow.y))
@@ -1208,17 +1292,37 @@ void main() {
 
             if (pc.flags.z == 2u) {
                 modelSnowMask = max(modelSnowMask * 0.14, frontPlowMask);
-            } else if ((pc.flags.z == 3u || pc.flags.z == 4u) && (wheelAxisMode != 2u)) {
+            } else if (!isTrackedWheelSnowFlag && (pc.flags.z == 3u || pc.flags.z == 4u) && (wheelAxisMode != 2u)) {
                 modelSnowMask *= 0.32;
-            } else {
+            } else if (!isTrackedBeltSnowFlag && !isTrackedWheelSnowFlag) {
                 modelSnowMask = max(modelSnowMask, frontPlowMask);
             }
         }
-        float snowPat = 0.86 + 0.14 * noise3D(inLocalPos * 7.5) + 0.06 * (noise3D(inLocalPos * 19.0) - 0.5);
+        float modelSnowScale = 1.0;
+        vec3 snowPatPos = inLocalPos;
+        if (isTrackedBeltSnowFlag) {
+            const float kTwoPi = 6.28318530718;
+            const float kLoopRepeats = 28.0;
+            float loopAngle = inTexCoord0.y * (kTwoPi / kLoopRepeats);
+            float trackUvRep = max(scene.treadParams[2].x, 0.05);
+            float trackWidthM = max(scene.treadParams[2].y, 0.18);
+            float loopRadius = kLoopRepeats / (kTwoPi * trackUvRep);
+            snowPatPos = vec3(
+                (inTexCoord0.x - 0.5) * trackWidthM,
+                sin(loopAngle) * loopRadius,
+                cos(loopAngle) * loopRadius
+            );
+            // Full 0..1 breakup driven strictly by scrolled belt UV (no static cap floor hovering above links).
+            modelSnowScale = smoothstep(0.32, 0.72, fbm3D(snowPatPos * 2.2) / 0.875);
+        } else if (isTrackedWheelSnowFlag) {
+            // Wheel-local rotating frost breakup (covers both rubber tires and steel wheel disks/sprockets/idlers).
+            modelSnowScale = smoothstep(0.30, 0.74, fbm3D(inLocalPos * 7.5) / 0.875) * 0.55;
+        }
+        float snowPat = 0.86 + 0.14 * noise3D(snowPatPos * 7.5) + 0.06 * (noise3D(snowPatPos * 19.0) - 0.5);
         if (isIntactDirtClod) {
             snowPat = mix(snowPat, 1.0, smoothstep(0.06, 0.20, scene.snowParams.x));
         }
-        modelSnowMask = clamp(max(modelSnowMask * snowPat, frontPlowMask * (0.94 + 0.06 * snowPat)), 0.0, 0.99);
+        modelSnowMask = clamp(max(modelSnowMask * modelSnowScale * snowPat, frontPlowMask * (0.94 + 0.06 * snowPat)), 0.0, 0.99);
         if (modelSnowMask > 0.01) {
             vec3 modelSnowCol = mix(vec3(0.92, 0.95, 0.98), vec3(0.72, 0.76, 0.82), scene.snowParams.y);
             baseAlbedo = mix(baseAlbedo, modelSnowCol, modelSnowMask);
@@ -1233,8 +1337,12 @@ void main() {
 
     // Linear-space hemisphere ambient (bright cool snow bounce lifts both terrain snow & roof/bonnet snow equally)
     float hemi = clamp(shadingNormal.y * 0.5 + 0.5, 0.0, 1.0);
+    bool isTrackedBeltShade = (pc.emissiveColor.w > 0.5) && (scene.trackUvScroll.z > 0.10) && ((pc.flags.w & 0x30000000u) != 0u);
     float snowSurfaceMask = max(terrainSnowMask, modelSnowMask);
-    float snowAmbientFill = max(snowSurfaceMask, smoothstep(0.01, 0.08, scene.snowParams.x) * 0.60);
+    float snowAmbientFill = max(
+        snowSurfaceMask,
+        smoothstep(0.01, 0.08, scene.snowParams.x) * (isTrackedBeltShade ? mix(0.18, 0.38, mudMask) : 0.60)
+    );
     vec3 groundAmbient = mix(vec3(0.09, 0.08, 0.06), vec3(0.21, 0.24, 0.29), snowAmbientFill);
     vec3 skyAmbient = mix(vec3(0.11, 0.13, 0.16), vec3(0.25, 0.29, 0.35), snowSurfaceMask);
     vec3 ambient = mix(groundAmbient, skyAmbient, hemi);
@@ -1278,12 +1386,18 @@ void main() {
             vec3 F0 = mix(vec3(0.04), baseAlbedo, pbrMetallic);
             vec3 F = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
             float maxMip = float(max(textureQueryLevels(envCubemapSampler) - 1, 0));
-            float mipLevel = clamp(pbrRoughness * maxMip * 1.15, 0.0, maxMip);
+            float envRough = isTrackedBeltShade ? max(pbrRoughness, 0.72) : pbrRoughness;
+            float mipLevel = clamp(envRough * maxMip * 1.15, 0.0, maxMip);
             vec3 R = reflect(-V, shadingNormal);
             vec3 envCol = textureLod(envCubemapSampler, normalize(R), mipLevel).rgb;
-            float specPow = mix(16.0, 180.0, clamp(1.0 - pbrRoughness, 0.0, 1.0));
-            float specStrength = mix(0.10, 0.75, clamp(1.0 - pbrRoughness, 0.0, 1.0)) * (1.0 - specSuppress * 0.85);
+            float specPow = mix(16.0, 180.0, clamp(1.0 - envRough, 0.0, 1.0));
+            float specStrength = mix(0.10, 0.75, clamp(1.0 - envRough, 0.0, 1.0)) * (1.0 - specSuppress * 0.85);
             vec3 metalEnvWeight = F * mix(0.35, 1.0, pbrMetallic) * mix(0.45, 1.0, shadow) * (1.0 - specSuppress * 0.88);
+            if (isTrackedBeltShade) {
+                // Prevent downward/rear-facing forged track steel from mirroring bright white snowfield (and shadow=1 backfaces)
+                // as a static pinned white coating while links scroll underneath.
+                metalEnvWeight *= 0.16 * mix(0.40, 1.0, hemi);
+            }
             lit = lit * (1.0 - metalEnvWeight * 0.35) + envCol * metalEnvWeight * mix(1.0, 0.35, effectiveWetness)
                 + sunColor * F * (pow(NdotH, specPow) * specStrength * ndotl * shadow);
         }

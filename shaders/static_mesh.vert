@@ -24,6 +24,8 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 snowParams; // x=depth_m, y=wetness, z=vehicle_snow_scale, w=water_level_y
     vec4 snowCoat;
     vec4 lagoonBounds; // min_x, min_z, max_x, max_z
+    vec4 treadParams[3];
+    vec4 trackUvScroll; // x=left_v_offset, y=right_v_offset
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
@@ -201,5 +203,11 @@ void main() {
     float tanLenSq = dot(inTangent.xyz, inTangent.xyz);
     vec3 worldTangent = (tanLenSq > 1.0e-6) ? normalize(mat3(pc.model) * inTangent.xyz) : vec3(0.0);
     outTangent = vec4(worldTangent, inTangent.w);
-    outTexCoord0 = inTexCoord0;
+    vec2 uv = inTexCoord0;
+    if ((pc.flags.w & 0x10000000u) != 0u) {
+        uv.y += scene.trackUvScroll.x;
+    } else if ((pc.flags.w & 0x20000000u) != 0u) {
+        uv.y += scene.trackUvScroll.y;
+    }
+    outTexCoord0 = uv;
 }

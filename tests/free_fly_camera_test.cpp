@@ -133,14 +133,14 @@ void testSceneCameraControllerModesAndReset() {
     const std::array<float, 3> vehPos{10.0f, 0.0f, -20.0f};
     const std::array<float, 3> vehFwd{0.0f, 0.0f, -1.0f};
 
-    // Toggle to ThirdPerson: starts from current FreeFly position (no teleport)
+    // 1st press: FreeFly -> FollowClose (starts from current FreeFly position, no teleport)
     ctrl.toggleMode();
-    CHECK(ctrl.mode() == CameraMode::ThirdPerson);
+    CHECK(ctrl.mode() == CameraMode::FollowClose);
     CHECK(approxEq(ctrl.position()[0], 4.44f, 1e-4f));
     CHECK(approxEq(ctrl.position()[1], 2.898f, 1e-4f));
     CHECK(approxEq(ctrl.position()[2], 8.94f, 1e-4f));
 
-    // Update smoothly toward behind & above the vehicle (free-fly input ignored in ThirdPerson)
+    // Update smoothly toward behind & above the vehicle (free-fly input ignored)
     FreeFlyCameraInput ignoredMove{};
     ignoredMove.move_forward = true;
     ignoredMove.speed_boost = true;
@@ -151,18 +151,104 @@ void testSceneCameraControllerModesAndReset() {
     CHECK(approxEq(ctrl.position()[1], 3.2f, 0.05f));
     CHECK(approxEq(ctrl.position()[2], -20.0f + 9.5f, 0.05f));
     CHECK(approxEq(ctrl.target()[1], 1.1f, 0.05f));
+    CHECK(!ctrl.isReverseViewActive());
 
-    // Toggle back to FreeFly: preserves current third-person pose without jumping
-    const auto tpPos = ctrl.position();
+    // Reverse auto-flip hysteresis: brief rollback (< 0.20 s) must NOT flip
+    CameraVehicleMotion briefRev{};
+    briefRev.signed_forward_speed_mps = -0.8f;
+    for (int i = 0; i < 6; ++i) {
+        ctrl.update(ignoredMove, vehPos, vehFwd, 1.0f / 60.0f, briefRev);
+    }
+    CHECK(!ctrl.isReverseViewActive());
+
+    // Sustained reverse speed (v_fwd < -0.5 m/s) swings camera to the front side looking backward
+    for (int i = 0; i < 180; ++i) {
+        ctrl.update(ignoredMove, vehPos, vehFwd, 1.0f / 60.0f, briefRev);
+    }
+    CHECK(ctrl.isReverseViewActive());
+    CHECK(ctrl.position()[2] < vehPos[2] - 8.5f);
+
+    // Shifting back to forward gear swings smoothly back behind the vehicle
+    CameraVehicleMotion fwdMotion{};
+    fwdMotion.forward_gear_active = true;
+    fwdMotion.signed_forward_speed_mps = 1.5f;
+    for (int i = 0; i < 180; ++i) {
+        ctrl.update(ignoredMove, vehPos, vehFwd, 1.0f / 60.0f, fwdMotion);
+    }
+    CHECK(!ctrl.isReverseViewActive());
+    CHECK(ctrl.position()[2] > vehPos[2] + 8.5f);
+
+    // 2nd press: FollowFar
+    ctrl.toggleMode();
+    CHECK(ctrl.mode() == CameraMode::FollowFar);
+    for (int i = 0; i < 120; ++i) {
+        ctrl.update(ignoredMove, vehPos, vehFwd, 1.0f / 60.0f, fwdMotion);
+    }
+    CHECK(approxEq(ctrl.position()[2], vehPos[2] + tpCfg.follow_distance * tpCfg.far_distance_mult, 0.1f));
+    CHECK(approxEq(ctrl.position()[1], tpCfg.follow_height * tpCfg.far_height_mult, 0.1f));
+
+    // RMB drag zoom: up (dy < 0) zooms in, down (dy > 0) zooms out without switching mode
+    FreeFlyCameraInput zoomIn{};
+    zoomIn.zoom_delta_y = -150.0f;
+    ctrl.update(zoomIn, vehPos, vehFwd, 1.0f / 60.0f, fwdMotion);
+    CHECK(ctrl.mode() == CameraMode::FollowFar);
+    CHECK(ctrl.zoomScale() < 0.7f);
+    FreeFlyCameraInput zoomOut{};
+    zoomOut.zoom_delta_y = 600.0f;
+    ctrl.update(zoomOut, vehPos, vehFwd, 1.0f / 60.0f, fwdMotion);
+    CHECK(ctrl.zoomScale() == tpCfg.max_zoom_scale);
+    ctrl.reset();
+    CHECK(approxEq(ctrl.zoomScale(), 1.0f, 1e-4f));
+
+    // FreeFly RMB dolly: drag up moves forward along view direction, terrain clamp prevents going underground
+    const auto ffStart = ctrl.position();
+    FreeFlyCameraInput ffZoomIn{};
+    ffZoomIn.zoom_delta_y = -100.0f;
+    CameraVehicleMotion ffTerrain{};
+    ffTerrain.sample_terrain_height = [](float, float, void*) { return 10.0f; };
+    ctrl.update(ffZoomIn, vehPos, vehFwd, 1.0f / 60.0f, ffTerrain);
+    CHECK(ctrl.mode() == CameraMode::FreeFly);
+    CHECK(ctrl.position()[2] < ffStart[2]);
+    CHECK(ctrl.position()[1] >= 10.0f + tpCfg.min_ground_clearance - 1e-3f);
+
+    ctrl.setMode(CameraMode::FollowFar);
+
+    // 3rd press: SideLeft (left flank of heading -Z is -X) + terrain height clamping
+    ctrl.toggleMode();
+    CHECK(ctrl.mode() == CameraMode::SideLeft);
+    CameraVehicleMotion terrainMotion{};
+    terrainMotion.sample_terrain_height = [](float, float, void*) { return 3.0f; };
+    for (int i = 0; i < 120; ++i) {
+        ctrl.update(ignoredMove, vehPos, vehFwd, 1.0f / 60.0f, terrainMotion);
+    }
+    CHECK(ctrl.position()[0] < vehPos[0] - tpCfg.side_distance * 0.9f);
+    CHECK(ctrl.position()[1] >= 3.0f + tpCfg.min_ground_clearance - 1e-3f);
+
+    // 4th press: TopDown (gimbal-lock-safe finite view matrix)
+    ctrl.toggleMode();
+    CHECK(ctrl.mode() == CameraMode::TopDown);
+    for (int i = 0; i < 120; ++i) {
+        ctrl.update(ignoredMove, vehPos, vehFwd, 1.0f / 60.0f);
+    }
+    CHECK(approxEq(ctrl.position()[0], vehPos[0], 0.1f));
+    CHECK(approxEq(ctrl.position()[2], vehPos[2], 0.1f));
+    CHECK(approxEq(ctrl.position()[1], tpCfg.top_down_height, 0.1f));
+    const auto topView = ctrl.viewMatrix();
+    for (float v : topView) {
+        CHECK(std::isfinite(v));
+    }
+
+    // 5th press: back to FreeFly preserving current pose without jumping
+    const auto topPos = ctrl.position();
     ctrl.toggleMode();
     CHECK(ctrl.mode() == CameraMode::FreeFly);
-    CHECK(approxEq(ctrl.position()[0], tpPos[0], 1e-4f));
-    CHECK(approxEq(ctrl.position()[1], tpPos[1], 1e-4f));
-    CHECK(approxEq(ctrl.position()[2], tpPos[2], 1e-4f));
+    CHECK(approxEq(ctrl.position()[0], topPos[0], 1e-4f));
+    CHECK(approxEq(ctrl.position()[1], topPos[1], 1e-4f));
+    CHECK(approxEq(ctrl.position()[2], topPos[2], 1e-4f));
 
     // Reset restores FreeFly mode and startup camera pose
     ctrl.toggleMode();
-    CHECK(ctrl.mode() == CameraMode::ThirdPerson);
+    CHECK(ctrl.mode() == CameraMode::FollowClose);
     ctrl.reset();
     CHECK(ctrl.mode() == CameraMode::FreeFly);
     CHECK(approxEq(ctrl.position()[0], 4.44f, 1e-4f));

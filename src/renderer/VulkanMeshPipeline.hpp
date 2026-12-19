@@ -37,13 +37,15 @@ struct SceneUniforms {
     float snow_params[4]{0.0f, 0.0f, 1.0f, -0.25f}; // x=depth_m, y=wetness, z=vehicle_snow_scale, w=water_level_y
     float snow_coat[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float lagoon_bounds[4]{-50.0f, -12.0f, 14.0f, 52.0f}; // min_x, min_z, max_x, max_z
-    float tread_params[2][4]{
+    float tread_params[3][4]{
         {1.0f / 2.44416f, 0.260f, 0.389f, 0.0f},
-        {1.0f / 5.02655f, 0.580f, 0.800f, 0.0f}
+        {1.0f / 5.02655f, 0.580f, 0.800f, 0.0f},
+        {1.0f / 0.43565f, 0.350f, 0.000f, 0.0f}
     };
+    float track_uv_scroll[4]{0.0f, 0.0f, 0.0f, 0.0f}; // x=left_v_offset, y=right_v_offset, z=sprocket_r, w=idler_r
 };
 
-static_assert(sizeof(SceneUniforms) == 656);
+static_assert(sizeof(SceneUniforms) == 688);
 
 struct StaticMeshPushConstants {
     float model[16]{};

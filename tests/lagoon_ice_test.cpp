@@ -261,7 +261,8 @@ int main() {
     assert(iceEq.targetThicknessForTemperature(5.0f) == 0.0f);
     assert(iceEq.targetThicknessForTemperature(0.0f) == 0.0f);
     assert(std::abs(iceEq.targetThicknessForTemperature(-1.9f) - 0.0323f) < 1.0e-4f);
-    assert(std::abs(iceEq.targetThicknessForTemperature(-30.0f) - iceEq.config().max_thickness_m) < 1.0e-4f);
+    assert(std::abs(iceEq.targetThicknessForTemperature(-30.0f) - 0.51f) < 1.0e-4f);
+    assert(std::abs(iceEq.targetThicknessForTemperature(-60.0f) - iceEq.config().max_thickness_m) < 1.0e-4f);
 
     for (int i = 0; i < 1200; ++i) { // 120 s at -1.9 C
         iceEq.update(-1.9f, 0.1f);
@@ -273,12 +274,13 @@ int main() {
     iceEq.update(-1.9f, 0.1f);
     assert(!iceEq.gpuDirty());
 
-    for (int i = 0; i < 400; ++i) { // 40 s at -30 C reaches max_thickness_m (0.25 m)
+    for (int i = 0; i < 900; ++i) { // 90 s at -30 C reaches equilibrium (~0.51 m, supports MT-LB & K-700)
         iceEq.update(-30.0f, 0.1f);
     }
     const float deepEqH = iceEq.sampleAt(deepX, deepZ).thickness_m;
-    assert(std::abs(deepEqH - iceEq.config().max_thickness_m) < 1.0e-3f);
+    assert(std::abs(deepEqH - iceEq.targetThicknessForTemperature(-30.0f)) < 1.0e-2f);
     assert(iceEq.sampleAt(deepX, deepZ).supportsLoadKg(1900.0f));
+    assert(iceEq.sampleAt(deepX, deepZ).supportsLoadKg(11900.0f));
 
     for (int i = 0; i < 600; ++i) { // 60 s warming at -1.9 C thins back down toward ~3.2 cm
         iceEq.update(-1.9f, 0.1f);

@@ -26,9 +26,11 @@ struct TrackMaskVertex {
     float slip = 0.0f;
     float local_u = 0.0f;
     float local_v = 0.0f;
+    float dir_x = 0.5f;
+    float dir_z = 0.0f;
 };
 
-static_assert(sizeof(TrackMaskVertex) == 24);
+static_assert(sizeof(TrackMaskVertex) == 32);
 
 struct TrackMaskPushConstants {
     float world_min_x = -100.0f;
@@ -48,6 +50,7 @@ struct TrackMaskConfig {
     std::uint32_t frames_in_flight = 2;
     std::size_t max_segments_per_frame = 2048;
     bool use_overwrite_blend = false;
+    bool use_rgba8_format = false;
 };
 
 struct TrackMaskFormatSelection {

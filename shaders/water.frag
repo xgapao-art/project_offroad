@@ -168,10 +168,19 @@ float evaluateBakedTreadImprintWater(
     vec2 N,
     out vec2 outGradXZ
 ) {
-    vec2 prof = texture(trackProfileMask, trackUV).rg;
-    int layer = clamp(int(floor(prof.r * 255.0 + 0.5)), 0, 1);
-    float invCirc = (layer == 1) ? (1.0 / 5.02655) : (1.0 / 2.44416);
-    float widthM = max(prof.g > 0.05 ? prof.g : ((layer == 1) ? 0.580 : 0.260), 0.18);
+    vec4 prof = texture(trackProfileMask, trackUV);
+    int layer = clamp(int(floor(prof.r * 255.0 + 0.5)), 0, 2);
+    float invCirc = (layer == 2)
+        ? max(pc.windParams.w, 0.05)
+        : ((layer == 1) ? (1.0 / 5.02655) : (1.0 / 2.44416));
+    float widthM = max(prof.g > 0.05 ? prof.g : ((layer == 2) ? 0.350 : ((layer == 1) ? 0.580 : 0.260)), 0.18);
+
+    vec2 segDir = prof.ba * 2.0 - 1.0;
+    float segLen = length(segDir);
+    if (segLen > 0.25) {
+        T = segDir / segLen;
+        N = vec2(-T.y, T.x);
+    }
 
     float u = fract(dot(worldXZ, N) / widthM);
     float v = fract(dot(worldXZ, T) * invCirc);

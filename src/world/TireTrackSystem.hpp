@@ -67,6 +67,8 @@ public:
     explicit TireTrackSystem(TireTrackConfig config = {});
 
     void update(const std::array<WheelContactSample, kWheelCount>& samples);
+    /// Appends a pre-computed swept track segment (used by tracked vehicles with >4 road wheels).
+    void stampDirectSegment(const TireTrackSegment& segment, float sandFactor = 0.0f);
     void reset();
 
     [[nodiscard]] const std::vector<TireTrackSegment>& pendingSegments() const noexcept;

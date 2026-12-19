@@ -388,4 +388,194 @@ BakedWheelTreadMap bakeWheelTreadHeightMap(
     return out;
 }
 
+BakedWheelTreadMap bakeTrackedTreadHeightMap(
+    const offroad::assets::Asset& asset,
+    std::string_view trackNodeName
+) {
+    BakedWheelTreadMap out{};
+    constexpr std::size_t kW = BakedWheelTreadMap::kWidth;
+    constexpr std::size_t kH = BakedWheelTreadMap::kHeight;
+    out.pixels.assign(kW * kH, 128u);
+    out.outer_radius_m = 0.0f;
+
+    const offroad::assets::AssetMesh* trackMesh = nullptr;
+    for (const auto& node : asset.nodes) {
+        if (node.name == trackNodeName && node.mesh_index.has_value() &&
+            *node.mesh_index < asset.meshes.size()) {
+            trackMesh = &asset.meshes[*node.mesh_index];
+            break;
+        }
+    }
+    if (!trackMesh || trackMesh->primitives.empty()) {
+        return out;
+    }
+
+    const offroad::assets::AssetPrimitive* trackPrim = nullptr;
+    for (const auto& prim : trackMesh->primitives) {
+        if (prim.vertices.size() >= 3 && prim.indices.size() >= 3) {
+            trackPrim = &prim;
+            break;
+        }
+    }
+    if (!trackPrim) {
+        return out;
+    }
+
+    // Derive physical width (X span), ground-contact bottom Y, and UV V span directly from mesh.
+    float minX = std::numeric_limits<float>::max();
+    float maxX = -std::numeric_limits<float>::max();
+    float minY = std::numeric_limits<float>::max();
+    float minV = std::numeric_limits<float>::max();
+    float maxV = -std::numeric_limits<float>::max();
+    for (const auto& v : trackPrim->vertices) {
+        minX = std::min(minX, v.position[0]);
+        maxX = std::max(maxX, v.position[0]);
+        minY = std::min(minY, v.position[1]);
+        minV = std::min(minV, v.texcoord0[1]);
+        maxV = std::max(maxV, v.texcoord0[1]);
+    }
+    const float widthM = maxX - minX;
+    if (widthM > 0.05f) {
+        out.tread_width_m = widthM;
+    }
+
+    // Derive dV/ds (UV repeats per meter) along the flat bottom ground-contact run.
+    std::vector<float> dvPerM;
+    const float bottomYThresh = minY + 0.05f;
+    for (std::size_t t = 0; t + 2 < trackPrim->indices.size(); t += 3) {
+        const std::uint32_t tri[3]{
+            trackPrim->indices[t + 0],
+            trackPrim->indices[t + 1],
+            trackPrim->indices[t + 2]
+        };
+        for (int e = 0; e < 3; ++e) {
+            const std::uint32_t i = tri[e];
+            const std::uint32_t j = tri[(e + 1) % 3];
+            if (i >= trackPrim->vertices.size() || j >= trackPrim->vertices.size()) {
+                continue;
+            }
+            const auto& vi = trackPrim->vertices[i];
+            const auto& vj = trackPrim->vertices[j];
+            if (vi.position[1] <= bottomYThresh && vj.position[1] <= bottomYThresh) {
+                const float ds = std::hypot(vj.position[1] - vi.position[1], vj.position[2] - vi.position[2]);
+                const float dx = std::abs(vj.position[0] - vi.position[0]);
+                if (ds > 0.01f && dx < 0.02f) {
+                    const float rate = std::abs(vj.texcoord0[1] - vi.texcoord0[1]) / ds;
+                    if (std::isfinite(rate) && rate > 0.05f) {
+                        dvPerM.push_back(rate);
+                    }
+                }
+            }
+        }
+    }
+    if (!dvPerM.empty()) {
+        std::nth_element(dvPerM.begin(), dvPerM.begin() + static_cast<std::ptrdiff_t>(dvPerM.size() / 2), dvPerM.end());
+        const float medRate = dvPerM[dvPerM.size() / 2];
+        out.uv_repeats_per_m = medRate;
+        out.circumference_m = 1.0f / medRate;
+        const float vSpan = maxV - minV;
+        if (vSpan > 0.0f) {
+            out.loop_perimeter_m = vSpan / medRate;
+        }
+    }
+
+    // Prefer integrating embedded normal map along V (reconstructs true 3D grouser bar relief).
+    DecodedRgba normImg{};
+    DecodedRgba albedoImg{};
+    bool hasNorm = false;
+    bool hasAlbedo = false;
+    if (trackPrim->material_index.has_value() && *trackPrim->material_index < asset.materials.size()) {
+        const auto& mat = asset.materials[*trackPrim->material_index];
+        if (mat.normal_texture.has_value()) {
+            const std::size_t ti = mat.normal_texture->texture_index;
+            if (ti < asset.textures.size() && asset.textures[ti].image_index.has_value()) {
+                const std::size_t ii = *asset.textures[ti].image_index;
+                if (ii < asset.images.size()) {
+                    hasNorm = decodePngRgba(asset.images[ii].encoded_bytes, normImg);
+                }
+            }
+        }
+        if (!hasNorm && mat.base_color_texture.has_value()) {
+            const std::size_t ti = mat.base_color_texture->texture_index;
+            if (ti < asset.textures.size() && asset.textures[ti].image_index.has_value()) {
+                const std::size_t ii = *asset.textures[ti].image_index;
+                if (ii < asset.images.size()) {
+                    hasAlbedo = decodePngRgba(asset.images[ii].encoded_bytes, albedoImg);
+                }
+            }
+        }
+    }
+
+    if (hasNorm && normImg.width > 0 && normImg.height > 0) {
+        out.used_texture_fallback = false;
+        const std::uint32_t sw = normImg.width;
+        const std::uint32_t sh = normImg.height;
+        std::vector<float> heightField(kW * kH, 0.0f);
+        std::vector<float> colSlope(kH, 0.0f);
+        for (std::size_t x = 0; x < kW; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);
+            const std::uint32_t ix = std::min(sw - 1u, static_cast<std::uint32_t>(u * static_cast<float>(sw)));
+            float meanSlope = 0.0f;
+            for (std::size_t y = 0; y < kH; ++y) {
+                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kH);
+                const std::uint32_t iy = std::min(sh - 1u, static_cast<std::uint32_t>(v * static_cast<float>(sh)));
+                const std::size_t off = (static_cast<std::size_t>(iy) * sw + ix) * 4u;
+                // dH/dV = -ny / max(nz, 0.25)
+                const float ny = (static_cast<float>(normImg.pixels[off + 1]) / 255.0f) * 2.0f - 1.0f;
+                const float nz = std::max(0.25f, (static_cast<float>(normImg.pixels[off + 2]) / 255.0f) * 2.0f - 1.0f);
+                colSlope[y] = -ny / nz;
+                meanSlope += colSlope[y];
+            }
+            meanSlope /= static_cast<float>(kH);
+            // Integrate periodic slope along V (remove DC bias so y=0 wraps cleanly to y=kH).
+            float accum = 0.0f;
+            float meanH = 0.0f;
+            for (std::size_t y = 0; y < kH; ++y) {
+                accum += (colSlope[y] - meanSlope);
+                heightField[y * kW + x] = accum;
+                meanH += accum;
+            }
+            meanH /= static_cast<float>(kH);
+            for (std::size_t y = 0; y < kH; ++y) {
+                heightField[y * kW + x] -= meanH;
+            }
+        }
+        float minH = std::numeric_limits<float>::max();
+        float maxH = -std::numeric_limits<float>::max();
+        for (float h : heightField) {
+            minH = std::min(minH, h);
+            maxH = std::max(maxH, h);
+        }
+        const float span = std::max(1.0e-5f, maxH - minH);
+        for (std::size_t i = 0; i < kW * kH; ++i) {
+            const float norm = std::clamp((heightField[i] - minH) / span, 0.0f, 1.0f);
+            out.pixels[i] = static_cast<std::uint8_t>(std::lround(norm * 255.0f));
+        }
+        return out;
+    }
+
+    if (hasAlbedo && albedoImg.width > 0 && albedoImg.height > 0) {
+        out.used_texture_fallback = true;
+        std::vector<float> lumaField(kW * kH, 0.5f);
+        float minL = std::numeric_limits<float>::max();
+        float maxL = -std::numeric_limits<float>::max();
+        for (std::size_t y = 0; y < kH; ++y) {
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kH);
+            for (std::size_t x = 0; x < kW; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);
+                const float l = sampleDecodedLuma(albedoImg, u, v);
+                lumaField[y * kW + x] = l;
+                minL = std::min(minL, l);
+                maxL = std::max(maxL, l);
+            }
+        }
+        const float span = std::max(1.0e-5f, maxL - minL);
+        for (std::size_t i = 0; i < kW * kH; ++i) {
+            const float norm = std::clamp((lumaField[i] - minL) / span, 0.0f, 1.0f);
+            out.pixels[i] = static_cast<std::uint8_t>(std::lround(norm * 255.0f));
+        }
+    }
+    return out;
+}
+
 } // namespace offroad::vehicle

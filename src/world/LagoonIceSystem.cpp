@@ -509,11 +509,12 @@ IceSample LagoonIceSystem::sampleAt(float worldX, float worldZ) const noexcept {
     out.grounded = (out.water_depth_m > 0.001f) &&
                    (out.thickness_m >= config_.grounded_min_thickness_m) &&
                    (out.thickness_m >= out.water_depth_m - config_.grounded_margin_m);
-    if (out.grounded) {
-        out.capacity_kg = 1.0e6f;
-    } else if (out.intact_mask > 0.1f && out.thickness_m > 0.0f) {
+    if (out.thickness_m > 0.0f) {
         const float hCm = out.thickness_m * 100.0f;
-        out.capacity_kg = config_.gold_coeff_a * hCm * hCm;
+        // Single continuous, monotonic bearing-capacity curve (Gold's formula).
+        // Bottom-fast shore ice keeps out.grounded=true to resist collapse without jumping cap to 1e6.
+        const float crackFactor = (out.intact_mask > 0.1f) ? 1.0f : std::clamp(out.intact_mask / 0.1f, 0.15f, 1.0f);
+        out.capacity_kg = config_.gold_coeff_a * hCm * hCm * crackFactor;
     }
     return out;
 }
@@ -542,6 +543,7 @@ bool LagoonIceSystem::fractureDisc(
 
     const float rSq = radiusM * radiusM;
     bool anyBroken = false;
+    bool anySignificantBreak = false;
     std::uint32_t spawnedHere = 0;
 
     for (int iz = minZ; iz <= maxZ; ++iz) {
@@ -559,6 +561,9 @@ bool LagoonIceSystem::fractureDisc(
                 continue;
             }
             const float depth = water_depth_m_[idx];
+            if (depth <= config_.grounded_min_thickness_m) {
+                continue; // Paper-thin shoreline mud skim is not floating ice
+            }
             const bool grounded = (depth > 0.001f) &&
                                   (h >= config_.grounded_min_thickness_m) &&
                                   (h >= depth - config_.grounded_margin_m);
@@ -572,7 +577,8 @@ bool LagoonIceSystem::fractureDisc(
             thickness_m_[idx] = 0.0f;
             refreeze_delay_sec_[idx] = config_.fracture_refreeze_delay_sec;
             anyBroken = true;
-            if (spawnedHere < 3u && h > 0.012f) {
+            anySignificantBreak = true;
+            if (spawnedHere < 5u && h > 0.012f) {
                 spawnChunk(cx, cz, h, pushDirX, pushDirZ, vehicleSpeedMps);
                 ++spawnedHere;
             }
@@ -580,8 +586,10 @@ bool LagoonIceSystem::fractureDisc(
     }
 
     if (anyBroken) {
-        breaking_this_step_ = true;
-        break_indicator_timer_sec_ = 0.45f;
+        if (anySignificantBreak) {
+            breaking_this_step_ = true;
+            break_indicator_timer_sec_ = 0.45f;
+        }
         const float amp = std::clamp(0.022f + 0.004f * std::abs(vehicleSpeedMps), 0.022f, 0.065f);
         recordWaveImpulse(worldX, worldZ, amp, 1.95f, 3.2f);
         std::size_t live = 0;
@@ -650,15 +658,22 @@ void LagoonIceSystem::spawnChunk(
     const float speed = std::clamp(vehicleSpeedMps, 0.5f, 10.0f);
 
     c.active = true;
-    c.pos = {worldX, config_.water_level_y - 0.015f, worldZ};
-    c.vel = {
-        nx * (0.45f * speed + 0.6f * r1) + latX * side * (0.9f + 0.3f * speed),
-        0.18f + 0.22f * r2,
-        nz * (0.45f * speed + 0.6f * r1) + latZ * side * (0.9f + 0.3f * speed)
+    // Push shards slightly outward along the lateral edge and spawn above the water plane
+    // so they are visibly thrown around the vehicle's hull/tracks instead of occluded underneath.
+    const float outOffset = 0.55f + 0.45f * r0;
+    c.pos = {
+        worldX + latX * side * outOffset,
+        config_.water_level_y + 0.03f + 0.05f * r2,
+        worldZ + latZ * side * outOffset
     };
-    const float slabW = 0.35f + 0.38f * r1;
-    const float slabL = 0.35f + 0.38f * r2;
-    const float slabH = std::clamp(thicknessM, 0.03f, 0.12f);
+    c.vel = {
+        nx * (0.50f * speed + 0.65f * r1) + latX * side * (1.25f + 0.35f * speed),
+        0.32f + 0.30f * r2,
+        nz * (0.50f * speed + 0.65f * r1) + latZ * side * (1.25f + 0.35f * speed)
+    };
+    const float slabW = 0.38f + 0.42f * r1;
+    const float slabL = 0.38f + 0.42f * r2;
+    const float slabH = std::clamp(thicknessM, 0.035f, 0.12f);
     c.base_scale = {slabW, slabH, slabL};
     c.rotation_rad = {(r0 - 0.5f) * 0.24f, r3 * 6.283185f, (r1 - 0.5f) * 0.24f};
     c.angular_vel_rad_s = {(r2 - 0.5f) * 1.4f, (r3 - 0.5f) * 1.6f, (r0 - 0.5f) * 1.4f};
@@ -681,7 +696,8 @@ void LagoonIceSystem::updateDiagnostics(float vehicleX, float vehicleZ, float lo
     diagnostics_.under_vehicle_capacity_kg = s.capacity_kg;
     diagnostics_.ice_entrapment = std::clamp(sanitizeFinite(iceEntrapment, 0.0f), 0.0f, 1.0f);
 
-    if (break_indicator_timer_sec_ > 0.0f) {
+    if (break_indicator_timer_sec_ > 0.0f && s.in_domain &&
+        (s.thickness_m > 0.005f || diagnostics_.ice_entrapment > 0.01f)) {
         diagnostics_.state = LagoonIceState::Breaking;
     } else if (s.in_domain && s.intact_mask > 0.25f && s.thickness_m > 0.005f) {
         diagnostics_.state = s.supportsLoadKg(loadMassKg)

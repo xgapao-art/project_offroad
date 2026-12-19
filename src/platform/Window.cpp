@@ -229,8 +229,10 @@ Window::Window(Window&& other) noexcept
     , precipitation_key_requested_(std::exchange(other.precipitation_key_requested_, std::nullopt))
     , focused_(std::exchange(other.focused_, false))
     , mouse_look_active_(std::exchange(other.mouse_look_active_, false))
+    , mouse_zoom_active_(std::exchange(other.mouse_zoom_active_, false))
     , mouse_delta_x_(std::exchange(other.mouse_delta_x_, 0.0f))
     , mouse_delta_y_(std::exchange(other.mouse_delta_y_, 0.0f))
+    , mouse_zoom_delta_y_(std::exchange(other.mouse_zoom_delta_y_, 0.0f))
     , last_error_(std::move(other.last_error_))
     , video_driver_(std::move(other.video_driver_))
     , mode_(other.mode_)
@@ -258,8 +260,10 @@ Window& Window::operator=(Window&& other) noexcept {
         precipitation_key_requested_ = std::exchange(other.precipitation_key_requested_, std::nullopt);
         focused_ = std::exchange(other.focused_, false);
         mouse_look_active_ = std::exchange(other.mouse_look_active_, false);
+        mouse_zoom_active_ = std::exchange(other.mouse_zoom_active_, false);
         mouse_delta_x_ = std::exchange(other.mouse_delta_x_, 0.0f);
         mouse_delta_y_ = std::exchange(other.mouse_delta_y_, 0.0f);
+        mouse_zoom_delta_y_ = std::exchange(other.mouse_zoom_delta_y_, 0.0f);
         last_error_ = std::move(other.last_error_);
         video_driver_ = std::move(other.video_driver_);
         mode_ = other.mode_;
@@ -290,7 +294,18 @@ void Window::setMouseLookActive(bool active) noexcept {
     mouse_delta_x_ = 0.0f;
     mouse_delta_y_ = 0.0f;
     if (window_) {
-        SDL_SetWindowRelativeMouseMode(window_, active);
+        SDL_SetWindowRelativeMouseMode(window_, mouse_look_active_ || mouse_zoom_active_);
+    }
+}
+
+void Window::setMouseZoomActive(bool active) noexcept {
+    if (mouse_zoom_active_ == active) {
+        return;
+    }
+    mouse_zoom_active_ = active;
+    mouse_zoom_delta_y_ = 0.0f;
+    if (window_) {
+        SDL_SetWindowRelativeMouseMode(window_, mouse_look_active_ || mouse_zoom_active_);
     }
 }
 
@@ -309,6 +324,7 @@ void Window::processEvent(const SDL_Event& event) {
             if (event.window.windowID == windowId) {
                 minimized_ = true;
                 setMouseLookActive(false);
+                setMouseZoomActive(false);
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
@@ -320,27 +336,36 @@ void Window::processEvent(const SDL_Event& event) {
             if (event.window.windowID == windowId) {
                 focused_ = false;
                 setMouseLookActive(false);
+                setMouseZoomActive(false);
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            if (event.button.windowID == windowId &&
-                event.button.button == SDL_BUTTON_LEFT &&
-                focused_) {
-                setMouseLookActive(true);
+            if (event.button.windowID == windowId && focused_) {
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    setMouseLookActive(true);
+                } else if (event.button.button == SDL_BUTTON_RIGHT) {
+                    setMouseZoomActive(true);
+                }
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (event.button.windowID == windowId &&
-                event.button.button == SDL_BUTTON_LEFT) {
-                setMouseLookActive(false);
+            if (event.button.windowID == windowId) {
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    setMouseLookActive(false);
+                } else if (event.button.button == SDL_BUTTON_RIGHT) {
+                    setMouseZoomActive(false);
+                }
             }
             break;
         case SDL_EVENT_MOUSE_MOTION:
-            if (event.motion.windowID == windowId &&
-                mouse_look_active_ &&
-                focused_) {
-                mouse_delta_x_ += event.motion.xrel;
-                mouse_delta_y_ += event.motion.yrel;
+            if (event.motion.windowID == windowId && focused_) {
+                if (mouse_look_active_) {
+                    mouse_delta_x_ += event.motion.xrel;
+                    mouse_delta_y_ += event.motion.yrel;
+                }
+                if (mouse_zoom_active_) {
+                    mouse_zoom_delta_y_ += event.motion.yrel;
+                }
             }
             break;
         case SDL_EVENT_WINDOW_RESTORED:
@@ -544,11 +569,19 @@ bool Window::isMouseLookActive() const noexcept {
     return mouse_look_active_;
 }
 
+bool Window::isMouseZoomActive() const noexcept {
+    return mouse_zoom_active_;
+}
+
 std::pair<float, float> Window::consumeMouseDelta() noexcept {
     return {
         std::exchange(mouse_delta_x_, 0.0f),
         std::exchange(mouse_delta_y_, 0.0f)
     };
+}
+
+float Window::consumeMouseZoomDeltaY() noexcept {
+    return std::exchange(mouse_zoom_delta_y_, 0.0f);
 }
 
 std::pair<int, int> Window::drawableSize() const noexcept {

@@ -774,6 +774,29 @@ add_test(
     COMMAND kirovets_k700_tests
 )
 
+add_executable(mt_lb_tests
+    mt_lb_test.cpp
+)
+
+target_compile_definitions(mt_lb_tests
+    PRIVATE
+        OFFROAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+target_link_libraries(mt_lb_tests
+    PRIVATE
+        project_offroad_assets
+        project_offroad_physics
+        project_offroad_vehicle
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Vehicle.MtLb"
+    COMMAND mt_lb_tests
+)
+
 add_executable(wheel_tread_baker_tests
     wheel_tread_baker_test.cpp
 )

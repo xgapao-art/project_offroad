@@ -7,6 +7,7 @@ layout(location = 3) in float inBladeSeed;
 layout(location = 4) in vec4 inShadowCoord;
 layout(location = 5) in float inColdFrost;
 layout(location = 6) in vec3 inWorldPos;
+layout(location = 7) in vec2 inIceFade; // x = clip_y, y = hide_factor [0..1]
 
 layout(set = 0, binding = 0) uniform sampler2DShadow shadowMap;
 layout(set = 0, binding = 1) uniform SceneUniforms {
@@ -54,6 +55,24 @@ float computeShadowFactor(vec4 shadowCoord, vec3 n, vec3 lightDir) {
 }
 
 void main() {
+    if (inWorldPos.y <= inIceFade.x && inIceFade.y > 0.001) {
+        float keepAlpha = 1.0 - inIceFade.y;
+        if (keepAlpha <= 0.001) {
+            discard;
+        }
+        const mat4 bayer4 = mat4(
+            vec4( 0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0),
+            vec4(12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0),
+            vec4( 3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0),
+            vec4(15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0)
+        );
+        ivec2 pix = ivec2(mod(gl_FragCoord.xy, 4.0));
+        float threshold = bayer4[pix.x][pix.y] + (0.5 / 16.0);
+        if (keepAlpha <= threshold) {
+            discard;
+        }
+    }
+
     vec3 n = normalize(inWorldNormal);
     if (!gl_FrontFacing) {
         n = -n;

@@ -35,6 +35,8 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 3) uniform sampler2D grassWheelDirMask;
 layout(set = 0, binding = 4) uniform sampler2D grassBodyMask;
+layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
+layout(set = 0, binding = 12) uniform sampler2D iceStateMap;
 
 layout(push_constant) uniform GrassPushConstants {
     vec4 cameraPosMaxDist; // xyz = camera world pos, w = fade-out max distance
@@ -49,6 +51,7 @@ layout(location = 3) out float outBladeSeed;
 layout(location = 4) out vec4 outShadowCoord;
 layout(location = 5) out float outColdFrost;
 layout(location = 6) out vec3 outWorldPos;
+layout(location = 7) out vec2 outIceFade; // x = clip_y, y = hide_factor [0..1]
 
 // Asymmetric gust envelope in [0, 1]: fast rise (0..0.22), slow damped recovery (0.22..1.0).
 float asymmetricGustPulse(float phase) {
@@ -70,6 +73,34 @@ void main() {
     float distFade = 1.0 - smoothstep(maxDist * 0.86, maxDist, distToCam);
     float snowCompaction = 1.0 - 0.14 * smoothstep(0.08, 0.34, scene.snowParams.x);
     float scale = baseScale * distFade * snowCompaction;
+
+    // Lagoon water & ice state at this tuft's root position.
+    float waterLevelY = scene.snowParams.w;
+    vec2 lagoonSpan = scene.lagoonBounds.zw - scene.lagoonBounds.xy;
+    bool inLagoon = (waterLevelY > -50.0) &&
+                    (lagoonSpan.x > 0.01) && (lagoonSpan.y > 0.01) &&
+                    (inInstPos.x >= scene.lagoonBounds.x) && (inInstPos.x <= scene.lagoonBounds.z) &&
+                    (inInstPos.z >= scene.lagoonBounds.y) && (inInstPos.z <= scene.lagoonBounds.w);
+    vec2 iceUV = inLagoon ? clamp((inInstPos.xz - scene.lagoonBounds.xy) / lagoonSpan, 0.0, 1.0) : vec2(0.0);
+    vec2 iceSample = inLagoon ? textureLod(iceStateMap, iceUV, 0.0).rg : vec2(0.0);
+    float iceThickM = iceSample.r * 0.25;
+    float iceIntact = iceSample.g;
+    // Smooth opacity ramp matched to water.frag (0 cm open water -> ~5.5 cm opaque ice; no binary pop-in/out).
+    float iceHideFactor = inLagoon
+        ? (smoothstep(0.004, 0.055, iceThickM) * smoothstep(0.18, 0.55, iceIntact))
+        : 0.0;
+    float iceTopY = waterLevelY;
+    if (inLagoon && scene.snowParams.x > 0.002 && iceIntact > 0.18) {
+        vec2 snowUV = clamp((inInstPos.xz - vec2(-80.0)) / 160.0, 0.0, 1.0);
+        vec4 snowSample = textureLod(snowMaskMap, snowUV, 0.0);
+        float snowOnIce = scene.snowParams.x * (1.0 - snowSample.r * 0.92) + snowSample.b * 0.90;
+        iceTopY += snowOnIce * smoothstep(0.35, 0.78, iceIntact);
+    }
+    bool tuftInIceZone = inLagoon && (inInstPos.y < iceTopY + 0.02);
+    float iceClipY = tuftInIceZone ? (iceTopY + 0.005) : -1.0e6;
+    if (tuftInIceZone && iceHideFactor >= 0.999 && (inInstPos.y + baseScale * 0.65) <= iceTopY) {
+        scale = 0.0;
+    }
 
     vec3 localPos = inLocalPos * scale;
     vec3 rotatedPos = vec3(
@@ -125,6 +156,12 @@ void main() {
     float tuftPhase = inInstStiffnessPhase.y;
 
     float windMask = (1.0 - wheelFlatten) * (1.0 - bodyBend * 0.65);
+    if (inLagoon && inInstPos.y < max(waterLevelY, iceTopY) + 0.02) {
+        // Zero open-air wind sway below waterline/ice top, and smoothly damp emerging stems as ice forms.
+        float surfY = max(waterLevelY, iceTopY);
+        float aboveSurface = smoothstep(surfY, surfY + 0.08, inInstPos.y + rotatedPos.y);
+        windMask *= aboveSurface * (1.0 - iceHideFactor);
+    }
     float bendWeight = pow(clamp(inHeightNorm, 0.0, 1.0), 1.70) / stiffness;
     vec2 windOffsetXZ = vec2(0.0);
     float windDropY = 0.0;
@@ -180,4 +217,5 @@ void main() {
     outShadowCoord = scene.lightViewProj * vec4(worldPos, 1.0);
     outColdFrost = clamp(pc.windParams.z, 0.0, 1.0);
     outWorldPos = worldPos;
+    outIceFade = vec2(iceClipY, iceHideFactor);
 }

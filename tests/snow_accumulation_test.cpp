@@ -706,6 +706,65 @@ int main() {
         assert(fs.windshield_snow_dust == 0.0f);
     }
 
+    // 15. In-place pivot hull snow sweeping (MT-LB 6.45x2.86m -> r=hypot(1.43, 3.225) ~ 3.53m)
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        snow.setUniformDepthForTest(1.10f, 0.15f);
+
+        const float halfW = 1.430f;
+        const float halfL = 3.225f;
+        const float underClear = 0.400f;
+        const float yawRate = 0.80f;
+        const float dt = 1.0f / 60.0f;
+        const int steps = static_cast<int>(std::ceil((2.0f * 3.14159265f) / (yawRate * dt)));
+        float angle = 0.0f;
+        bool sawPlowing = false;
+        float maxBerm = 0.0f;
+        for (int s = 0; s < steps; ++s) {
+            const float fx = -std::sin(angle);
+            const float fz = -std::cos(angle);
+            const auto res = snow.sweepPivotHullSnow(
+                dryX, dryZ,
+                fx, fz,
+                halfW, halfL,
+                underClear,
+                0.0f, 0.0f,
+                yawRate,
+                dt
+            );
+            sawPlowing = sawPlowing || res.actively_plowing;
+            maxBerm = std::max(maxBerm, res.pushed_berm_m);
+            angle += yawRate * dt;
+        }
+        assert(sawPlowing);
+        assert(maxBerm > 0.08f);
+
+        // Front/rear/side points at r = 3.0 m (well inside r=3.53 m sweep circle) must be carved down cleanly
+        const auto sN = snow.sampleAt(dryX, dryZ - 3.0f);
+        const auto sS = snow.sampleAt(dryX, dryZ + 3.0f);
+        const auto sE = snow.sampleAt(dryX + 3.0f, dryZ);
+        const auto sW = snow.sampleAt(dryX - 3.0f, dryZ);
+        assert(sN.cleared_factor > 0.50f);
+        assert(sS.cleared_factor > 0.50f);
+        assert(sE.cleared_factor > 0.50f);
+        assert(sW.cleared_factor > 0.50f);
+
+        // Outer perimeter ring just past r = 3.53 m must accumulate pushed berm snow
+        float maxRingBerm = 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            const float a = static_cast<float>(k) * (6.28318530f / 16.0f);
+            const auto sRing = snow.sampleAt(dryX + std::cos(a) * 3.85f, dryZ + std::sin(a) * 3.85f);
+            maxRingBerm = std::max(maxRingBerm, sRing.berm_height_m);
+        }
+        assert(maxRingBerm > 0.08f);
+
+        // Far untouched snow must stay pristine
+        const auto sFar = snow.sampleAt(dryX + 7.5f, dryZ);
+        assert(sFar.cleared_factor < 0.01f);
+        assert(sFar.berm_height_m < 0.01f);
+    }
+
     std::cout << "SnowAccumulationSystem tests passed.\n";
     return 0;
 }

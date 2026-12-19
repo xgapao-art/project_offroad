@@ -18,6 +18,8 @@ struct BakedWheelTreadMap {
     float outer_radius_m = 0.389f;
     float tread_width_m = 0.260f;
     float circumference_m = 2.44416f;
+    float uv_repeats_per_m = 0.0f;
+    float loop_perimeter_m = 0.0f;
     bool used_texture_fallback = false;
 };
 
@@ -27,6 +29,15 @@ struct BakedWheelTreadMap {
 [[nodiscard]] BakedWheelTreadMap bakeWheelTreadHeightMap(
     const offroad::assets::Asset& asset,
     std::string_view wheelNodeName = "Wheel_FL"
+);
+
+/// Automatically bakes a ground-imprint height map and physical tile dimensions from a
+/// tracked vehicle's track-belt mesh (e.g. "Track_L"). Prefers integrating the embedded
+/// normal texture along V (perpendicular to transverse grouser bars) and falls back to
+/// base-color luminance if no normal texture is present.
+[[nodiscard]] BakedWheelTreadMap bakeTrackedTreadHeightMap(
+    const offroad::assets::Asset& asset,
+    std::string_view trackNodeName = "Track_L"
 );
 
 } // namespace offroad::vehicle

@@ -2247,6 +2247,14 @@ int main(int argc, char** argv) {
         std::vector<UploadedPrimitive> primitives;
         std::array<std::optional<std::size_t>, 4> wheel_node_indices{};
         std::optional<std::size_t> rear_frame_node_index{};
+        std::optional<std::size_t> track_left_node{};
+        std::optional<std::size_t> track_right_node{};
+        std::array<std::optional<std::size_t>, 2> sprocket_nodes{};
+        std::array<std::array<float, 3>, 2> sprocket_local_pos{};
+        std::array<std::optional<std::size_t>, 2> idler_nodes{};
+        std::array<std::array<float, 3>, 2> idler_local_pos{};
+        std::array<std::optional<std::size_t>, 12> track_road_wheel_nodes{};
+        std::array<std::array<float, 3>, 12> track_road_wheel_local_pos{};
         std::array<std::array<float, 3>, 4> wheel_local_bbox_centers{};
         std::array<float, 4> wheel_radii{0.389f, 0.389f, 0.389f, 0.389f};
         std::array<float, 4> wheel_widths{0.260f, 0.260f, 0.260f, 0.260f};
@@ -2266,7 +2274,7 @@ int main(int argc, char** argv) {
         std::size_t mesh_count = 0;
         std::size_t material_count = 0;
     };
-    std::array<VehicleSlot, 2> vehicleSlots{};
+    std::array<VehicleSlot, 3> vehicleSlots{};
     std::size_t activeVehicleSlotIdx = 0;
     if (cli.vehicle_id.has_value()) {
         if (const auto parsedKind = offroad::vehicle::parseVehicleKind(*cli.vehicle_id)) {
@@ -2287,6 +2295,14 @@ int main(int argc, char** argv) {
     std::optional<offroad::audio::AudioSystem> audioSystem;
     std::array<std::optional<std::size_t>, 4> vehicleWheelNodeIndices{};
     std::optional<std::size_t> vehicleRearFrameNodeIndex{};
+    std::optional<std::size_t> vehicleTrackLeftNode{};
+    std::optional<std::size_t> vehicleTrackRightNode{};
+    std::array<std::optional<std::size_t>, 2> vehicleSprocketNodes{};
+    std::array<std::array<float, 3>, 2> vehicleSprocketLocalPos{};
+    std::array<std::optional<std::size_t>, 2> vehicleIdlerNodes{};
+    std::array<std::array<float, 3>, 2> vehicleIdlerLocalPos{};
+    std::array<std::optional<std::size_t>, 12> vehicleTrackRoadWheelNodes{};
+    std::array<std::array<float, 3>, 12> vehicleTrackRoadWheelLocalPos{};
     std::array<std::array<float, 3>, 4> vehicleWheelLocalBboxCenter{};
     auto syncActiveSlotVisuals = [&]() {
         const VehicleSlot& slot = activeSlot();
@@ -2299,6 +2315,14 @@ int main(int argc, char** argv) {
         envProbeHeightOffset = slot.env_probe_height_offset;
         vehicleWheelNodeIndices = slot.wheel_node_indices;
         vehicleRearFrameNodeIndex = slot.rear_frame_node_index;
+        vehicleTrackLeftNode = slot.track_left_node;
+        vehicleTrackRightNode = slot.track_right_node;
+        vehicleSprocketNodes = slot.sprocket_nodes;
+        vehicleSprocketLocalPos = slot.sprocket_local_pos;
+        vehicleIdlerNodes = slot.idler_nodes;
+        vehicleIdlerLocalPos = slot.idler_local_pos;
+        vehicleTrackRoadWheelNodes = slot.track_road_wheel_nodes;
+        vehicleTrackRoadWheelLocalPos = slot.track_road_wheel_local_pos;
         vehicleWheelLocalBboxCenter = slot.wheel_local_bbox_centers;
         wheelRadiiFromAsset = slot.wheel_radii;
         wheelWidthsFromAsset = slot.wheel_widths;
@@ -2543,8 +2567,9 @@ int main(int argc, char** argv) {
                       << trackMask->capabilityReport() << '\n';
 
             offroad::renderer::TrackMaskConfig profCfg = trackMaskConfig;
-            profCfg.resolution = 512;
+            profCfg.resolution = 2048;
             profCfg.use_overwrite_blend = true;
+            profCfg.use_rgba8_format = true;
             std::string profErr;
             trackProfileMask = offroad::renderer::VulkanTrackMask::createFromFiles(
                 *logicalDevice,
@@ -2605,7 +2630,7 @@ int main(int argc, char** argv) {
         }
 
         sceneDescriptors.device = logicalDevice->handle();
-        std::array<VkDescriptorSetLayoutBinding, 12> bindings{};
+        std::array<VkDescriptorSetLayoutBinding, 13> bindings{};
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[0].descriptorCount = 1;
@@ -2666,6 +2691,11 @@ int main(int argc, char** argv) {
         bindings[11].descriptorCount = 1;
         bindings[11].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
+        bindings[12].binding = 12;
+        bindings[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[12].descriptorCount = 1;
+        bindings[12].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
         VkDescriptorSetLayoutCreateInfo dslInfo{};
         dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dslInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
@@ -2678,7 +2708,7 @@ int main(int argc, char** argv) {
         const std::uint32_t framesInFlight = frameSync->framesInFlight();
         const std::uint32_t totalSceneSets = framesInFlight * 7u;
         std::array<VkDescriptorPoolSize, 2> poolSizes{};
-        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalSceneSets * 11u};
+        poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalSceneSets * 12u};
         poolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, totalSceneSets};
 
         VkDescriptorPoolCreateInfo poolInfo{};
@@ -3649,15 +3679,20 @@ int main(int argc, char** argv) {
         }
         {
             VkDescriptorImageInfo snowImgInfo{snowMaskGpu.sampler, snowMaskGpu.image_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo iceSceneImgInfo{lagoonIceGpu.sampler, lagoonIceGpu.image_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             for (VkDescriptorSet ds : sceneDescriptorSets) {
                 if (ds == VK_NULL_HANDLE) continue;
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &snowImgInfo, nullptr, nullptr};
-                vkUpdateDescriptorSets(logicalDevice->handle(), 1, &w, 0, nullptr);
+                std::array<VkWriteDescriptorSet, 2> ws{};
+                ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &snowImgInfo, nullptr, nullptr};
+                ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 12, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iceSceneImgInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(logicalDevice->handle(), static_cast<std::uint32_t>(ws.size()), ws.data(), 0, nullptr);
             }
             for (VkDescriptorSet ds : envCubemapDescriptorSets) {
                 if (ds == VK_NULL_HANDLE) continue;
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &snowImgInfo, nullptr, nullptr};
-                vkUpdateDescriptorSets(logicalDevice->handle(), 1, &w, 0, nullptr);
+                std::array<VkWriteDescriptorSet, 2> ws{};
+                ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &snowImgInfo, nullptr, nullptr};
+                ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 12, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iceSceneImgInfo, nullptr, nullptr};
+                vkUpdateDescriptorSets(logicalDevice->handle(), static_cast<std::uint32_t>(ws.size()), ws.data(), 0, nullptr);
             }
         }
 
@@ -4075,9 +4110,9 @@ int main(int argc, char** argv) {
 
         for (std::size_t slotIdx = 0; slotIdx < vehicleSlots.size(); ++slotIdx) {
             VehicleSlot& slot = vehicleSlots[slotIdx];
-            slot.spec = (slotIdx == 0)
-                ? offroad::vehicle::defender90Spec()
-                : offroad::vehicle::kirovetsK700Spec();
+            slot.spec = offroad::vehicle::vehicleSpecForKind(
+                static_cast<offroad::vehicle::VehicleKind>(slotIdx)
+            );
             slot.asset_path = resolveBaseRelativePath(std::filesystem::path(slot.spec.asset_relative_path));
             std::string vehicleAssetError;
             auto loadedVehicleAsset = offroad::assets::loadAssetFromFile(
@@ -4200,6 +4235,35 @@ int main(int argc, char** argv) {
                 slot.hierarchy->findNodeIndex("Wheel_RR")
             };
             slot.rear_frame_node_index = slot.hierarchy->findNodeIndex("Frame_Rear");
+            if (slot.spec.is_tracked) {
+                slot.track_left_node = slot.hierarchy->findNodeIndex("Track_L");
+                slot.track_right_node = slot.hierarchy->findNodeIndex("Track_R");
+                const char* sprocketNames[2]{"Sprocket_L", "Sprocket_R"};
+                const char* idlerNames[2]{"Idler_L", "Idler_R"};
+                for (std::size_t s = 0; s < 2; ++s) {
+                    slot.sprocket_nodes[s] = slot.hierarchy->findNodeIndex(sprocketNames[s]);
+                    if (slot.sprocket_nodes[s].has_value()) {
+                        const auto& wm = slot.hierarchy->nodeWorldMatrix(*slot.sprocket_nodes[s]);
+                        slot.sprocket_local_pos[s] = {wm[12], wm[13], wm[14]};
+                    }
+                    slot.idler_nodes[s] = slot.hierarchy->findNodeIndex(idlerNames[s]);
+                    if (slot.idler_nodes[s].has_value()) {
+                        const auto& wm = slot.hierarchy->nodeWorldMatrix(*slot.idler_nodes[s]);
+                        slot.idler_local_pos[s] = {wm[12], wm[13], wm[14]};
+                    }
+                }
+                const char* roadWheelNames[12]{
+                    "Wheel_L0", "Wheel_L1", "Wheel_L2", "Wheel_L3", "Wheel_L4", "Wheel_L5",
+                    "Wheel_R0", "Wheel_R1", "Wheel_R2", "Wheel_R3", "Wheel_R4", "Wheel_R5"
+                };
+                for (std::size_t rw = 0; rw < 12; ++rw) {
+                    slot.track_road_wheel_nodes[rw] = slot.hierarchy->findNodeIndex(roadWheelNames[rw]);
+                    if (slot.track_road_wheel_nodes[rw].has_value()) {
+                        const auto& wm = slot.hierarchy->nodeWorldMatrix(*slot.track_road_wheel_nodes[rw]);
+                        slot.track_road_wheel_local_pos[rw] = {wm[12], wm[13], wm[14]};
+                    }
+                }
+            }
             for (std::size_t w = 0; w < slot.wheel_node_indices.size(); ++w) {
                 if (slot.wheel_node_indices[w].has_value()) {
                     const auto& node = vAsset.nodes[*slot.wheel_node_indices[w]];
@@ -4246,14 +4310,27 @@ int main(int argc, char** argv) {
                 vAsset,
                 {0.0f, 0.0f, 0.0f}
             );
-            slot.tread_map = offroad::vehicle::bakeWheelTreadHeightMap(vAsset, "Wheel_FL");
-            std::cout << "Baked Wheel Tread [" << slot.spec.display_name << "]: "
-                      << offroad::vehicle::BakedWheelTreadMap::kWidth << "x"
-                      << offroad::vehicle::BakedWheelTreadMap::kHeight
-                      << " circ=" << slot.tread_map.circumference_m << "m"
-                      << " width=" << slot.tread_map.tread_width_m << "m"
-                      << " fallback=" << (slot.tread_map.used_texture_fallback ? "texture" : "3d_geometry")
-                      << '\n';
+            if (slot.spec.is_tracked) {
+                slot.tread_map = offroad::vehicle::bakeTrackedTreadHeightMap(vAsset, "Track_L");
+                std::cout << "Baked Tracked Tread [" << slot.spec.display_name << "]: "
+                          << offroad::vehicle::BakedWheelTreadMap::kWidth << "x"
+                          << offroad::vehicle::BakedWheelTreadMap::kHeight
+                          << " tile=" << slot.tread_map.circumference_m << "m"
+                          << " loop=" << slot.tread_map.loop_perimeter_m << "m"
+                          << " uvRep=" << slot.tread_map.uv_repeats_per_m << "/m"
+                          << " width=" << slot.tread_map.tread_width_m << "m"
+                          << " source=" << (slot.tread_map.used_texture_fallback ? "albedo_luma" : "normal_integrated")
+                          << '\n';
+            } else {
+                slot.tread_map = offroad::vehicle::bakeWheelTreadHeightMap(vAsset, "Wheel_FL");
+                std::cout << "Baked Wheel Tread [" << slot.spec.display_name << "]: "
+                          << offroad::vehicle::BakedWheelTreadMap::kWidth << "x"
+                          << offroad::vehicle::BakedWheelTreadMap::kHeight
+                          << " circ=" << slot.tread_map.circumference_m << "m"
+                          << " width=" << slot.tread_map.tread_width_m << "m"
+                          << " fallback=" << (slot.tread_map.used_texture_fallback ? "texture" : "3d_geometry")
+                          << '\n';
+            }
         }
 
         {
@@ -4261,7 +4338,7 @@ int main(int argc, char** argv) {
             treadHeightArrayGpu.device = logicalDevice->handle();
             constexpr std::uint32_t kTW = offroad::vehicle::BakedWheelTreadMap::kWidth;
             constexpr std::uint32_t kTH = offroad::vehicle::BakedWheelTreadMap::kHeight;
-            constexpr std::uint32_t kLayers = 2u;
+            constexpr std::uint32_t kLayers = 3u;
             const VkDeviceSize layerBytes = static_cast<VkDeviceSize>(kTW) * kTH;
             std::vector<std::uint8_t> combinedPixels(static_cast<std::size_t>(layerBytes) * kLayers, 0u);
             for (std::uint32_t li = 0; li < kLayers; ++li) {
@@ -4337,7 +4414,7 @@ int main(int argc, char** argv) {
                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kLayers}
                 };
                 vkCmdPipelineBarrier(upCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
-                std::array<VkBufferImageCopy, 2> copies{};
+                std::array<VkBufferImageCopy, kLayers> copies{};
                 for (std::uint32_t li = 0; li < kLayers; ++li) {
                     copies[li].bufferOffset = static_cast<VkDeviceSize>(li) * layerBytes;
                     copies[li].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, li, 1u};
@@ -4967,13 +5044,27 @@ int main(int argc, char** argv) {
         {0.0f, 1.0f, 0.0f}
     );
     offroad::renderer::SceneCameraController camera(initialFreeFlyCamera);
-    {
+    auto applyCameraConfigForSpec = [&](const offroad::vehicle::VehicleSpec& spec) {
         offroad::renderer::ThirdPersonCameraConfig tpCfg = camera.thirdPersonConfig();
-        tpCfg.follow_distance = activeSlot().spec.camera_follow_distance;
-        tpCfg.follow_height = activeSlot().spec.camera_follow_height;
-        tpCfg.target_height_offset = activeSlot().spec.camera_target_height_offset;
+        const float halfW = spec.chassis_half_extents[0];
+        const float halfH = spec.chassis_half_extents[1];
+        const float halfL = spec.chassis_half_extents[2];
+        tpCfg.follow_distance = spec.camera_follow_distance;
+        tpCfg.follow_height = spec.camera_follow_height;
+        tpCfg.target_height_offset = spec.camera_target_height_offset;
+        tpCfg.far_distance_mult = 1.85f;
+        tpCfg.far_height_mult = 2.15f;
+        tpCfg.side_distance = std::max(7.5f, halfL * 3.1f + halfW * 1.2f);
+        tpCfg.side_height = std::max(1.8f, spec.camera_target_height_offset * 1.25f + halfH * 0.45f);
+        tpCfg.top_down_height = std::max(30.0f, halfL * 10.5f + halfW * 4.5f);
+        tpCfg.min_ground_clearance = 1.15f;
+        tpCfg.min_vehicle_clearance_m = std::hypot(halfW, halfL) + 1.5f;
+        tpCfg.min_side_clearance_m = halfW + 2.2f;
+        tpCfg.min_zoom_scale = 0.40f;
+        tpCfg.max_zoom_scale = 2.60f;
         camera.setThirdPersonConfig(tpCfg);
-    }
+    };
+    applyCameraConfigForSpec(activeSlot().spec);
     auto lastFrameTime = std::chrono::steady_clock::now();
     offroad::renderer::FpsCounter fpsCounter;
     constexpr std::size_t kMaxOverlayVertices = 262144;
@@ -5123,6 +5214,21 @@ int main(int argc, char** argv) {
                         t.articulation_roll_deg
                     );
                 }
+                std::array<char, 96> trackBuf{};
+                if (t.is_tracked) {
+                    unsigned groundedTrackWheels = 0u;
+                    for (std::size_t tw = 0; tw < t.track_wheel_count && tw < 12; ++tw) {
+                        if (t.track_wheel_contact[tw]) ++groundedTrackWheels;
+                    }
+                    std::snprintf(
+                        trackBuf.data(),
+                        trackBuf.size(),
+                        "\nTRACK: L v=%+.2fm/s r=%+.2f d=%+.1fm | R v=%+.2fm/s r=%+.2f d=%+.1fm | %u/12",
+                        t.track_linear_vel_mps[0], t.track_ratio[0], t.track_scroll_dist_m[0],
+                        t.track_linear_vel_mps[1], t.track_ratio[1], t.track_scroll_dist_m[1],
+                        groundedTrackWheels
+                    );
+                }
                 const int diagWritten = std::snprintf(
                     overlayTextBuf.data() + textLen,
                     overlayTextBuf.size() - textLen,
@@ -5141,7 +5247,7 @@ int main(int argc, char** argv) {
                     "WIND dir=(%+.2f,%+.2f) base=%.2fm/s gust=%.2fm/s eff=%.2fm/s\n"
                     "ICE: max=%.1fcm under=%.1fcm cap=%.0fkg %s\n"
                     "PRECIP: mode=%s lvl=%d rain=%.2f snow=%.2f hail=%.2f n=%u drift=(%+.2f,%+.2f)m/s\n"
-                    "SNOW: depth=%.1fcm cap=%.1fcm pile=%.2fm3 wet=%.0f%% under=%.1fcm wheels=%u/4 %s%s%s",
+                    "SNOW: depth=%.1fcm cap=%.1fcm pile=%.2fm3 wet=%.0f%% under=%.1fcm wheels=%u/4 %s%s%s%s",
                     t.wheels[0].label, t.wheels[0].suspension_length_m, t.wheels[0].compression_norm * 100.0f,
                     t.wheels[0].spring_force_n, t.wheels[0].angular_velocity_rad_s, t.wheels[0].wheel_sinkage_m, t.wheels[0].has_contact ? "HIT" : "AIR",
                     t.wheels[1].label, t.wheels[1].suspension_length_m, t.wheels[1].compression_norm * 100.0f,
@@ -5195,7 +5301,8 @@ int main(int argc, char** argv) {
                     snowDiag.under_wheel_count,
                     snowStateStr,
                     snowDiag.actively_plowing ? " PLOW" : "",
-                    snowDiag.underbody_stuck ? " STUCK/BELLY" : ""
+                    snowDiag.underbody_stuck ? " STUCK/BELLY" : "",
+                    trackBuf.data()
                 );
                 if (diagWritten > 0) {
                     textLen = std::min(
@@ -5343,7 +5450,11 @@ int main(int argc, char** argv) {
     std::vector<offroad::renderer::StaticMeshDrawCommand> vehicleDrawCommands;
     drawCommands.reserve(uploadedPrimitives.size());
     float vehicleSnowCover = 0.0f;
+    std::array<float, 2> trackFrostCover{0.0f, 0.0f};
     offroad::world::VehicleFrontSnowState frontSnowState{};
+    float lmbDragAccumPx = 0.0f;
+    bool wasLmbMouseLookDown = false;
+    bool wasRmbZoomDown = false;
 
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
     while (!window->shouldClose()) {
@@ -5389,10 +5500,14 @@ int main(int argc, char** argv) {
             }
         }
         if (window->consumeFourWheelDriveToggleRequested() && physicsWorld) {
-            physicsWorld->toggleFourWheelDrive();
+            if (!activeSlot().spec.is_tracked) {
+                physicsWorld->toggleFourWheelDrive();
+            }
         }
         if (window->consumeDiffLockToggleRequested() && physicsWorld) {
-            physicsWorld->toggleDiffLocks();
+            if (!activeSlot().spec.is_tracked) {
+                physicsWorld->toggleDiffLocks();
+            }
         }
         if (window->consumeVehicleRecoverRequested() && physicsWorld && physicsWorld->hasChassisBody()) {
             physicsWorld->recoverVehicleInPlace();
@@ -5411,12 +5526,18 @@ int main(int argc, char** argv) {
                 vHier->updateWorldTransforms();
             }
         }
+        static bool savedWheeled4wd = false;
+        static bool savedWheeledDiffLock = false;
+        static bool savedWheeledLowRange = false;
         if (window->consumeVehicleSwitchRequested() && physicsWorld) {
             const std::size_t nextIdx = (activeVehicleSlotIdx + 1) % vehicleSlots.size();
+            const bool prevWasTracked = activeSlot().spec.is_tracked;
             const bool wasPaused = physicsWorld->isPaused();
-            const bool was4wd = physicsWorld->isFourWheelDrive();
-            const bool wasDiffLock = physicsWorld->isDiffLocksEnabled();
-            const bool wasLowRange = physicsWorld->isLowRange();
+            if (!prevWasTracked) {
+                savedWheeled4wd = physicsWorld->isFourWheelDrive();
+                savedWheeledDiffLock = physicsWorld->isDiffLocksEnabled();
+                savedWheeledLowRange = physicsWorld->isLowRange();
+            }
             float spawnX = 6.0f;
             float spawnZ = 4.0f;
             float yawRad = 0.0f;
@@ -5448,18 +5569,19 @@ int main(int argc, char** argv) {
             }
             physicsWorld->teleportVehicleTo({spawnX, safeSpawnY, spawnZ}, yawRad);
             physicsWorld->setPaused(wasPaused);
-            physicsWorld->setFourWheelDrive(was4wd);
-            physicsWorld->setDiffLocks(wasDiffLock);
-            physicsWorld->setLowRange(wasLowRange);
-            syncActiveSlotVisuals();
-            {
-                offroad::renderer::ThirdPersonCameraConfig tpCfg = camera.thirdPersonConfig();
-                tpCfg.follow_distance = nextSlot.spec.camera_follow_distance;
-                tpCfg.follow_height = nextSlot.spec.camera_follow_height;
-                tpCfg.target_height_offset = nextSlot.spec.camera_target_height_offset;
-                camera.setThirdPersonConfig(tpCfg);
+            if (nextSlot.spec.is_tracked) {
+                physicsWorld->setFourWheelDrive(true);
+                physicsWorld->setDiffLocks(true);
+                physicsWorld->setLowRange(false);
+            } else {
+                physicsWorld->setFourWheelDrive(savedWheeled4wd);
+                physicsWorld->setDiffLocks(savedWheeledDiffLock);
+                physicsWorld->setLowRange(savedWheeledLowRange);
             }
+            syncActiveSlotVisuals();
+            applyCameraConfigForSpec(nextSlot.spec);
             vehicleSnowCover = 0.0f;
+            trackFrostCover.fill(0.0f);
             frontSnowState = {};
             exhaustSmokeSystem.reset();
             std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
@@ -5517,6 +5639,7 @@ int main(int argc, char** argv) {
             snowAccumulationSystem.reset();
             snowMaskGpu.gpu_initialized = false;
             vehicleSnowCover = 0.0f;
+            trackFrostCover.fill(0.0f);
             frontSnowState = {};
             precipitationSystem.reset();
             exhaustSmokeSystem.reset();
@@ -5688,6 +5811,23 @@ int main(int argc, char** argv) {
                 vehicleSnowCover = std::max(0.0f, vehicleSnowCover - meltRate * snowDt);
             }
             vehicleSnowCover = std::min(vehicleSnowCover, std::clamp(globalSnowDepth / 0.02f, 0.0f, 1.0f));
+            if (activeSlot().spec.is_tracked && vtSnowState.valid) {
+                for (std::size_t s = 0; s < 2; ++s) {
+                    const float beltSpeed = std::abs(vtSnowState.track_linear_vel_mps[s]);
+                    if (beltSpeed > 0.05f) {
+                        trackFrostCover[s] = std::max(0.0f, trackFrostCover[s] - beltSpeed * snowDt * 1.85f);
+                    } else if (airTempC <= 0.5f && snowFallRate > 1.0e-4f) {
+                        trackFrostCover[s] = std::min(1.0f, trackFrostCover[s] + 0.10f * snowFallRate * snowDt);
+                    }
+                    if (airTempC > 0.0f || rainFallRate > 1.0e-4f) {
+                        const float meltRate = 0.035f + 0.015f * std::max(0.0f, airTempC) + 0.08f * rainFallRate;
+                        trackFrostCover[s] = std::max(0.0f, trackFrostCover[s] - meltRate * snowDt);
+                    }
+                    trackFrostCover[s] = std::min(trackFrostCover[s], std::clamp(globalSnowDepth / 0.02f, 0.0f, 1.0f));
+                }
+            } else {
+                trackFrostCover.fill(0.0f);
+            }
 
             // Front bumper/grille packing, hood/wing bow wave & lower windshield snow dusting (persistent when parked)
             float frontEffectiveSnowDepthM = globalSnowDepth;
@@ -5760,6 +5900,7 @@ int main(int argc, char** argv) {
         float driveTarget = 0.0f;
         bool placementMoved = false;
         const auto [mouseDeltaX, mouseDeltaY] = window->consumeMouseDelta();
+        const float mouseZoomDeltaY = window->consumeMouseZoomDeltaY();
         if (window->isFocused()) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             if (keys) {
@@ -5826,12 +5967,42 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (camera.mode() == offroad::renderer::CameraMode::FreeFly &&
-                window->isMouseLookActive()) {
-                cameraInput.look_delta_x = mouseDeltaX;
-                cameraInput.look_delta_y = mouseDeltaY;
+            const bool lmbDown = window->isMouseLookActive();
+            if (lmbDown) {
+                if (!wasLmbMouseLookDown) {
+                    lmbDragAccumPx = 0.0f;
+                }
+                if (camera.mode() != offroad::renderer::CameraMode::FreeFly) {
+                    // Detach from follow/side/top-down modes only after a deliberate drag (>= 4 px),
+                    // leaving stationary clicks on the current camera mode.
+                    lmbDragAccumPx += std::hypot(mouseDeltaX, mouseDeltaY);
+                    if (lmbDragAccumPx >= 4.0f) {
+                        camera.setMode(offroad::renderer::CameraMode::FreeFly);
+                        lmbDragAccumPx = 0.0f;
+                        // Avoid a first-frame look spike on the handoff frame; subsequent frames drag smoothly.
+                        cameraInput.look_delta_x = 0.0f;
+                        cameraInput.look_delta_y = 0.0f;
+                    }
+                } else {
+                    cameraInput.look_delta_x = mouseDeltaX;
+                    cameraInput.look_delta_y = mouseDeltaY;
+                }
+            } else {
+                lmbDragAccumPx = 0.0f;
             }
+            wasLmbMouseLookDown = lmbDown;
+            const bool rmbDown = window->isMouseZoomActive();
+            if (rmbDown) {
+                // Skip first-frame dy on button-down to avoid an initial jump.
+                if (wasRmbZoomDown) {
+                    cameraInput.zoom_delta_y = mouseZoomDeltaY;
+                }
+            }
+            wasRmbZoomDown = rmbDown;
         } else {
+            lmbDragAccumPx = 0.0f;
+            wasLmbMouseLookDown = false;
+            wasRmbZoomDown = false;
             windSystem.updateTemperatureInput(false, false, 0.0f);
         }
 
@@ -6151,16 +6322,68 @@ int main(int argc, char** argv) {
                         physicsWorld->interpolatedRearChassisWorldMatrix()
                     );
                 }
-                for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
-                    if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
-                        auto wMat = physicsWorld->interpolatedWheelWorldMatrix(w);
-                        if (vtRender.valid) {
-                            wMat[13] -= vtRender.wheels[w].wheel_sinkage_m;
-                        }
+                if (vtRender.is_tracked) {
+                    const auto rootMat = physicsWorld->interpolatedChassisWorldMatrix();
+                    const auto& spec = activeSlot().spec;
+                    auto makeLocalRotX = [](const std::array<float, 3>& pos, float angleRad) {
+                        const float c = std::cos(angleRad);
+                        const float s = std::sin(angleRad);
+                        return std::array<float, 16>{
+                            1.0f, 0.0f, 0.0f, 0.0f,
+                            0.0f, c,    s,    0.0f,
+                            0.0f, -s,   c,    0.0f,
+                            pos[0], pos[1], pos[2], 1.0f
+                        };
+                    };
+                    const float wheelR = std::max(0.05f, spec.wheel_radius_m);
+                    const float sprocketR = std::max(0.05f, spec.track_sprocket_radius_m);
+                    const float idlerR = std::max(0.05f, spec.track_idler_radius_m);
+                    for (std::size_t rw = 0; rw < 12; ++rw) {
+                        if (!vehicleTrackRoadWheelNodes[rw].has_value()) continue;
+                        const std::size_t side = (rw < 6) ? 0u : 1u;
+                        const float angle = -vtRender.track_scroll_dist_m[side] / wheelR;
                         vHier->setNodeWorldMatrixOverride(
-                            *vehicleWheelNodeIndices[w],
-                            wMat
+                            *vehicleTrackRoadWheelNodes[rw],
+                            offroad::renderer::mulMat4(
+                                rootMat,
+                                makeLocalRotX(vehicleTrackRoadWheelLocalPos[rw], angle)
+                            )
                         );
+                    }
+                    for (std::size_t s = 0; s < 2; ++s) {
+                        if (vehicleSprocketNodes[s].has_value()) {
+                            const float angle = -vtRender.track_scroll_dist_m[s] / sprocketR;
+                            vHier->setNodeWorldMatrixOverride(
+                                *vehicleSprocketNodes[s],
+                                offroad::renderer::mulMat4(
+                                    rootMat,
+                                    makeLocalRotX(vehicleSprocketLocalPos[s], angle)
+                                )
+                            );
+                        }
+                        if (vehicleIdlerNodes[s].has_value()) {
+                            const float angle = -vtRender.track_scroll_dist_m[s] / idlerR;
+                            vHier->setNodeWorldMatrixOverride(
+                                *vehicleIdlerNodes[s],
+                                offroad::renderer::mulMat4(
+                                    rootMat,
+                                    makeLocalRotX(vehicleIdlerLocalPos[s], angle)
+                                )
+                            );
+                        }
+                    }
+                } else {
+                    for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
+                        if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
+                            auto wMat = physicsWorld->interpolatedWheelWorldMatrix(w);
+                            if (vtRender.valid) {
+                                wMat[13] -= vtRender.wheels[w].wheel_sinkage_m;
+                            }
+                            vHier->setNodeWorldMatrixOverride(
+                                *vehicleWheelNodeIndices[w],
+                                wMat
+                            );
+                        }
                     }
                 }
             }
@@ -6170,11 +6393,29 @@ int main(int argc, char** argv) {
         {
             std::array<float, 3> vehPos{6.0f, 1.0f, 4.0f};
             std::array<float, 3> vehFwd{0.0f, 0.0f, -1.0f};
+            offroad::renderer::CameraVehicleMotion camMotion{};
+            if (loadedTerrainData) {
+                camMotion.sample_terrain_height = [](float x, float z, void* ud) -> float {
+                    return static_cast<const offroad::world::TerrainData*>(ud)->sampleHeight(x, z);
+                };
+                camMotion.terrain_user_data = const_cast<offroad::world::TerrainData*>(&(*loadedTerrainData));
+            }
             if (physicsWorld && physicsWorld->hasChassisBody()) {
                 vehPos = physicsWorld->interpolatedChassisPosition();
                 vehFwd = physicsWorld->interpolatedChassisForward();
+                const auto vtCam = physicsWorld->vehicleTelemetry();
+                if (vtCam.valid) {
+                    camMotion.reverse_gear_active = (vtCam.current_gear < 0);
+                    camMotion.forward_gear_active = (vtCam.current_gear > 0);
+                    const auto cVel = physicsWorld->chassisLinearVelocity();
+                    const float hLen = std::hypot(vehFwd[0], vehFwd[2]);
+                    if (hLen > 1.0e-4f) {
+                        camMotion.signed_forward_speed_mps =
+                            (cVel[0] * vehFwd[0] + cVel[2] * vehFwd[2]) / hLen;
+                    }
+                }
             }
-            camera.update(cameraInput, vehPos, vehFwd, deltaSeconds);
+            camera.update(cameraInput, vehPos, vehFwd, deltaSeconds, camMotion);
         }
         {
             offroad::world::PrecipitationUpdateInput precipIn{};
@@ -6540,7 +6781,8 @@ int main(int argc, char** argv) {
                             }
                             const float rimSpeed = angSpeed * kWheelRadius;
                             const float slip = std::abs(wt.longitudinal_slip);
-                            if (rimSpeed <= 0.6f && slip <= 0.12f) {
+                            const float minRimSpeed = activeSlot().spec.is_tracked ? 0.25f : 0.6f;
+                            if (rimSpeed <= minRimSpeed && slip <= 0.12f) {
                                 continue;
                             }
                             const float surfaceGripFactor = vehicleWetness.has_active ? 1.0f : 0.70f;
@@ -6553,11 +6795,23 @@ int main(int argc, char** argv) {
                             const bool onSnow = !snowAtWheel.on_open_water && snowAtWheel.effective_depth_m > 0.010f;
                             const bool onSand = !onSnow && wt.sand_factor > 0.35f;
                             if (onSnow) {
-                                // Snow-covered ground/ice coats tire tread & sidewalls in white snow instead of brown mud
+                                // Snow-covered ground/ice coats tire tread & sidewalls in white snow instead of brown mud.
+                                // Heavy steel-tracked belts pack snow much faster in deep snow than wheeled rubber tires.
                                 const float snowBoost = 0.75f + std::min(slip, 1.2f) * 1.15f;
+                                const bool isTrackedSnow = activeSlot().spec.is_tracked;
+                                const float snowDepthBoost = isTrackedSnow
+                                    ? std::clamp(snowAtWheel.effective_depth_m / 0.16f, 0.70f, 2.20f)
+                                    : 1.0f;
+                                const float trackedMinDelta = (isTrackedSnow && snowAtWheel.effective_depth_m > 0.04f)
+                                    ? (0.14f * snowDepthBoost * clampedDt)
+                                    : 0.0f;
+                                const float coatDelta = isTrackedSnow
+                                    ? std::max(trackedMinDelta, sprayAmount * snowBoost * 3.80f)
+                                    : (sprayAmount * snowBoost * 1.45f);
+                                const float coatCap = isTrackedSnow ? 0.96f : 0.88f;
                                 vehicleWetness.wheel_snow_coat[w] = std::min(
-                                    0.88f,
-                                    vehicleWetness.wheel_snow_coat[w] + sprayAmount * snowBoost * 1.45f
+                                    coatCap,
+                                    vehicleWetness.wheel_snow_coat[w] + coatDelta
                                 );
                                 vehicleWetness.wheel_sand_dust[w] = std::max(0.0f, vehicleWetness.wheel_sand_dust[w] - sprayAmount * 1.2f);
                                 vehicleWetness.wheel_outer_mud[w] = std::max(0.0f, vehicleWetness.wheel_outer_mud[w] - sprayAmount * 0.9f);
@@ -6877,11 +7131,21 @@ int main(int argc, char** argv) {
                         sceneUniforms.wheel_center_local[w][1] = invMat[1] * wx + invMat[5] * wy + invMat[9]  * wz + invMat[13];
                         sceneUniforms.wheel_center_local[w][2] = invMat[2] * wx + invMat[6] * wy + invMat[10] * wz + invMat[14];
                         sceneUniforms.wheel_center_local[w][3] = 1.0f;
+                    } else if (activeSlot().spec.is_tracked) {
+                        // Populate MT-LB corner road-wheel positions so hull side snow/sand coating
+                        // tracks the full 6.45 m flank instead of collapsing to origin (0, 0, 0).
+                        constexpr std::size_t kCornerRoadWheelIdx[4]{0u, 6u, 5u, 11u};
+                        const auto& lc = vehicleTrackRoadWheelLocalPos[kCornerRoadWheelIdx[w]];
+                        sceneUniforms.wheel_center_local[w][0] = lc[0];
+                        sceneUniforms.wheel_center_local[w][1] = lc[1];
+                        sceneUniforms.wheel_center_local[w][2] = lc[2];
                     }
                 }
             }
             sceneUniforms.wheel_center_local[0][3] = frontSnowState.hood_snow_wave;
             sceneUniforms.wheel_center_local[1][3] = frontSnowState.windshield_snow_dust;
+            sceneUniforms.wheel_center_local[2][3] = activeSlot().spec.is_tracked ? trackFrostCover[0] : 0.0f;
+            sceneUniforms.wheel_center_local[3][3] = activeSlot().spec.is_tracked ? trackFrostCover[1] : 0.0f;
             sceneUniforms.vehicle_bounds_min[3] = frontSnowState.grille_snow_pack;
             sceneUniforms.vehicle_bounds_max[3] =
                 (activeVehicle() && vehicleWetness.image != VK_NULL_HANDLE &&
@@ -6893,7 +7157,7 @@ int main(int argc, char** argv) {
             sceneUniforms.snow_params[1] = snowAccumulationSystem.wetness();
             sceneUniforms.snow_params[2] = vehicleSnowCover;
             sceneUniforms.snow_params[3] = waterLagoonConfig.enabled ? waterLagoonConfig.water_level_y : -100.0f;
-            for (std::size_t li = 0; li < 2; ++li) {
+            for (std::size_t li = 0; li < 3; ++li) {
                 const auto& tm = vehicleSlots[li].tread_map;
                 sceneUniforms.tread_params[li][0] = 1.0f / std::max(0.25f, tm.circumference_m);
                 sceneUniforms.tread_params[li][1] = std::max(0.10f, tm.tread_width_m);
@@ -6902,6 +7166,20 @@ int main(int argc, char** argv) {
             }
             // Store active vehicle's actual wheel outer radius in tread_params[0].w for wheel-local radial wetness/mud
             sceneUniforms.tread_params[0][3] = std::max(0.10f, wheelRadiiFromAsset[0]);
+            if (physicsWorld && activeSlot().spec.is_tracked) {
+                const auto vtScroll = physicsWorld->vehicleTelemetry();
+                const float bakedUvRep = activeSlot().tread_map.uv_repeats_per_m;
+                const float uvRep = (bakedUvRep > 0.05f) ? bakedUvRep : activeSlot().spec.track_uv_repeats_per_m;
+                sceneUniforms.track_uv_scroll[0] = vtScroll.track_scroll_dist_m[0] * uvRep;
+                sceneUniforms.track_uv_scroll[1] = vtScroll.track_scroll_dist_m[1] * uvRep;
+                sceneUniforms.track_uv_scroll[2] = activeSlot().spec.track_sprocket_radius_m;
+                sceneUniforms.track_uv_scroll[3] = activeSlot().spec.track_idler_radius_m;
+            } else {
+                sceneUniforms.track_uv_scroll[0] = 0.0f;
+                sceneUniforms.track_uv_scroll[1] = 0.0f;
+                sceneUniforms.track_uv_scroll[2] = 0.0f;
+                sceneUniforms.track_uv_scroll[3] = 0.0f;
+            }
             if (waterLagoonConfig.enabled) {
                 sceneUniforms.lagoon_bounds[0] = waterLagoonConfig.world_min_x;
                 sceneUniforms.lagoon_bounds[1] = waterLagoonConfig.world_min_z;
@@ -6980,8 +7258,43 @@ int main(int argc, char** argv) {
                     prim.vehicle_node_index == vehicleRearFrameNodeIndex) {
                     cmd.push_constants.flags[3] |= 0x80u;
                 }
+                if (activeSlot().spec.is_tracked && prim.vehicle_node_index.has_value()) {
+                    if (vehicleTrackLeftNode.has_value() && prim.vehicle_node_index == vehicleTrackLeftNode) {
+                        cmd.push_constants.flags[3] |= 0x10000000u;
+                    } else if (vehicleTrackRightNode.has_value() && prim.vehicle_node_index == vehicleTrackRightNode) {
+                        cmd.push_constants.flags[3] |= 0x20000000u;
+                    } else if ((cmd.push_constants.flags[3] & 0x40u) == 0u) {
+                        bool matchedTrackedRot = false;
+                        for (std::size_t rw = 0; rw < vehicleTrackRoadWheelNodes.size(); ++rw) {
+                            if (vehicleTrackRoadWheelNodes[rw] == prim.vehicle_node_index) {
+                                const bool isRight = (rw >= 6u);
+                                const bool isRear = ((rw % 6u) >= 3u);
+                                const std::uint32_t wheelSlot = (isRear ? 2u : 0u) + (isRight ? 1u : 0u) + 1u;
+                                cmd.push_constants.flags[3] |= (wheelSlot << 24u);
+                                matchedTrackedRot = true;
+                                break;
+                            }
+                        }
+                        if (!matchedTrackedRot) {
+                            for (std::size_t s = 0; s < 2; ++s) {
+                                if (vehicleSprocketNodes[s] == prim.vehicle_node_index) {
+                                    const std::uint32_t wheelSlot = (s == 0u) ? 1u : 2u;
+                                    cmd.push_constants.flags[3] |= (wheelSlot << 24u) | 0x40000000u;
+                                    matchedTrackedRot = true;
+                                    break;
+                                }
+                                if (vehicleIdlerNodes[s] == prim.vehicle_node_index) {
+                                    const std::uint32_t wheelSlot = (s == 0u) ? 3u : 4u;
+                                    cmd.push_constants.flags[3] |= (wheelSlot << 24u) | 0x80000000u;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 // Pack exact wheel index (1..4) in unused upper bits 24..27 when dither fade (0x40) is off
-                if ((cmd.push_constants.flags[3] & 0x40u) == 0u && prim.vehicle_node_index.has_value()) {
+                if (!activeSlot().spec.is_tracked &&
+                    (cmd.push_constants.flags[3] & 0x40u) == 0u && prim.vehicle_node_index.has_value()) {
                     for (std::size_t wi = 0; wi < vehicleWheelNodeIndices.size(); ++wi) {
                         if (vehicleWheelNodeIndices[wi] == prim.vehicle_node_index) {
                             cmd.push_constants.flags[3] |= (static_cast<std::uint32_t>(wi + 1u) << 24u);
@@ -7457,10 +7770,17 @@ int main(int argc, char** argv) {
             if (!newTrackSegments.empty()) {
                 trackMask->enqueueSegments(newTrackSegments);
                 if (trackProfileMask) {
+                    static int lastLoggedProfId = -1;
                     std::vector<offroad::world::TireTrackSegment> profileSegs = newTrackSegments;
                     for (auto& ps : profileSegs) {
                         ps.compaction_intensity = static_cast<float>(ps.tread_profile_id) / 255.0f;
                         ps.slip_intensity = std::clamp(ps.base_wheel_width_m, 0.05f, 1.0f);
+                    }
+                    if (!profileSegs.empty() && static_cast<int>(profileSegs[0].tread_profile_id) != lastLoggedProfId) {
+                        lastLoggedProfId = static_cast<int>(profileSegs[0].tread_profile_id);
+                        std::cout << "TrackProfile stamp: id=" << lastLoggedProfId
+                                  << " enc=" << profileSegs[0].compaction_intensity
+                                  << " width=" << profileSegs[0].slip_intensity << "m\n";
                     }
                     trackProfileMask->enqueueSegments(profileSegs);
                 }
@@ -7720,7 +8040,10 @@ int main(int argc, char** argv) {
             waterDrawData.push_constants.wind_params[0] = windSt.direction_xz[0];
             waterDrawData.push_constants.wind_params[1] = windSt.direction_xz[1];
             waterDrawData.push_constants.wind_params[2] = windSt.effective_speed_mps;
-            waterDrawData.push_constants.wind_params[3] = 0.0f;
+            waterDrawData.push_constants.wind_params[3] =
+                (vehicleSlots[2].tread_map.uv_repeats_per_m > 0.05f)
+                    ? vehicleSlots[2].tread_map.uv_repeats_per_m
+                    : (1.0f / std::max(0.25f, vehicleSlots[2].tread_map.circumference_m));
             waterDrawData.push_constants.wind_ripple_offset[0] = windSt.water_ripple_offset_xz[0];
             waterDrawData.push_constants.wind_ripple_offset[1] = windSt.water_ripple_offset_xz[1];
             waterDrawData.push_constants.wind_ripple_offset[2] = snowAccumulationSystem.depthMeters();

@@ -479,6 +479,7 @@ set(PROJECT_OFFROAD_STAGED_ASSETS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/tree_conifer_lowpoly.glb"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/defender90_prototype01.glb"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/kirovets_k700.glb"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/mt_lb.glb"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/diesel_candidate03_loop_81p5-87s.wav"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_01_idle_0-6s.wav"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/audio/drive2_acceleration_candidate_09-16s.wav"
@@ -510,6 +511,9 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/kirovets_k700.glb"
         "$<TARGET_FILE_DIR:project_offroad>/assets/vehicles/kirovets_k700.glb"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/mt_lb.glb"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/vehicles/mt_lb.glb"
     COMMAND ${CMAKE_COMMAND} -E make_directory
         "$<TARGET_FILE_DIR:project_offroad>/assets/audio"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

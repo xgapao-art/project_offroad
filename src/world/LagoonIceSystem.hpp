@@ -36,8 +36,9 @@ struct LagoonIceConfig {
     /// Linear melt rate above 0 C (m / (degC * s)).
     float melt_rate_per_deg_sec = 0.0025f;
     /// Equilibrium ice thickness per degree below 0 C (m / degC), capped at max_thickness_m.
+    /// At 0.017 m/degC: -1.9 C -> 3.2 cm, -10 C -> 17.0 cm, -23 C -> 39.1 cm (~12.2 t), -30 C -> 51.0 cm (~20.8 t).
     float equilibrium_m_per_deg_c = 0.017f;
-    float max_thickness_m = 0.25f;
+    float max_thickness_m = 0.90f;
 
     /// Gold's formula coefficient: capacity_kg = gold_coeff_a * (thickness_cm^2).
     /// At 8.0, 15 cm -> 1800 kg (breaks under 1900 kg), 16 cm -> 2048 kg (supports 1900 kg).

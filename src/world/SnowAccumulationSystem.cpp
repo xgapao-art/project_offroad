@@ -101,7 +101,8 @@ void SnowAccumulationSystem::flattenUnderbodySnow(
     float fwdZ,
     float halfWidthM,
     float halfLengthM,
-    float underbodyClearanceM
+    float underbodyClearanceM,
+    bool flatBottomFullWidth
 ) noexcept {
     const float dirLen = std::hypot(fwdX, fwdZ);
     if (depth_m_ <= 0.004f || dirLen <= 1.0e-5f ||
@@ -153,9 +154,13 @@ void SnowAccumulationSystem::flattenUnderbodySnow(
                 continue;
             }
 
-            // Wide, soft snow bevels so displaced tracks read like compacted powder instead of concrete walls
-            const float latBlend = 1.0f - smoothstepf(halfWidthM * 0.45f, outerHalfW, absU);
-            const float lonBlend = 1.0f - smoothstepf(halfLengthM * 0.65f, outerHalfL, absV);
+            // Wide, soft snow bevels so displaced tracks read like compacted powder instead of concrete walls.
+            // Tracked vehicles request full flat-bottom clearing out to ~92% of halfWidthM so excess snow
+            // never piles up along the outer track edges (±1.425 m on MT-LB).
+            const float latFlatInner = flatBottomFullWidth ? (halfWidthM * 0.92f) : (halfWidthM * 0.45f);
+            const float lonFlatInner = flatBottomFullWidth ? (halfLengthM * 0.85f) : (halfLengthM * 0.65f);
+            const float latBlend = 1.0f - smoothstepf(latFlatInner, outerHalfW, absU);
+            const float lonBlend = 1.0f - smoothstepf(lonFlatInner, outerHalfL, absV);
             const float blend = latBlend * lonBlend;
             if (blend <= 0.001f) {
                 continue;
@@ -757,7 +762,7 @@ BumperPlowResult SnowAccumulationSystem::pushSnowBumper(
     lastActiveXZ = {bumperWorldX, bumperWorldZ};
     hasLastActive = true;
 
-    const float halfW = std::clamp(bumperHalfWidthM, 0.35f, 1.35f);
+    const float halfW = std::clamp(bumperHalfWidthM, 0.35f, 2.00f);
     const float sideSpillWidth = 0.88f;
     const float aheadMax = 1.05f;
     const float backMin = -0.32f - std::min(stepDistM, 0.75f);
@@ -999,6 +1004,321 @@ BumperPlowResult SnowAccumulationSystem::pushSnowBumper(
     resOut.pile_volume_m3 = activePile;
     resOut.cutting_depth_m = maxLocalCuttingM;
     resOut.actively_plowing = (activePile > 0.015f || maxLocalCuttingM > 0.02f) && (travelSpeedMps > 0.06f);
+    return resOut;
+}
+
+BumperPlowResult SnowAccumulationSystem::sweepPivotHullSnow(
+    float centerWorldX,
+    float centerWorldZ,
+    float fwdX,
+    float fwdZ,
+    float halfWidthM,
+    float halfLengthM,
+    float underbodyClearanceM,
+    float chassisVelX,
+    float chassisVelZ,
+    float yawRateRadS,
+    float dt
+) noexcept {
+    BumperPlowResult resOut{};
+    const float dirLen = std::hypot(fwdX, fwdZ);
+    const float absYaw = std::abs(yawRateRadS);
+    if (depth_m_ <= 0.004f || dirLen <= 1.0e-5f || absYaw <= 0.04f ||
+        !std::isfinite(centerWorldX) || !std::isfinite(centerWorldZ) ||
+        !std::isfinite(halfWidthM) || !std::isfinite(halfLengthM) ||
+        !std::isfinite(underbodyClearanceM) || !std::isfinite(dt) || dt <= 0.0f ||
+        halfWidthM <= 0.0f || halfLengthM <= 0.0f) {
+        return resOut;
+    }
+
+    const float halfW = std::clamp(halfWidthM, 0.35f, 2.50f);
+    const float halfL = std::clamp(halfLengthM, 0.50f, 5.00f);
+    const float sweepRadiusM = std::hypot(halfW, halfL);
+    const float chassisSpeed = std::hypot(chassisVelX, chassisVelZ);
+    const float maxCornerSpeed = chassisSpeed + absYaw * sweepRadiusM;
+    if (maxCornerSpeed <= 0.08f) {
+        return resOut;
+    }
+
+    const float cutFloorY = std::max(0.04f, underbodyClearanceM * 0.78f);
+    if (depth_m_ <= cutFloorY + 0.005f) {
+        return resOut;
+    }
+
+    const float fX = fwdX / dirLen;
+    const float fZ = fwdZ / dirLen;
+    const float rX = -fZ;
+    const float rZ = fX;
+
+    const float sideBermWidth = 0.92f;
+    const float outerMaxR = sweepRadiusM + sideBermWidth;
+    const int res = static_cast<int>(config_.resolution);
+    const float cellSize = config_.world_size_x / static_cast<float>(res);
+    const float cellArea = cellSize * cellSize;
+
+    const int minX = std::max(0, static_cast<int>(std::floor((centerWorldX - outerMaxR - cellSize - config_.world_min_x) / cellSize)));
+    const int maxX = std::min(res - 1, static_cast<int>(std::ceil((centerWorldX + outerMaxR + cellSize - config_.world_min_x) / cellSize)));
+    const int minZ = std::max(0, static_cast<int>(std::floor((centerWorldZ - outerMaxR - cellSize - config_.world_min_z) / cellSize)));
+    const int maxZ = std::min(res - 1, static_cast<int>(std::ceil((centerWorldZ + outerMaxR + cellSize - config_.world_min_z) / cellSize)));
+    if (minX > maxX || minZ > maxZ) {
+        return resOut;
+    }
+
+    const float targetClearBase = std::clamp(1.0f - cutFloorY / std::max(depth_m_, 0.01f), 0.0f, 0.92f);
+    const float clearHalfW = halfW + 0.05f;
+    const float clearHalfL = halfL + 0.05f;
+
+    float cutVolumeM3 = 0.0f;
+    float maxLocalCuttingM = 0.0f;
+    float maxBermAhead = 0.0f;
+
+    // Pass 1: Clear the rotating hull OBB (front bow, rear stern, sides, and all 4 corners).
+    for (int gz = minZ; gz <= maxZ; ++gz) {
+        const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+        const float dz = cellZ - centerWorldZ;
+        for (int gx = minX; gx <= maxX; ++gx) {
+            const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+            const float dx = cellX - centerWorldX;
+            const float u = dx * rX + dz * rZ;
+            const float v = dx * fX + dz * fZ;
+            const float absU = std::abs(u);
+            const float absV = std::abs(v);
+            if (absU > clearHalfW || absV > clearHalfL) {
+                continue;
+            }
+            bool cellIce = false;
+            if (isOpenWaterCell(cellX, cellZ, ice_system_, cellIce)) {
+                continue;
+            }
+
+            // World-space corner/point velocity: v = v_chassis + omega x r (omega = (0, yawRateRadS, 0)).
+            const float vpX = chassisVelX + yawRateRadS * dz;
+            const float vpZ = chassisVelZ - yawRateRadS * dx;
+            const float ptSpeed = std::hypot(vpX, vpZ);
+            if (ptSpeed <= 0.04f) {
+                continue;
+            }
+
+            const float latFade = 1.0f - smoothstepf(halfW - 0.14f, clearHalfW, absU);
+            const float lonFade = 1.0f - smoothstepf(halfL - 0.14f, clearHalfL, absV);
+            const float hullBlend = latFade * lonFade;
+            if (hullBlend <= 0.002f) {
+                continue;
+            }
+
+            const std::size_t idx =
+                static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                static_cast<std::size_t>(gx);
+            const float preLocalSnow = depth_m_ * (1.0f - cleared_[idx]) + berm_[idx] * config_.max_berm_m;
+            const float localCut = std::max(0.0f, preLocalSnow - cutFloorY);
+            maxLocalCuttingM = std::max(maxLocalCuttingM, localCut * hullBlend);
+
+            bool changed = false;
+            const float swathClear = targetClearBase * hullBlend;
+            if (swathClear > cleared_[idx] + 0.002f) {
+                cutVolumeM3 += (swathClear - cleared_[idx]) * depth_m_ * cellArea;
+                cleared_[idx] = swathClear;
+                changed = true;
+            }
+            if (berm_[idx] > 0.003f && hullBlend > 0.15f) {
+                const float sweptBerm = berm_[idx] * hullBlend;
+                cutVolumeM3 += sweptBerm * config_.max_berm_m * cellArea;
+                berm_[idx] = std::max(0.0f, berm_[idx] - sweptBerm);
+                changed = true;
+            }
+            const float targetComp = 0.56f * hullBlend;
+            if (targetComp > compaction_[idx] + 0.002f) {
+                compaction_[idx] = targetComp;
+                changed = true;
+            }
+            if (changed) {
+                updateCellBytes(idx);
+                markActiveCell(gx, gz);
+                markDirtyCell(gx, gz);
+            }
+        }
+    }
+
+    // Pass 2: Deposit displaced snow outward along the leading bow/stern sides and the outer corner sweep ring.
+    const float bermDepthCapNorm = std::clamp(
+        (depth_m_ * 0.78f) / std::max(config_.max_berm_m, 0.10f),
+        0.14f,
+        0.82f
+    );
+    const float pivotStrength = std::clamp(
+        (maxLocalCuttingM / std::max(depth_m_, 0.10f)) * 0.85f + cutVolumeM3 * 1.15f,
+        0.0f,
+        1.0f
+    ) * bermDepthCapNorm;
+
+    if (pivotStrength > 0.01f) {
+        const float cornerDist = std::hypot(clearHalfW, clearHalfL);
+        bool depositedAnyBerm = false;
+        for (int gz = minZ; gz <= maxZ; ++gz) {
+            const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+            const float dz = cellZ - centerWorldZ;
+            for (int gx = minX; gx <= maxX; ++gx) {
+                const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+                const float dx = cellX - centerWorldX;
+                const float r = std::hypot(dx, dz);
+                if (r < halfW * 0.85f || r > outerMaxR) {
+                    continue;
+                }
+                bool cellIce = false;
+                if (isOpenWaterCell(cellX, cellZ, ice_system_, cellIce)) {
+                    continue;
+                }
+
+                const float u = dx * rX + dz * rZ;
+                const float v = dx * fX + dz * fZ;
+                const float absU = std::abs(u);
+                const float absV = std::abs(v);
+                // Skip cells strictly inside the rotating hull footprint
+                if (absU <= clearHalfW - 0.04f && absV <= clearHalfL - 0.04f) {
+                    continue;
+                }
+
+                const float vpX = chassisVelX + yawRateRadS * dz;
+                const float vpZ = chassisVelZ - yawRateRadS * dx;
+                const float ptSpeed = std::hypot(vpX, vpZ);
+                if (ptSpeed <= 0.08f) {
+                    continue;
+                }
+
+                const float organicVar = 0.85f + 0.30f * valueNoise2Df(cellX * 0.85f, cellZ * 0.85f);
+                float targetBerm = 0.0f;
+
+                // A. Tangential snow wave pushed outward off the leading sides of the front bow and rear stern
+                const float sideSign = (u >= 0.0f) ? 1.0f : -1.0f;
+                const float sideVelOut = (vpX * rX + vpZ * rZ) * sideSign;
+                if (sideVelOut > 0.05f && absU >= halfW + 0.06f && absU <= halfW + sideBermWidth && absV <= halfL + 0.42f) {
+                    const float uWall = smoothstepf(halfW + 0.06f, halfW + 0.28f, absU) *
+                                        (1.0f - smoothstepf(halfW + 0.42f, halfW + sideBermWidth, absU));
+                    const float vEndBias = smoothstepf(halfL * 0.35f, halfL * 0.90f, absV) *
+                                           (1.0f - smoothstepf(halfL + 0.14f, halfL + 0.42f, absV));
+                    targetBerm = std::max(targetBerm, pivotStrength * uWall * vEndBias * 0.88f * organicVar);
+                }
+
+                // B. Rounded outer perimeter berm right outside the swept corner circle (r = hypot(clearHalfW, clearHalfL))
+                if (r >= cornerDist - 0.02f && r <= outerMaxR) {
+                    const float ringBell = smoothstepf(cornerDist - 0.02f, cornerDist + 0.22f, r) *
+                                           (1.0f - smoothstepf(cornerDist + 0.34f, outerMaxR, r));
+                    // Weight highest right beside the swept front/rear corners currently carving the outer rim
+                    const float dFrontL = std::hypot(u + halfW, v - halfL);
+                    const float dFrontR = std::hypot(u - halfW, v - halfL);
+                    const float dRearL  = std::hypot(u + halfW, v + halfL);
+                    const float dRearR  = std::hypot(u - halfW, v + halfL);
+                    const float minCornerD = std::min(std::min(dFrontL, dFrontR), std::min(dRearL, dRearR));
+                    const float cornerProx = 1.0f - smoothstepf(0.15f, 1.35f, minCornerD);
+                    targetBerm = std::max(targetBerm, pivotStrength * ringBell * cornerProx * organicVar);
+                }
+
+                if (targetBerm > 0.002f) {
+                    const std::size_t idx =
+                        static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                        static_cast<std::size_t>(gx);
+                    const float clampedTarget = std::min(bermDepthCapNorm, targetBerm);
+                    if (clampedTarget > berm_[idx] + 0.002f) {
+                        berm_[idx] = clampedTarget;
+                        compaction_[idx] = std::max(compaction_[idx], berm_[idx] * 0.45f);
+                        updateCellBytes(idx);
+                        markActiveCell(gx, gz);
+                        markDirtyCell(gx, gz);
+                        depositedAnyBerm = true;
+                    }
+                    maxBermAhead = std::max(maxBermAhead, berm_[idx] * config_.max_berm_m);
+                }
+            }
+        }
+
+        // Pass 3: Local angle-of-repose slumping only when new snow was moved/deposited
+        // (avoids diffusing an already-formed circular berm away during prolonged spinning).
+        if (depositedAnyBerm || cutVolumeM3 > 0.002f) {
+            const int rMinX = std::max(0, minX - 1);
+            const int rMaxX = std::min(res - 1, maxX + 1);
+            const int rMinZ = std::max(0, minZ - 1);
+            const int rMaxZ = std::min(res - 1, maxZ + 1);
+            const int rw = rMaxX - rMinX + 1;
+            const int rh = rMaxZ - rMinZ + 1;
+            if (rw >= 3 && rh >= 3) {
+                berm_relax_scratch_.resize(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh));
+                const float maxStepNorm = std::clamp(
+                    (config_.max_repose_slope * cellSize) / std::max(config_.max_berm_m, 0.10f),
+                    0.08f,
+                    0.40f
+                );
+                for (int lz = 0; lz < rh; ++lz) {
+                    const int gz = rMinZ + lz;
+                    for (int lx = 0; lx < rw; ++lx) {
+                        const int gx = rMinX + lx;
+                        const std::size_t gIdx =
+                            static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                            static_cast<std::size_t>(gx);
+                        const float c = berm_[gIdx];
+                        if (cleared_[gIdx] > 0.55f) {
+                            berm_relax_scratch_[static_cast<std::size_t>(lz) * rw + lx] =
+                                c * std::max(0.0f, 1.0f - (cleared_[gIdx] - 0.55f) * 2.5f);
+                            continue;
+                        }
+                        float cardSum = 0.0f;
+                        int cardCount = 0;
+                        float diagSum = 0.0f;
+                        int diagCount = 0;
+                        float minCard = c;
+                        for (int oz = -1; oz <= 1; ++oz) {
+                            const int nz = std::clamp(gz + oz, 0, res - 1);
+                            for (int ox = -1; ox <= 1; ++ox) {
+                                if (ox == 0 && oz == 0) continue;
+                                const int nx = std::clamp(gx + ox, 0, res - 1);
+                                const std::size_t nIdx =
+                                    static_cast<std::size_t>(nz) * static_cast<std::size_t>(res) +
+                                    static_cast<std::size_t>(nx);
+                                const float nb = berm_[nIdx];
+                                if (ox == 0 || oz == 0) {
+                                    cardSum += nb;
+                                    ++cardCount;
+                                    minCard = std::min(minCard, nb);
+                                } else {
+                                    diagSum += nb;
+                                    ++diagCount;
+                                }
+                            }
+                        }
+                        const float avgCard = (cardCount > 0) ? (cardSum / static_cast<float>(cardCount)) : c;
+                        const float avgDiag = (diagCount > 0) ? (diagSum / static_cast<float>(diagCount)) : c;
+                        float relaxed = c;
+                        if (c > 0.002f || avgCard > 0.015f) {
+                            relaxed = 0.88f * c + 0.08f * avgCard + 0.04f * avgDiag;
+                            relaxed = std::min(relaxed, minCard + maxStepNorm);
+                        }
+                        berm_relax_scratch_[static_cast<std::size_t>(lz) * rw + lx] = std::clamp(relaxed, 0.0f, bermDepthCapNorm);
+                    }
+                }
+                for (int lz = 0; lz < rh; ++lz) {
+                    const int gz = rMinZ + lz;
+                    for (int lx = 0; lx < rw; ++lx) {
+                        const int gx = rMinX + lx;
+                        const std::size_t gIdx =
+                            static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                            static_cast<std::size_t>(gx);
+                        const float nextB = berm_relax_scratch_[static_cast<std::size_t>(lz) * rw + lx];
+                        if (std::abs(nextB - berm_[gIdx]) > 0.0015f) {
+                            berm_[gIdx] = nextB;
+                            updateCellBytes(gIdx);
+                            markActiveCell(gx, gz);
+                            markDirtyCell(gx, gz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    resOut.cleared_depth_m = std::max(0.0f, depth_m_ - cutFloorY);
+    resOut.pushed_berm_m = maxBermAhead;
+    resOut.pile_volume_m3 = std::min(0.95f, cutVolumeM3 * 1.4f);
+    resOut.cutting_depth_m = maxLocalCuttingM;
+    resOut.actively_plowing = (maxLocalCuttingM > 0.02f || cutVolumeM3 > 0.005f);
     return resOut;
 }
 

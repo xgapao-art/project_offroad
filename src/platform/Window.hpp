@@ -110,7 +110,13 @@ public:
     bool isMouseLookActive() const noexcept;
 
     [[nodiscard]]
+    bool isMouseZoomActive() const noexcept;
+
+    [[nodiscard]]
     std::pair<float, float> consumeMouseDelta() noexcept;
+
+    [[nodiscard]]
+    float consumeMouseZoomDeltaY() noexcept;
 
     [[nodiscard]]
     std::pair<int, int> drawableSize() const noexcept;
@@ -137,6 +143,7 @@ private:
 
     void release() noexcept;
     void setMouseLookActive(bool active) noexcept;
+    void setMouseZoomActive(bool active) noexcept;
     void processEvent(const SDL_Event& event);
 
     SDL_Window* window_ = nullptr;
@@ -158,8 +165,10 @@ private:
     std::optional<int> precipitation_key_requested_{};
     bool focused_ = true;
     bool mouse_look_active_ = false;
+    bool mouse_zoom_active_ = false;
     float mouse_delta_x_ = 0.0f;
     float mouse_delta_y_ = 0.0f;
+    float mouse_zoom_delta_y_ = 0.0f;
     std::string last_error_;
     std::string video_driver_;
     WindowMode mode_ = WindowMode::Windowed;

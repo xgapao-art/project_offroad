@@ -12,7 +12,8 @@ namespace offroad::vehicle {
 
 enum class VehicleKind : std::uint8_t {
     Defender90 = 0,
-    KirovetsK700 = 1
+    KirovetsK700 = 1,
+    MtLb = 2
 };
 
 struct VehicleSpec {
@@ -71,10 +72,19 @@ struct VehicleSpec {
     float max_articulation_steer_deg = 35.0f;
     float max_articulation_roll_deg = 16.0f;
     float hinge_y_m = 0.80f;
+
+    bool is_tracked = false;
+    float track_gauge_half_x_m = 1.25f;
+    float track_width_m = 0.35f;
+    float track_contact_length_m = 3.70f;
+    float track_uv_repeats_per_m = 2.29545f; // 28 / 12.198 m
+    float track_sprocket_radius_m = 0.275f;
+    float track_idler_radius_m = 0.255f;
 };
 
 [[nodiscard]] VehicleSpec defender90Spec() noexcept;
 [[nodiscard]] VehicleSpec kirovetsK700Spec() noexcept;
+[[nodiscard]] VehicleSpec mtLbSpec() noexcept;
 [[nodiscard]] VehicleSpec vehicleSpecForKind(VehicleKind kind) noexcept;
 [[nodiscard]] std::optional<VehicleKind> parseVehicleKind(std::string_view text) noexcept;
 
