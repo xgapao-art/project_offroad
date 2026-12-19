@@ -259,10 +259,14 @@ enum class VehicleLightRole {
     TireRubber,
     BrakeTail,
     Reverse,
-    AmberTurn
+    AmberTurn,
+    Headlight
 };
 
 VehicleLightRole classifyVehicleLightMaterial(std::string_view materialName) noexcept {
+    if (materialName == "Mat_Headlights") {
+        return VehicleLightRole::Headlight;
+    }
     if (materialName == "Mat_Body_Olive") {
         return VehicleLightRole::BodyPaint;
     }
@@ -5396,6 +5400,59 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (physicsWorld) {
+                    const auto dmg = physicsWorld->vehicleDamageState();
+                    int flatCount = 0;
+                    int bentCount = 0;
+                    if (!activeSlot().spec.is_tracked) {
+                        for (const auto& wd : dmg.wheels) {
+                            if (wd.tire_deflation > 0.15f) {
+                                ++flatCount;
+                            }
+                            if (std::abs(wd.bent_camber_rad) > 0.02f || std::abs(wd.bent_toe_rad) > 0.02f) {
+                                ++bentCount;
+                            }
+                        }
+                    }
+                    const char* wreckTag = dmg.front_wheels_jammed
+                        ? " | WRECKED (ENGINE DEAD)"
+                        : (dmg.engine_disabled ? " | ENGINE DEAD" : "");
+                    const int dmgWritten = activeSlot().spec.is_tracked
+                        ? std::snprintf(
+                            overlayTextBuf.data() + textLen,
+                            overlayTextBuf.size() - textLen,
+                            "\nDMG: hits=%u dent=%.0f%% F=%.0f%% R=%.0f%% L=%.0f%% Rg=%.0f%% | TRK L=%.0f%% R=%.0f%%%s",
+                            dmg.impact_count,
+                            dmg.maxImpactStrength() * 100.0f,
+                            dmg.zone_front * 100.0f,
+                            dmg.zone_rear * 100.0f,
+                            dmg.zone_left * 100.0f,
+                            dmg.zone_right * 100.0f,
+                            dmg.track_damage[0] * 100.0f,
+                            dmg.track_damage[1] * 100.0f,
+                            wreckTag
+                        )
+                        : std::snprintf(
+                            overlayTextBuf.data() + textLen,
+                            overlayTextBuf.size() - textLen,
+                            "\nDMG: hits=%u dent=%.0f%% F=%.0f%% R=%.0f%% L=%.0f%% Rg=%.0f%% | WHL flat=%d bent=%d%s",
+                            dmg.impact_count,
+                            dmg.maxImpactStrength() * 100.0f,
+                            dmg.zone_front * 100.0f,
+                            dmg.zone_rear * 100.0f,
+                            dmg.zone_left * 100.0f,
+                            dmg.zone_right * 100.0f,
+                            flatCount,
+                            bentCount,
+                            wreckTag
+                        );
+                    if (dmgWritten > 0) {
+                        textLen = std::min(
+                            textLen + static_cast<std::size_t>(dmgWritten),
+                            overlayTextBuf.size() - 1
+                        );
+                    }
+                }
             }
         }
 
@@ -5442,6 +5499,31 @@ int main(int argc, char** argv) {
             hudFourWheelDrive,
             hudDiffLocks
         );
+        if (physicsWorld) {
+            const auto dmg = physicsWorld->vehicleDamageState();
+            offroad::renderer::VehicleDamageHudState dmgHud{};
+            dmgHud.is_tracked = activeSlot().spec.is_tracked;
+            dmgHud.zone_front = dmg.zone_front;
+            dmgHud.zone_rear = dmg.zone_rear;
+            dmgHud.zone_left = dmg.zone_left;
+            dmgHud.zone_right = dmg.zone_right;
+            dmgHud.track_damage = dmg.track_damage;
+            dmgHud.engine_health = dmg.engine_health;
+            dmgHud.engine_disabled = dmg.engine_disabled;
+            for (std::size_t wi = 0; wi < 4; ++wi) {
+                dmgHud.wheel_health[wi] = dmg.wheels[wi].health;
+                dmgHud.wheel_deflation[wi] = dmg.wheels[wi].tire_deflation;
+                dmgHud.wheel_bent[wi] = std::abs(dmg.wheels[wi].bent_camber_rad) > 0.03f ||
+                                        std::abs(dmg.wheels[wi].bent_toe_rad) > 0.03f;
+            }
+            offroad::renderer::appendVehicleDamageHudVertices(
+                dmgHud,
+                static_cast<float>(hudExtent.width),
+                static_cast<float>(hudExtent.height),
+                overlayVertices,
+                overlayVertexCount
+            );
+        }
         const float curAirTempC = windSystem.state().air_temperature_c;
         offroad::renderer::appendAmbientTemperatureHudVertices(
             curAirTempC,
@@ -6102,22 +6184,22 @@ int main(int argc, char** argv) {
                 offroad::audio::AudioTelemetry at{};
                 at.valid = vt.valid;
                 at.paused = physicsWorld->isPaused();
-                at.engine_running = vt.valid;
-                at.engine_rpm = vt.engine_rpm;
-                at.throttle = vt.throttle_input;
+                at.engine_running = vt.valid && !vt.damage.engine_disabled;
+                at.engine_rpm = vt.damage.engine_disabled ? 0.0f : vt.engine_rpm;
+                at.throttle = vt.damage.engine_disabled ? 0.0f : vt.throttle_input;
                 at.gear = vt.current_gear;
                 // Initial acoustic-load approximation from throttle, gear engagement,
                 // and normalized RPM (not actual Jolt engine torque).
-                at.acoustic_load = acousticLoad;
-                at.master_gain = 1.0f;
+                at.acoustic_load = vt.damage.engine_disabled ? 0.0f : acousticLoad;
+                at.master_gain = vt.damage.engine_disabled ? 0.0f : 1.0f;
                 (void)audioSystem->publishTelemetry(at);
             }
 
             offroad::world::ExhaustSmokeInput smokeIn{};
-            smokeIn.throttle = vt.throttle_input;
-            smokeIn.engine_rpm = vt.engine_rpm;
-            smokeIn.acoustic_load = acousticLoad;
-            smokeIn.engine_running = vt.valid;
+            smokeIn.throttle = vt.damage.engine_disabled ? 0.0f : vt.throttle_input;
+            smokeIn.engine_rpm = vt.damage.engine_disabled ? 0.0f : vt.engine_rpm;
+            smokeIn.acoustic_load = vt.damage.engine_disabled ? 0.0f : acousticLoad;
+            smokeIn.engine_running = vt.valid && !vt.damage.engine_disabled;
             smokeIn.paused = physicsWorld->isPaused();
             smokeIn.valid = vt.valid;
             smokeIn.chassis_world_matrix = physicsWorld->interpolatedChassisWorldMatrix();
@@ -6134,6 +6216,21 @@ int main(int argc, char** argv) {
             smokeIn.snow_system = &snowAccumulationSystem;
             smokeIn.terrain = loadedTerrainData ? &(*loadedTerrainData) : nullptr;
             exhaustSmokeSystem.update(smokeIn, deltaSeconds);
+            if (vt.valid && (vt.damage.engine_disabled || vt.damage.engine_health < 0.40f)) {
+                const auto& cm = smokeIn.chassis_world_matrix;
+                const float lx = 0.0f;
+                const float ly = 1.18f;
+                const float lz = -1.45f;
+                const std::array<float, 3> hoodWorld{
+                    cm[0] * lx + cm[4] * ly + cm[8]  * lz + cm[12],
+                    cm[1] * lx + cm[5] * ly + cm[9]  * lz + cm[13],
+                    cm[2] * lx + cm[6] * ly + cm[10] * lz + cm[14]
+                };
+                const float steamInt = vt.damage.engine_disabled
+                    ? 1.0f
+                    : std::clamp((0.40f - vt.damage.engine_health) / 0.40f, 0.0f, 1.0f);
+                exhaustSmokeSystem.emitRadiatorSteam(hoodWorld, smokeIn.vehicle_velocity_mps, steamInt, deltaSeconds);
+            }
 
             offroad::world::TireMudInput mudIn{};
             mudIn.valid = vt.valid;
@@ -7234,6 +7331,23 @@ int main(int argc, char** argv) {
                 sceneUniforms.track_uv_scroll[2] = 0.0f;
                 sceneUniforms.track_uv_scroll[3] = 0.0f;
             }
+            if (physicsWorld) {
+                const auto dmgState = physicsWorld->vehicleDamageState();
+                for (std::size_t di = 0; di < offroad::physics::kMaxDamageImpacts; ++di) {
+                    const auto& imp = dmgState.impacts[di];
+                    sceneUniforms.damage_impact_pos_rad[di][0] = imp.local_pos[0];
+                    sceneUniforms.damage_impact_pos_rad[di][1] = imp.local_pos[1];
+                    sceneUniforms.damage_impact_pos_rad[di][2] = imp.local_pos[2];
+                    sceneUniforms.damage_impact_pos_rad[di][3] = imp.radius_m;
+                    sceneUniforms.damage_impact_dir_str[di][0] = imp.local_inward_dir[0];
+                    sceneUniforms.damage_impact_dir_str[di][1] = imp.local_inward_dir[1];
+                    sceneUniforms.damage_impact_dir_str[di][2] = imp.local_inward_dir[2];
+                    sceneUniforms.damage_impact_dir_str[di][3] = imp.strength;
+                }
+                for (std::size_t wi = 0; wi < 4; ++wi) {
+                    sceneUniforms.damage_wheel_deflation[wi] = dmgState.wheels[wi].tire_deflation;
+                }
+            }
             if (waterLagoonConfig.enabled) {
                 sceneUniforms.lagoon_bounds[0] = waterLagoonConfig.world_min_x;
                 sceneUniforms.lagoon_bounds[1] = waterLagoonConfig.world_min_z;
@@ -7260,8 +7374,10 @@ int main(int argc, char** argv) {
         vehicleDrawCommands.clear();
         static float brakeLightIntensity = 0.0f;
         static float reverseLightIntensity = 0.0f;
+        bool headlightsBroken = false;
         {
             const auto vtLights = physicsWorld ? physicsWorld->vehicleTelemetry() : offroad::physics::VehicleTelemetry{};
+            headlightsBroken = vtLights.valid && vtLights.damage.zone_front >= 0.45f;
             const float targetBrake = (vtLights.valid && vtLights.brake_lights_on) ? 1.0f : 0.0f;
             const float targetReverse = (vtLights.valid && vtLights.reverse_lights_on) ? 1.0f : 0.0f;
             const float lightAlpha = 1.0f - std::exp(-std::max(0.0f, deltaSeconds) / 0.05f);
@@ -7297,6 +7413,13 @@ int main(int argc, char** argv) {
                 cmd.push_constants.emissive_color[0] = 2.1f * reverseLightIntensity;
                 cmd.push_constants.emissive_color[1] = 2.0f * reverseLightIntensity;
                 cmd.push_constants.emissive_color[2] = 1.85f * reverseLightIntensity;
+            } else if (prim.light_role == VehicleLightRole::Headlight && headlightsBroken) {
+                cmd.push_constants.base_color[0] *= 0.14f;
+                cmd.push_constants.base_color[1] *= 0.14f;
+                cmd.push_constants.base_color[2] *= 0.16f;
+                cmd.push_constants.emissive_color[0] = 0.0f;
+                cmd.push_constants.emissive_color[1] = 0.0f;
+                cmd.push_constants.emissive_color[2] = 0.0f;
             }
             cmd.push_constants.flags[0] = prim.double_sided ? 1u : 0u;
             cmd.push_constants.flags[1] = prim.is_terrain ? 1u : 0u;

@@ -639,6 +639,139 @@ std::string_view formatAmbientTemperatureLabel(
     return std::string_view(outBuf.data(), len);
 }
 
+namespace {
+
+std::array<float, 4> damageSeverityColor(float damage01, float alpha) noexcept {
+    const float d = std::clamp(damage01, 0.0f, 1.0f);
+    if (d < 0.33f) {
+        const float t = d / 0.33f;
+        return {0.22f + 0.72f * t, 0.80f + 0.08f * t, 0.30f - 0.14f * t, alpha};
+    }
+    if (d < 0.66f) {
+        const float t = (d - 0.33f) / 0.33f;
+        return {0.94f + 0.04f * t, 0.88f - 0.36f * t, 0.16f - 0.04f * t, alpha};
+    }
+    const float t = (d - 0.66f) / 0.34f;
+    return {0.98f, 0.52f - 0.36f * t, 0.12f, alpha};
+}
+
+void emitThinLineSegment(
+    float x0, float y0, float x1, float y1, float halfThick,
+    const std::array<float, 4>& col,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept {
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float len = std::hypot(dx, dy);
+    if (len < 1.0e-4f || inOutWriteIndex + 6 > outVertices.size()) {
+        return;
+    }
+    const float nx = (-dy / len) * halfThick;
+    const float ny = (dx / len) * halfThick;
+    const OverlayVertex v0{x0 + nx, y0 + ny, col[0], col[1], col[2], col[3]};
+    const OverlayVertex v1{x1 + nx, y1 + ny, col[0], col[1], col[2], col[3]};
+    const OverlayVertex v2{x1 - nx, y1 - ny, col[0], col[1], col[2], col[3]};
+    const OverlayVertex v3{x0 - nx, y0 - ny, col[0], col[1], col[2], col[3]};
+    outVertices[inOutWriteIndex++] = v0;
+    outVertices[inOutWriteIndex++] = v1;
+    outVertices[inOutWriteIndex++] = v2;
+    outVertices[inOutWriteIndex++] = v0;
+    outVertices[inOutWriteIndex++] = v2;
+    outVertices[inOutWriteIndex++] = v3;
+}
+
+} // namespace
+
+void appendVehicleDamageHudVertices(
+    const VehicleDamageHudState& state,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept {
+    if (viewportWidth < 200.0f || viewportHeight < 200.0f) {
+        return;
+    }
+    const bool anyDamage = state.engine_disabled ||
+        state.zone_front > 0.01f || state.zone_rear > 0.01f ||
+        state.zone_left > 0.01f || state.zone_right > 0.01f ||
+        state.track_damage[0] > 0.01f || state.track_damage[1] > 0.01f ||
+        state.wheel_health[0] < 0.99f || state.wheel_health[1] < 0.99f ||
+        state.wheel_health[2] < 0.99f || state.wheel_health[3] < 0.99f;
+    const float alpha = anyDamage ? 0.94f : 0.42f;
+
+    constexpr float kMargin = 20.0f;
+    constexpr float kLowerPanelH = 74.0f;
+    constexpr float kGap = 10.0f;
+    constexpr float kPanelW = 86.0f;
+    constexpr float kPanelH = 92.0f;
+    const float px = viewportWidth - kMargin - kPanelW;
+    const float py = viewportHeight - kMargin - kLowerPanelH - kGap - kPanelH;
+
+    const std::array<float, 4> bgCol{0.04f, 0.05f, 0.07f, anyDamage ? 0.72f : 0.36f};
+    const std::array<float, 4> borderCol{0.50f, 0.56f, 0.64f, anyDamage ? 0.58f : 0.25f};
+    emitQuad(px, py, px + kPanelW, py + kPanelH, bgCol, outVertices, inOutWriteIndex);
+    emitQuad(px, py, px + kPanelW, py + 1.0f, borderCol, outVertices, inOutWriteIndex);
+    emitQuad(px, py + kPanelH - 1.0f, px + kPanelW, py + kPanelH, borderCol, outVertices, inOutWriteIndex);
+    emitQuad(px, py + 1.0f, px + 1.0f, py + kPanelH - 1.0f, borderCol, outVertices, inOutWriteIndex);
+    emitQuad(px + kPanelW - 1.0f, py + 1.0f, px + kPanelW, py + kPanelH - 1.0f, borderCol, outVertices, inOutWriteIndex);
+
+    const float cx = px + kPanelW * 0.5f;
+    const float cy = py + kPanelH * 0.5f;
+    const float bodyHW = 16.0f;
+    const float bodyHL = 28.0f;
+
+    // 4 directional body zones: front (top), rear (bottom), left, right
+    emitQuad(cx - bodyHW, cy - bodyHL, cx + bodyHW, cy - bodyHL + 8.0f, damageSeverityColor(state.zone_front, alpha), outVertices, inOutWriteIndex);
+    emitQuad(cx - bodyHW, cy + bodyHL - 8.0f, cx + bodyHW, cy + bodyHL, damageSeverityColor(state.zone_rear, alpha), outVertices, inOutWriteIndex);
+    emitQuad(cx - bodyHW, cy - bodyHL + 9.0f, cx - bodyHW + 7.0f, cy + bodyHL - 9.0f, damageSeverityColor(state.zone_left, alpha), outVertices, inOutWriteIndex);
+    emitQuad(cx + bodyHW - 7.0f, cy - bodyHL + 9.0f, cx + bodyHW, cy + bodyHL - 9.0f, damageSeverityColor(state.zone_right, alpha), outVertices, inOutWriteIndex);
+
+    // Central engine block indicator (turns red + X when engine_disabled)
+    const float engDmg = state.engine_disabled ? 1.0f : (1.0f - std::clamp(state.engine_health, 0.0f, 1.0f));
+    const auto engCol = state.engine_disabled
+        ? std::array<float, 4>{0.98f, 0.16f, 0.12f, 1.0f}
+        : damageSeverityColor(engDmg, alpha * 0.90f);
+    emitQuad(cx - 7.0f, cy - 11.0f, cx + 7.0f, cy + 1.0f, engCol, outVertices, inOutWriteIndex);
+    if (state.engine_disabled) {
+        const std::array<float, 4> xCol{1.0f, 0.96f, 0.92f, 1.0f};
+        emitThinLineSegment(cx - 5.0f, cy - 9.0f, cx + 5.0f, cy - 1.0f, 1.2f, xCol, outVertices, inOutWriteIndex);
+        emitThinLineSegment(cx + 5.0f, cy - 9.0f, cx - 5.0f, cy - 1.0f, 1.2f, xCol, outVertices, inOutWriteIndex);
+    }
+
+    if (state.is_tracked) {
+        // 2 continuous track bars for MT-LB
+        const float trkW = 9.0f;
+        const float trkHL = 29.0f;
+        emitQuad(cx - bodyHW - 12.0f, cy - trkHL, cx - bodyHW - 12.0f + trkW, cy + trkHL,
+                 damageSeverityColor(state.track_damage[0], alpha), outVertices, inOutWriteIndex);
+        emitQuad(cx + bodyHW + 3.0f, cy - trkHL, cx + bodyHW + 3.0f + trkW, cy + trkHL,
+                 damageSeverityColor(state.track_damage[1], alpha), outVertices, inOutWriteIndex);
+    } else {
+        // 4 wheel rectangles (FL, FR, RL, RR) with flat-tire X & bent highlight
+        const std::array<std::pair<float, float>, 4> wCenters{{
+            {cx - bodyHW - 8.0f, cy - 17.0f},
+            {cx + bodyHW + 8.0f, cy - 17.0f},
+            {cx - bodyHW - 8.0f, cy + 17.0f},
+            {cx + bodyHW + 8.0f, cy + 17.0f}
+        }};
+        for (std::size_t wi = 0; wi < 4; ++wi) {
+            const float wx = wCenters[wi].first;
+            const float wy = wCenters[wi].second;
+            const float wDmg = 1.0f - std::clamp(state.wheel_health[wi], 0.0f, 1.0f);
+            const auto wCol = damageSeverityColor(wDmg, alpha);
+            const float shiftX = state.wheel_bent[wi] ? ((wi % 2 == 0) ? -1.5f : 1.5f) : 0.0f;
+            emitQuad(wx - 4.5f + shiftX, wy - 9.0f, wx + 4.5f + shiftX, wy + 9.0f, wCol, outVertices, inOutWriteIndex);
+            if (state.wheel_deflation[wi] > 0.30f) {
+                const std::array<float, 4> flatX{1.0f, 0.95f, 0.95f, 1.0f};
+                emitThinLineSegment(wx - 4.0f + shiftX, wy - 7.5f, wx + 4.0f + shiftX, wy + 7.5f, 1.0f, flatX, outVertices, inOutWriteIndex);
+                emitThinLineSegment(wx + 4.0f + shiftX, wy - 7.5f, wx - 4.0f + shiftX, wy + 7.5f, 1.0f, flatX, outVertices, inOutWriteIndex);
+            }
+        }
+    }
+}
+
 void appendAmbientTemperatureHudVertices(
     float temperatureC,
     float viewportWidth,

@@ -413,6 +413,56 @@ void ExhaustSmokeSystem::update(const ExhaustSmokeInput& input, float deltaSecon
     }
 }
 
+void ExhaustSmokeSystem::emitRadiatorSteam(
+    const std::array<float, 3>& worldPos,
+    const std::array<float, 3>& vehicleVel,
+    float intensity,
+    float dt
+) noexcept {
+    if (intensity <= 0.05f || dt <= 0.0f) {
+        return;
+    }
+    const float clampedDt = std::min(dt, config_.max_delta_seconds);
+    const int count = (intensity > 0.65f) ? 2 : 1;
+    // Emit light white/grey rising steam puffs every ~0.08 s using the existing particle pool
+    static float sSteamAccum = 0.0f;
+    sSteamAccum += (6.0f + 10.0f * std::clamp(intensity, 0.0f, 1.0f)) * clampedDt;
+    int emitted = 0;
+    while (sSteamAccum >= 1.0f && emitted < count) {
+        sSteamAccum -= 1.0f;
+        ++emitted;
+        const std::size_t slot = acquireSlot();
+        SmokeParticle& p = particles_[slot];
+        if (!p.active) {
+            ++active_count_;
+        }
+        const float r1 = (static_cast<float>((prng_state_ = prng_state_ * 1664525u + 1013904223u) & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+        const float r2 = (static_cast<float>((prng_state_ = prng_state_ * 1664525u + 1013904223u) & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+        const float r3 = (static_cast<float>((prng_state_ = prng_state_ * 1664525u + 1013904223u) & 0xFFFFu) / 65535.0f);
+        p = SmokeParticle{};
+        p.active = true;
+        p.is_snow_plume = true; // Soft light white/grey mist shading
+        p.snow_wetness = 0.25f;
+        p.pos = {worldPos[0] + r1 * 0.26f, worldPos[1] + 0.04f, worldPos[2] + r2 * 0.16f};
+        p.vel = {
+            vehicleVel[0] * 0.35f + r1 * 0.22f,
+            0.85f + 0.75f * r3,
+            vehicleVel[2] * 0.35f + r2 * 0.22f
+        };
+        p.max_lifetime_sec = 1.4f + 0.9f * r3;
+        p.start_size_m = 0.20f;
+        p.end_size_m = 1.05f + 0.35f * r3;
+        p.current_size_m = p.start_size_m;
+        p.darkness = 0.12f;
+        p.initial_alpha = 0.28f + 0.20f * std::clamp(intensity, 0.0f, 1.0f);
+        p.current_alpha = p.initial_alpha;
+        p.rotation_rad = r1 * 3.14f;
+        p.angular_vel_rad_s = r2 * 0.9f;
+        p.seed = r3;
+        ++total_emitted_count_;
+    }
+}
+
 std::size_t ExhaustSmokeSystem::activeCount() const noexcept { return active_count_; }
 const std::array<SmokeParticle, ExhaustSmokeSystem::kMaxParticles>&
 ExhaustSmokeSystem::particles() const noexcept { return particles_; }

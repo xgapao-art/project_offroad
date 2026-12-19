@@ -106,6 +106,12 @@ public:
 
     void reset() noexcept;
     void update(const ExhaustSmokeInput& input, float deltaSeconds) noexcept;
+    void emitRadiatorSteam(
+        const std::array<float, 3>& worldPos,
+        const std::array<float, 3>& vehicleVel,
+        float intensity,
+        float dt
+    ) noexcept;
 
     [[nodiscard]] std::size_t activeCount() const noexcept;
     [[nodiscard]] const std::array<SmokeParticle, kMaxParticles>& particles() const noexcept;

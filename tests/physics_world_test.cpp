@@ -1,4 +1,5 @@
 #include "physics/PhysicsWorld.hpp"
+#include "world/ProceduralBoulder.hpp"
 #include "world/TerrainGenerator.hpp"
 
 #include <cmath>
@@ -1716,6 +1717,89 @@ void testDrivetrain2H4HAndDiffLocks() {
     CHECK(sReset.rear_limited_slip_ratio == kMaxF);
 }
 
+void testVehicleDamageBoulderImpactAndReset() {
+    std::string error;
+    TerrainConfig tCfg{};
+    tCfg.sample_count_x = 129;
+    tCfg.sample_count_z = 129;
+    tCfg.cell_size = 1.0f;
+    tCfg.origin_x = -64.0f;
+    tCfg.origin_z = -64.0f;
+    tCfg.lagoon.enabled = false;
+    tCfg.sand_zone.enabled = false;
+    const auto terrain = generateTestTerrain(tCfg, error);
+    CHECK(terrain.has_value());
+    if (!terrain) {
+        return;
+    }
+
+    PhysicsConfig pCfg{};
+    pCfg.start_paused = false;
+    auto pw = PhysicsWorld::create(pCfg, error);
+    CHECK(pw.has_value());
+    if (!pw) {
+        return;
+    }
+    CHECK(pw->createTerrainCollider(*terrain, error));
+
+    const auto boulder = buildProceduralBoulderMesh();
+    const float bx = 6.0f;
+    const float bz = -15.0f;
+    const float by = terrain->sampleHeight(bx, bz) - boulder.bounds.min[1] - 0.28f;
+    offroad::assets::AssetColliderPart bCol{};
+    bCol.node_name = "StaticBoulder";
+    bCol.kind = offroad::assets::ColliderShapeKind::ConvexHull;
+    bCol.vertices = boulder.collision_vertices;
+    bCol.bounds = boulder.bounds;
+    CHECK(pw->createStaticPropCollider({bCol}, {bx, by, bz}, {0.0f, 0.0f, 0.0f, 1.0f}, error, 0.85f, 0.05f));
+
+    VehicleSuspensionConfig vCfg{};
+    vCfg.chassis.initial_position = {6.0f, terrain->sampleHeight(6.0f, 18.0f) + 0.85f, 18.0f};
+    CHECK(pw->createSuspendedVehicle(vCfg, error));
+
+    // Gentle driving before hitting the boulder must register zero damage
+    pw->setDriveTarget(0.25f);
+    for (int i = 0; i < 60; ++i) {
+        CHECK(pw->stepFixed(1.0f / 60.0f));
+    }
+    const auto cleanDmg = pw->vehicleDamageState();
+    CHECK(cleanDmg.impact_count == 0u);
+    CHECK(cleanDmg.zone_front == 0.0f);
+    CHECK(!cleanDmg.engine_disabled);
+
+    // Hard high-speed frontal crash straight into the boulder at (6.0, -15.0)
+    pw->setFourWheelDrive(true);
+    pw->setDriveTarget(1.0f);
+    for (int i = 0; i < 360; ++i) {
+        CHECK(pw->stepFixed(1.0f / 60.0f));
+    }
+    const auto hitDmg = pw->vehicleDamageState();
+    CHECK(hitDmg.impact_count > 0u);
+    CHECK(hitDmg.zone_front > 0.0f);
+    CHECK(hitDmg.maxImpactStrength() > 0.05f);
+    CHECK(hitDmg.engine_disabled);
+    CHECK(hitDmg.engine_health < 0.5f);
+    CHECK(pw->vehicleTelemetry().engine_rpm == 0.0f);
+
+    // Recovery/reset must restore pristine damage state & drivable engine
+    pw->recoverVehicleInPlace();
+    const auto resetDmg = pw->vehicleDamageState();
+    CHECK(resetDmg.impact_count == 0u);
+    CHECK(resetDmg.zone_front == 0.0f);
+    CHECK(resetDmg.maxImpactStrength() == 0.0f);
+    CHECK(resetDmg.engine_health == 1.0f);
+    CHECK(!resetDmg.engine_disabled);
+    CHECK(!resetDmg.front_wheels_jammed);
+    CHECK(pw->stepFixed(1.0f / 60.0f));
+    CHECK(pw->vehicleTelemetry().engine_rpm > 0.0f);
+    for (const auto& wd : resetDmg.wheels) {
+        CHECK(wd.health == 1.0f);
+        CHECK(wd.tire_deflation == 0.0f);
+        CHECK(wd.bent_camber_rad == 0.0f);
+        CHECK(wd.bent_toe_rad == 0.0f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1738,6 +1822,7 @@ int main() {
     testProgressiveLateralGripAndSlipTracks();
     testWaterBuoyancyAndReset();
     testDrivetrain2H4HAndDiffLocks();
+    testVehicleDamageBoulderImpactAndReset();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

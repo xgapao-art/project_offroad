@@ -26,6 +26,9 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 lagoonBounds; // min_x, min_z, max_x, max_z
     vec4 treadParams[3];
     vec4 trackUvScroll; // x=left_v_offset, y=right_v_offset
+    vec4 damageImpactPosRad[8]; // xyz=chassis-local pos, w=radius_m
+    vec4 damageImpactDirStr[8]; // xyz=chassis-local inward dir, w=strength [0..1]
+    vec4 damageWheelDeflation;  // xyzw=per-wheel tire_deflation [0..1]
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
@@ -45,6 +48,7 @@ layout(location = 4) out vec3 outLocalPos;
 layout(location = 5) out vec4 outTangent;
 layout(location = 6) out vec2 outTexCoord0;
 layout(location = 7) out float outBaseNormalY;
+layout(location = 8) out float outDamageScuff;
 
 float evaluateSandFactorVert(vec2 worldXZ) {
     float mx = smoothstep(-23.0, -18.0, worldXZ.x) * (1.0 - smoothstep(18.0, 23.0, worldXZ.x));
@@ -140,6 +144,7 @@ void main() {
     vec4 worldPos = pc.model * vec4(inPosition, 1.0);
     vec3 worldNormal = normalize(mat3(pc.model) * inNormal);
     float baseNormalY = worldNormal.y;
+    float damageScuff = 0.0;
 
     // Real 3D terrain vertex displacement for carved tire ruts, displaced side berms, and 3D snow depth
     if (pc.flags.y != 0u) {
@@ -195,6 +200,72 @@ void main() {
         worldPos.y += crownLift;
     }
 
+    // Phase 1 shader-only vehicle body crumple/denting (all chassis/front sub-meshes:
+    // hood, fenders, grille, bumper, bezels, glass; excludes terrain, boulder, wheels, tracked belts)
+    bool isTrackedBeltV = (pc.flags.w & 0x30000000u) != 0u;
+    bool isWheelNodeV = ((pc.flags.w >> 24u) & 0xFu) != 0u;
+    if (pc.emissiveColor.w > 0.5 && !isWheelNodeV && !isTrackedBeltV && pc.flags.z != 3u && pc.flags.z != 4u) {
+        vec3 dentDispLocal = vec3(0.0);
+        float maxScuff = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            float str = scene.damageImpactDirStr[i].w;
+            float rad = scene.damageImpactPosRad[i].w;
+            if (str <= 0.005 || rad <= 0.05) {
+                continue;
+            }
+            vec3 rel = inPosition - scene.damageImpactPosRad[i].xyz;
+            // Tighter localized bumper/grille crunch so boxy vehicles don't skew into a rigid wedge
+            float dist = length(vec3(rel.x * 0.92, rel.y * 0.88, rel.z));
+            float w = smoothstep(rad, 0.0, dist);
+            if (w > 0.001) {
+                float d = w * str * 0.34;
+                dentDispLocal += scene.damageImpactDirStr[i].xyz * d;
+                // Deterministic crumple buckling & wrinkling localized around the impact
+                float wave1 = sin(inPosition.x * 11.5 + inPosition.z * 9.0 + float(i) * 2.1);
+                float wave2 = cos(inPosition.z * 13.0 - inPosition.y * 10.5 + float(i) * 1.3);
+                float hoodBuckle = smoothstep(0.75, 1.18, inPosition.y) * (0.09 * w * str * (0.65 + 0.35 * wave1));
+                dentDispLocal.x += wave2 * 0.036 * w * str;
+                dentDispLocal.y += hoodBuckle + wave1 * 0.032 * w * str;
+                maxScuff = max(maxScuff, w * str);
+            }
+        }
+        float dentLen = length(dentDispLocal);
+        if (dentLen > 0.0005) {
+            float clampedLen = min(dentLen, 0.34);
+            dentDispLocal *= (clampedLen / dentLen);
+            worldPos.xyz += mat3(pc.model) * dentDispLocal;
+            // Subtle normal twist inside crumpled zone so sunlight catches buckled creases
+            vec3 creaseWarp = vec3(
+                sin(inPosition.y * 13.0 + inPosition.z * 9.0),
+                cos(inPosition.x * 11.0 + inPosition.z * 8.0) * 0.65,
+                sin(inPosition.x * 14.0 - inPosition.y * 10.0)
+            );
+            worldNormal = normalize(worldNormal + mat3(pc.model) * creaseWarp * (maxScuff * 0.48));
+            damageScuff = clamp(maxScuff, 0.0, 1.0);
+        }
+    }
+
+    // Phase 1 deflated/flat tire visual flattening in world-down direction below hub
+    if ((pc.flags.z == 3u || pc.flags.z == 4u) && pc.emissiveColor.w > 0.5) {
+        uint wIdx = (pc.flags.w >> 24u) & 0xFu;
+        if (wIdx >= 1u && wIdx <= 4u) {
+            float defl = scene.damageWheelDeflation[wIdx - 1u];
+            if (defl > 0.01) {
+                vec3 hubWorld = (pc.model * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+                float outerR = max(scene.treadParams[0].z, 0.35);
+                float below = hubWorld.y - worldPos.y;
+                float flatStart = outerR * (0.88 - 0.28 * defl);
+                if (below > flatStart) {
+                    float squash = (below - flatStart) * (0.94 * defl);
+                    worldPos.y += squash;
+                    vec3 latDir = normalize(mat3(pc.model) * vec3(1.0, 0.0, 0.0));
+                    float sideSign = (dot(worldPos.xyz - hubWorld, latDir) >= 0.0) ? 1.0 : -1.0;
+                    worldPos.xyz += latDir * (sideSign * smoothstep(flatStart * 0.85, outerR, below) * defl * 0.068);
+                }
+            }
+        }
+    }
+
     gl_Position = scene.viewProj * worldPos;
     outNormal = worldNormal;
     outBaseColor = pc.baseColor;
@@ -212,4 +283,5 @@ void main() {
     }
     outTexCoord0 = uv;
     outBaseNormalY = baseNormalY;
+    outDamageScuff = damageScuff;
 }

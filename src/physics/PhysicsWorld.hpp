@@ -211,6 +211,46 @@ struct ForceBudgetTelemetry {
     float water_drag_n = 0.0f;
 };
 
+static constexpr std::size_t kMaxDamageImpacts = 8;
+
+struct DamageImpactSlot {
+    std::array<float, 3> local_pos{0.0f, 0.0f, 0.0f};
+    float radius_m = 0.0f;
+    std::array<float, 3> local_inward_dir{0.0f, 0.0f, 1.0f};
+    float strength = 0.0f;
+};
+
+struct WheelDamageState {
+    float health = 1.0f;
+    float tire_deflation = 0.0f;
+    float bent_camber_rad = 0.0f;
+    float bent_toe_rad = 0.0f;
+};
+
+struct VehicleDamageState {
+    std::uint32_t impact_count = 0;
+    std::array<DamageImpactSlot, kMaxDamageImpacts> impacts{};
+    float zone_front = 0.0f;
+    float zone_rear = 0.0f;
+    float zone_left = 0.0f;
+    float zone_right = 0.0f;
+    std::array<WheelDamageState, 4> wheels{};
+    std::array<float, 2> track_damage{0.0f, 0.0f};
+    float engine_health = 1.0f;
+    bool engine_disabled = false;
+    bool front_wheels_jammed = false;
+
+    [[nodiscard]] float maxImpactStrength() const noexcept {
+        float m = 0.0f;
+        for (const auto& s : impacts) {
+            if (s.strength > m) {
+                m = s.strength;
+            }
+        }
+        return m;
+    }
+};
+
 struct VehicleTelemetry {
     bool valid = false;
     std::array<WheelTelemetry, 4> wheels{};
@@ -263,6 +303,7 @@ struct VehicleTelemetry {
     std::uint32_t track_wheel_count = 0;
     std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
     std::array<float, 2> track_scroll_dist_m{0.0f, 0.0f};
+    VehicleDamageState damage{};
     std::array<float, 2> track_ratio{1.0f, 1.0f};
     std::array<float, 12> track_wheel_length_m{};
     std::array<float, 12> track_wheel_compression{};
@@ -517,6 +558,8 @@ public:
     /// Recovers the vehicle in place (preserving X/Z and yaw), righting it if flipped,
     /// lifting tire bottoms 0.50 m above terrain, clearing wheel sand sinkage, and dropping under gravity.
     void recoverVehicleInPlace() noexcept;
+    void resetVehicleDamage() noexcept;
+    [[nodiscard]] VehicleDamageState vehicleDamageState() const noexcept;
 
     /// Sets chassis orientation directly (Euler pitch, yaw, roll in radians) for unit testing.
     void setChassisRotationEulerForTest(float pitchRad, float yawRad, float rollRad) noexcept;

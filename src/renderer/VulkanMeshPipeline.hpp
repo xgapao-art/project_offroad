@@ -43,9 +43,12 @@ struct SceneUniforms {
         {1.0f / 0.43565f, 0.350f, 0.000f, 0.0f}
     };
     float track_uv_scroll[4]{0.0f, 0.0f, 0.0f, 0.0f}; // x=left_v_offset, y=right_v_offset, z=sprocket_r, w=idler_r
+    float damage_impact_pos_rad[8][4]{}; // xyz=chassis-local pos, w=radius_m
+    float damage_impact_dir_str[8][4]{}; // xyz=chassis-local inward dir, w=strength [0..1]
+    float damage_wheel_deflation[4]{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
-static_assert(sizeof(SceneUniforms) == 688);
+static_assert(sizeof(SceneUniforms) == 960);
 
 struct StaticMeshPushConstants {
     float model[16]{};

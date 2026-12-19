@@ -8,6 +8,7 @@ layout(location = 4) in vec3 inLocalPos;
 layout(location = 5) in vec4 inTangent;
 layout(location = 6) in vec2 inTexCoord0;
 layout(location = 7) in float inBaseNormalY;
+layout(location = 8) in float inDamageScuff;
 
 layout(set = 0, binding = 0) uniform sampler2DShadow shadowMap;
 layout(set = 0, binding = 1) uniform SceneUniforms {
@@ -31,6 +32,9 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 lagoonBounds; // min_x, min_z, max_x, max_z
     vec4 treadParams[3]; // x = 1/circumference_m, y = tread_width_m, z = outer_radius_m
     vec4 trackUvScroll; // x=left_v_offset, y=right_v_offset
+    vec4 damageImpactPosRad[8]; // xyz=chassis-local pos, w=radius_m
+    vec4 damageImpactDirStr[8]; // xyz=chassis-local inward dir, w=strength [0..1]
+    vec4 damageWheelDeflation;  // xyzw=per-wheel tire_deflation [0..1]
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
@@ -1394,6 +1398,18 @@ void main() {
             tireRoughness = mix(tireRoughness, snowRough, modelSnowMask);
             pbrMetallic = mix(pbrMetallic, 0.0, modelSnowMask);
         }
+    }
+
+    // Phase 1 impact paint scuff, bare-metal exposure, and crevice darkening on ALL dented body panels (trim=0u & paint=1u)
+    if (inDamageScuff > 0.02 && pc.emissiveColor.w > 0.5 && (pc.flags.z == 0u || pc.flags.z == 1u)) {
+        float scratchN = valueNoise2D(inLocalPos.xz * 24.0 + inLocalPos.y * 17.0);
+        float scratchLines = smoothstep(0.32, 0.80, valueNoise2D(vec2(inLocalPos.z * 54.0, inLocalPos.y * 15.0 + inLocalPos.x * 13.0)));
+        float scuffMask = clamp(inDamageScuff * (0.58 + 0.52 * scratchN + 0.42 * scratchLines), 0.0, 0.94);
+        vec3 bareMetalCol = mix(vec3(0.11, 0.12, 0.13), vec3(0.34, 0.36, 0.39), scratchLines);
+        float creviceAO = 1.0 - smoothstep(0.12, 0.85, inDamageScuff) * 0.58;
+        baseAlbedo = mix(baseAlbedo * creviceAO, bareMetalCol, scuffMask * 0.82);
+        pbrRoughness = mix(pbrRoughness, 0.52, scuffMask * 0.72);
+        pbrMetallic = mix(pbrMetallic, 0.58, scuffMask * 0.75);
     }
 
     float ndotl = max(dot(shadingNormal, lightDir), 0.0);

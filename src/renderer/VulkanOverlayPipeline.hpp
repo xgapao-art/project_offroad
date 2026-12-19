@@ -87,6 +87,29 @@ void appendVehicleInstrumentHudVertices(
     bool diffLocksEnabled = false
 ) noexcept;
 
+struct VehicleDamageHudState {
+    bool is_tracked = false;
+    float zone_front = 0.0f;
+    float zone_rear = 0.0f;
+    float zone_left = 0.0f;
+    float zone_right = 0.0f;
+    std::array<float, 4> wheel_health{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 4> wheel_deflation{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<bool, 4> wheel_bent{false, false, false, false};
+    std::array<float, 2> track_damage{0.0f, 0.0f};
+    float engine_health = 1.0f;
+    bool engine_disabled = false;
+};
+
+/// Appends a compact top-down vehicle damage diagram directly above the bottom-right instrument cluster.
+void appendVehicleDamageHudVertices(
+    const VehicleDamageHudState& state,
+    float viewportWidth,
+    float viewportHeight,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept;
+
 /// Formats ambient air temperature in Celsius into `outBuf` (e.g. "+10.0 C", "0.0 C", "-5.0 C").
 [[nodiscard]]
 std::string_view formatAmbientTemperatureLabel(

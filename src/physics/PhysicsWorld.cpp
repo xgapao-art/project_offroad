@@ -412,6 +412,35 @@ struct PhysicsWorld::Impl {
             }
             return JPH::RMat44::sIdentity();
         }
+        if (!is_tracked && wi < 4 && vehicle_constraint) {
+            const auto& wd = damage_state.wheels[wi];
+            if (std::abs(wd.bent_camber_rad) > 1.0e-4f || std::abs(wd.bent_toe_rad) > 1.0e-4f) {
+                const JPH::RMat44 base = is_articulated && wi >= 2 && rear_vehicle_constraint
+                    ? rear_vehicle_constraint->GetWheelWorldTransform(
+                        static_cast<JPH::uint>(wi - 2), JPH::Vec3(1.0f, 0.0f, 0.0f), JPH::Vec3(0.0f, 1.0f, 0.0f))
+                    : vehicle_constraint->GetWheelWorldTransform(
+                        static_cast<JPH::uint>(wi), JPH::Vec3(1.0f, 0.0f, 0.0f), JPH::Vec3(0.0f, 1.0f, 0.0f));
+                // Apply camber/toe in CHASSIS space (on the LEFT of base spin rotation) so the bend stays
+                // fixed relative to the suspension/fender instead of spinning around with the tire.
+                JPH::Quat chassisRot = JPH::Quat::sIdentity();
+                if (physics_system) {
+                    const JPH::BodyID ownerBody = (is_articulated && wi >= 2 && !rear_chassis_body_id.IsInvalid())
+                        ? rear_chassis_body_id
+                        : chassis_body_id;
+                    if (!ownerBody.IsInvalid()) {
+                        chassisRot = physics_system->GetBodyInterface().GetRotation(ownerBody).Normalized();
+                    }
+                }
+                const JPH::Quat bendLocal =
+                    JPH::Quat::sRotation(JPH::Vec3::sAxisY(), wd.bent_toe_rad) *
+                    JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), wd.bent_camber_rad);
+                const JPH::Quat bendWorld = chassisRot * bendLocal * chassisRot.Conjugated();
+                return JPH::RMat44::sRotationTranslation(
+                    (bendWorld * base.GetQuaternion()).Normalized(),
+                    base.GetTranslation()
+                );
+            }
+        }
         if (is_articulated && wi >= 2 && wi < 4 && rear_vehicle_constraint &&
             (wi - 2) < rear_vehicle_constraint->GetWheels().size()) {
             return rear_vehicle_constraint->GetWheelWorldTransform(
@@ -501,6 +530,52 @@ struct PhysicsWorld::Impl {
                 otherIsChassis = true;
             }
             if (!otherIsChassis || treeIdx >= owner->destructible_trees.size()) {
+                // Vehicle chassis rigid-body impact capture for Phase 1 damage system
+                // (ignores destructible trees, soft bumps, and normal driving/snow contacts).
+                if (isAdded && !otherIsChassis &&
+                    ((u1 == kUserDataChassis && u2 < kUserDataTreeBase) ||
+                     (u2 == kUserDataChassis && u1 < kUserDataTreeBase))) {
+                    const bool vehIsBody1 = (u1 == kUserDataChassis);
+                    const JPH::Body& vehBody = vehIsBody1 ? inBody1 : inBody2;
+                    const JPH::Body& otherBody = vehIsBody1 ? inBody2 : inBody1;
+                    // Normal pointing from otherBody INTO vehBody (inward dent direction)
+                    const JPH::Vec3 inwardW = vehIsBody1
+                        ? -inManifold.mWorldSpaceNormal
+                        : inManifold.mWorldSpaceNormal;
+                    const JPH::Vec3 relVel = vehBody.GetLinearVelocity() - otherBody.GetLinearVelocity();
+                    const float closingSpeed = std::max(0.0f, -relVel.Dot(inwardW));
+                    const bool mostlyVertical = std::abs(inwardW.GetY()) > 0.78f;
+                    const float speedThresh = mostlyVertical ? 5.5f : 2.2f;
+                    if (closingSpeed >= speedThresh) {
+                        JPH::CollisionEstimationResult est{};
+                        JPH::EstimateCollisionResponse(inBody1, inBody2, inManifold, est, ioSettings, 1.0f, 2);
+                        float totalImp = 0.0f;
+                        for (float imp : est.mContactImpulse) {
+                            if (imp > 0.0f) {
+                                totalImp += imp;
+                            }
+                        }
+                        if (totalImp < 1.0f) {
+                            totalImp = owner->chassis_mass_kg * closingSpeed * 0.45f;
+                        }
+                        if (totalImp >= owner->chassis_mass_kg * 1.4f) {
+                            const JPH::RVec3 cpW = vehIsBody1
+                                ? inManifold.GetWorldSpaceContactPointOn1(0)
+                                : inManifold.GetWorldSpaceContactPointOn2(0);
+                            const JPH::RVec3 vPos = vehBody.GetPosition();
+                            const JPH::Quat vInvRot = vehBody.GetRotation().Normalized().Conjugated();
+                            const JPH::Vec3 localP = vInvRot * JPH::Vec3(cpW - vPos);
+                            const JPH::Vec3 localDir = (vInvRot * inwardW).Normalized();
+                            PendingVehicleImpactEvent dmgEv{};
+                            dmgEv.local_pos = {localP.GetX(), localP.GetY(), localP.GetZ()};
+                            dmgEv.local_inward_dir = {localDir.GetX(), localDir.GetY(), localDir.GetZ()};
+                            dmgEv.closing_speed_mps = closingSpeed;
+                            dmgEv.impulse_ns = totalImp;
+                            std::lock_guard<std::mutex> lock(owner->tree_contact_mutex);
+                            owner->pending_damage_impacts.push_back(dmgEv);
+                        }
+                    }
+                }
                 return;
             }
             const auto& rec = owner->destructible_trees[treeIdx];
@@ -615,8 +690,121 @@ struct PhysicsWorld::Impl {
         }
     };
     WheelBodyFilter wheel_body_filter{};
+    struct PendingVehicleImpactEvent {
+        std::array<float, 3> local_pos{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> local_inward_dir{0.0f, 0.0f, 1.0f};
+        float closing_speed_mps = 0.0f;
+        float impulse_ns = 0.0f;
+    };
     std::mutex tree_contact_mutex;
     std::vector<TreeContactEvent> pending_tree_contacts;
+    std::vector<PendingVehicleImpactEvent> pending_damage_impacts;
+    VehicleDamageState damage_state{};
+    std::uint32_t damage_next_slot = 0;
+
+    void resetDamage() noexcept {
+        damage_state = VehicleDamageState{};
+        damage_next_slot = 0;
+        std::lock_guard<std::mutex> lock(tree_contact_mutex);
+        pending_damage_impacts.clear();
+    }
+
+    void applyDamageImpact(const PendingVehicleImpactEvent& ev) noexcept {
+        const float speedFactor = std::clamp((ev.closing_speed_mps - 2.2f) / 10.0f, 0.08f, 1.0f);
+        const float impFactor = std::clamp(ev.impulse_ns / std::max(1.0f, chassis_mass_kg * 9.5f), 0.08f, 1.0f);
+        const float strength = std::clamp(speedFactor * 0.60f + impFactor * 0.40f, 0.08f, 1.0f);
+        const float sizeScale = std::clamp(chassis_config.half_extents[0] / 0.935f, 0.85f, 1.85f);
+        const float radius = std::clamp((0.50f + strength * 0.65f) * sizeScale, 0.45f, 1.25f);
+
+        damage_state.impact_count++;
+        int mergeIdx = -1;
+        for (std::size_t s = 0; s < kMaxDamageImpacts; ++s) {
+            const auto& slot = damage_state.impacts[s];
+            if (slot.strength <= 0.001f) {
+                continue;
+            }
+            const float dx = slot.local_pos[0] - ev.local_pos[0];
+            const float dy = slot.local_pos[1] - ev.local_pos[1];
+            const float dz = slot.local_pos[2] - ev.local_pos[2];
+            if (dx * dx + dy * dy + dz * dz < (0.55f * 0.55f)) {
+                mergeIdx = static_cast<int>(s);
+                break;
+            }
+        }
+        if (mergeIdx >= 0) {
+            auto& slot = damage_state.impacts[static_cast<std::size_t>(mergeIdx)];
+            slot.strength = std::min(1.0f, slot.strength + strength * 0.75f);
+            slot.radius_m = std::max(slot.radius_m, radius);
+        } else {
+            const std::size_t idx = damage_next_slot % kMaxDamageImpacts;
+            damage_next_slot = (damage_next_slot + 1u) % static_cast<std::uint32_t>(kMaxDamageImpacts);
+            auto& slot = damage_state.impacts[idx];
+            slot.local_pos = ev.local_pos;
+            slot.local_inward_dir = ev.local_inward_dir;
+            slot.radius_m = radius;
+            slot.strength = strength;
+        }
+
+        // Aggregate directional zones (vehicle forward = -Z, right = +X)
+        if (ev.local_pos[2] < -0.25f) {
+            damage_state.zone_front = std::min(1.0f, damage_state.zone_front + strength * 0.85f);
+        } else if (ev.local_pos[2] > 0.25f) {
+            damage_state.zone_rear = std::min(1.0f, damage_state.zone_rear + strength * 0.85f);
+        }
+        if (ev.local_pos[0] < -0.20f) {
+            damage_state.zone_left = std::min(1.0f, damage_state.zone_left + strength * 0.85f);
+        } else if (ev.local_pos[0] > 0.20f) {
+            damage_state.zone_right = std::min(1.0f, damage_state.zone_right + strength * 0.85f);
+        }
+
+        if (is_tracked) {
+            const std::size_t side = (ev.local_pos[0] < 0.0f) ? 0u : 1u;
+            damage_state.track_damage[side] = std::min(1.0f, damage_state.track_damage[side] + strength * 0.55f);
+        } else if (initial_vehicle_config.has_value()) {
+            const float wheelScale = std::clamp(wheel_radii[0] / 0.389f, 0.7f, 2.5f);
+            const float hitRadSq = (1.55f * wheelScale) * (1.55f * wheelScale);
+            for (std::size_t wi = 0; wi < 4; ++wi) {
+                const auto& wp = initial_vehicle_config->wheels[wi].attachment_position;
+                const float dx = ev.local_pos[0] - wp[0];
+                const float dy = ev.local_pos[1] - wp[1];
+                const float dz = ev.local_pos[2] - wp[2];
+                const float dSq = dx * dx + dy * dy + dz * dz;
+                if (dSq <= hitRadSq) {
+                    const float falloff = 1.0f - std::sqrt(dSq) / std::sqrt(hitRadSq);
+                    const float wheelDmg = strength * (0.35f + 0.65f * falloff);
+                    auto& wd = damage_state.wheels[wi];
+                    wd.health = std::clamp(wd.health - wheelDmg * 0.72f, 0.0f, 1.0f);
+                    if (wd.health < 0.85f) {
+                        wd.tire_deflation = std::clamp((0.85f - wd.health) / 0.55f, 0.0f, 1.0f);
+                    }
+                    const float signX = (wp[0] < 0.0f) ? -1.0f : 1.0f;
+                    const float camberDelta = (ev.local_inward_dir[0] * signX < 0.0f ? -1.0f : 1.0f) * wheelDmg * 0.16f;
+                    const float toeDelta = (ev.local_inward_dir[2] > 0.0f ? -signX : signX) * wheelDmg * 0.14f;
+                    wd.bent_camber_rad = std::clamp(wd.bent_camber_rad + camberDelta, -0.24f, 0.24f);
+                    wd.bent_toe_rad = std::clamp(wd.bent_toe_rad + toeDelta, -0.20f, 0.20f);
+                }
+            }
+        }
+
+        // Phase 2 severe frontal wreckage / engine disable (heavier armored/tractor vehicles have higher thresholds)
+        if (ev.local_pos[2] < -0.25f) {
+            const float massRatio = std::clamp(chassis_mass_kg / 1900.0f, 0.5f, 8.0f);
+            const float engineDmgScale = is_tracked ? 0.45f : ((massRatio > 2.0f) ? 0.55f : 1.0f);
+            const float engineZoneThresh = is_tracked ? 0.95f : ((massRatio > 2.0f) ? 0.90f : 0.70f);
+            const float jamZoneThresh = (massRatio > 2.0f) ? 0.95f : 0.80f;
+            damage_state.engine_health = std::clamp(
+                damage_state.engine_health - strength * 0.85f * engineDmgScale,
+                0.0f,
+                1.0f
+            );
+            if (damage_state.zone_front >= engineZoneThresh || damage_state.engine_health <= 0.10f) {
+                damage_state.engine_disabled = true;
+            }
+            if (!is_tracked && damage_state.zone_front >= jamZoneThresh) {
+                damage_state.front_wheels_jammed = true;
+            }
+        }
+    }
     std::vector<DestructibleTreeRecord> destructible_trees;
     std::vector<TreeUprootEvent> pending_tree_uproot_events;
     JPH::Vec3 last_substep_drive_force_xz = JPH::Vec3::sZero();
@@ -2547,12 +2735,20 @@ bool PhysicsWorld::stepFixed(float dt) {
                     tv->GetTracks()[1].mAngularVelocity = 0.0f;
                     tv->SetDriverInput(0.0f, 1.0f, 1.0f, 1.0f);
                 } else {
+                if (impl_->damage_state.engine_disabled) {
+                    tv->SetDriverInput(0.0f, 0.0f, 0.0f, 1.0f);
+                } else {
                     tv->SetDriverInput(tvForward, leftRatio, rightRatio, tvBrake);
+                }
                 }
             }
         } else if (auto* controller = static_cast<JPH::WheeledVehicleController*>(
                 impl_->vehicle_constraint->GetController())) {
-            float effectiveBrake = impl_->current_brake_input;
+            float effectiveBrake = impl_->damage_state.front_wheels_jammed
+                ? 1.0f
+                : (impl_->damage_state.engine_disabled
+                    ? std::max(impl_->current_brake_input, 0.85f)
+                    : impl_->current_brake_input);
             if (std::abs(desiredForward) < 1.0e-3f &&
                 std::abs(impl_->current_forward_input) < 1.0e-3f &&
                 !impl_->chassis_body_id.IsInvalid()) {
@@ -2564,7 +2760,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                     effectiveBrake = std::max(effectiveBrake, (impl_->low_range_enabled && impl_->target_hand_brake_input < 0.5f) ? 1.0f : 0.35f);
                 }
             }
-            float effectiveForward = impl_->current_forward_input;
+            float effectiveForward = impl_->damage_state.engine_disabled ? 0.0f : impl_->current_forward_input;
             if (impl_->low_range_enabled) {
                 // Smooth progressive pedal curve only (no threshold slip cutoff that oscillates torque)
                 const float absFwd = std::abs(effectiveForward);
@@ -2626,9 +2822,12 @@ bool PhysicsWorld::stepFixed(float dt) {
                     }
                 }
             } else {
+                const float frontToeBias =
+                    (impl_->damage_state.wheels[0].bent_toe_rad + impl_->damage_state.wheels[1].bent_toe_rad) * 0.55f;
+                const float biasedRightInput = std::clamp(effectiveRightInput + frontToeBias, -1.0f, 1.0f);
                 controller->SetDriverInput(
                     effectiveForward,
-                    effectiveRightInput,
+                    biasedRightInput,
                     effectiveBrake,
                     impl_->current_hand_brake_input
                 );
@@ -3999,6 +4198,53 @@ bool PhysicsWorld::stepFixed(float dt) {
     }
 
     {
+        std::vector<Impl::PendingVehicleImpactEvent> dmgEvents;
+        {
+            std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
+            dmgEvents.swap(impl_->pending_damage_impacts);
+        }
+        for (const auto& dm : dmgEvents) {
+            impl_->applyDamageImpact(dm);
+        }
+        // Apply deflated-tire rolling drag (wheeled) or asymmetric track drag (MT-LB)
+        if (!impl_->chassis_body_id.IsInvalid()) {
+            JPH::BodyInterface& dmgBI = impl_->physics_system->GetBodyInterface();
+            const JPH::Vec3 dmgVel = dmgBI.GetLinearVelocity(impl_->chassis_body_id);
+            const float dmgSpd = std::hypot(dmgVel.GetX(), dmgVel.GetZ());
+            if (dmgSpd > 0.10f) {
+                const JPH::Vec3 hDir(dmgVel.GetX() / dmgSpd, 0.0f, dmgVel.GetZ() / dmgSpd);
+                if (impl_->is_tracked) {
+                    const JPH::Quat q = dmgBI.GetRotation(impl_->chassis_body_id).Normalized();
+                    const JPH::RVec3 p = dmgBI.GetPosition(impl_->chassis_body_id);
+                    const JPH::Vec3 right = q * JPH::Vec3(1.0f, 0.0f, 0.0f);
+                    for (std::size_t s = 0; s < 2; ++s) {
+                        const float td = impl_->damage_state.track_damage[s];
+                        if (td > 0.05f) {
+                            const float sideSign = (s == 0) ? -1.0f : 1.0f;
+                            const float dragN = td * impl_->chassis_mass_kg * 0.45f;
+                            dmgBI.AddForce(
+                                impl_->chassis_body_id,
+                                hDir * (-dragN),
+                                p + JPH::RVec3(right * (sideSign * impl_->chassis_config.half_extents[0])),
+                                JPH::EActivation::DontActivate
+                            );
+                        }
+                    }
+                } else {
+                    float totalDefl = 0.0f;
+                    for (const auto& wd : impl_->damage_state.wheels) {
+                        totalDefl += wd.tire_deflation;
+                    }
+                    if (totalDefl > 0.01f) {
+                        const float flatDragN = totalDefl * (impl_->chassis_mass_kg * 9.81f * 0.055f);
+                        dmgBI.AddForce(impl_->chassis_body_id, hDir * (-flatDragN), JPH::EActivation::DontActivate);
+                    }
+                }
+            }
+        }
+    }
+
+    {
         std::vector<Impl::TreeContactEvent> contactEvents;
         {
             std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
@@ -4793,6 +5039,7 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     impl_->last_force_budget = ForceBudgetTelemetry{};
     impl_->wheel_longitudinal_force_n.fill(0.0f);
     impl_->wheel_has_last_snow_carve.fill(false);
+    impl_->resetDamage();
     impl_->snow_actively_plowing = false;
     impl_->snow_reverse_plowing = false;
     impl_->snow_underbody_stuck = false;
@@ -5002,6 +5249,19 @@ bool PhysicsWorld::rotateVehicleYawPreSimulation(float deltaYawRadians) noexcept
     return true;
 }
 
+void PhysicsWorld::resetVehicleDamage() noexcept {
+    if (impl_) {
+        impl_->resetDamage();
+    }
+}
+
+VehicleDamageState PhysicsWorld::vehicleDamageState() const noexcept {
+    if (!impl_) {
+        return {};
+    }
+    return impl_->damage_state;
+}
+
 bool PhysicsWorld::teleportVehicleTo(
     const std::array<float, 3>& position,
     float yawRad
@@ -5067,6 +5327,9 @@ bool PhysicsWorld::resetScene(std::string& error) {
     {
         std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
         impl_->pending_tree_contacts.clear();
+        impl_->pending_damage_impacts.clear();
+        impl_->damage_state = VehicleDamageState{};
+        impl_->damage_next_slot = 0;
     }
     impl_->pending_tree_uproot_events.clear();
     for (std::size_t i = 0; i < impl_->destructible_trees.size(); ++i) {
@@ -5383,7 +5646,11 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         out.wheels,
         {fwd.GetX(), fwd.GetY(), fwd.GetZ()}
     );
+    if (impl_->damage_state.engine_disabled) {
+        out.engine_rpm = 0.0f;
+    }
     out.force_budget = impl_->last_force_budget;
+    out.damage = impl_->damage_state;
     out.is_articulated = impl_->is_articulated;
     if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
         const JPH::BodyInterface& bi = impl_->physics_system->GetBodyInterface();
@@ -5635,6 +5902,7 @@ void PhysicsWorld::setSnowAccumulationSystem(offroad::world::SnowAccumulationSys
         impl_->last_force_budget = ForceBudgetTelemetry{};
     impl_->wheel_longitudinal_force_n.fill(0.0f);
         impl_->wheel_has_last_snow_carve.fill(false);
+    impl_->resetDamage();
         impl_->snow_actively_plowing = false;
         impl_->snow_reverse_plowing = false;
         impl_->snow_underbody_stuck = false;
