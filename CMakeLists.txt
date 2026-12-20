@@ -21,11 +21,69 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(SDL3 REQUIRED CONFIG)
 find_package(Vulkan REQUIRED)
-find_package(PNG REQUIRED)
+find_package(PNG QUIET)
 find_package(nlohmann_json 3.11 REQUIRED)
 find_program(GLSLC_EXECUTABLE glslc REQUIRED)
 
 include(FetchContent)
+
+if(NOT PNG_FOUND)
+    enable_language(C)
+
+    find_package(ZLIB QUIET)
+    if(NOT ZLIB_FOUND OR ZLIB_LIBRARY MATCHES "zlibstatic")
+        set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+        set(ZLIB_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+        set(ZLIB_BUILD_STATIC ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            zlib
+            GIT_REPOSITORY https://github.com/madler/zlib.git
+            GIT_TAG        v1.3.1
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(zlib)
+        target_include_directories(zlibstatic PUBLIC
+            "${zlib_SOURCE_DIR}"
+            "${zlib_BINARY_DIR}"
+        )
+        set(ZLIB_INCLUDE_DIR "${zlib_SOURCE_DIR}" CACHE PATH "" FORCE)
+        set(ZLIB_LIBRARY_DEBUG "${zlib_BINARY_DIR}/zlibstaticd.lib" CACHE FILEPATH "" FORCE)
+        set(ZLIB_LIBRARY_RELEASE "${zlib_BINARY_DIR}/zlibstatic.lib" CACHE FILEPATH "" FORCE)
+        if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND MSVC)
+            set(ZLIB_LIBRARY "${zlib_BINARY_DIR}/zlibstaticd.lib" CACHE FILEPATH "" FORCE)
+        else()
+            set(ZLIB_LIBRARY "${zlib_BINARY_DIR}/zlibstatic.lib" CACHE FILEPATH "" FORCE)
+        endif()
+        if(NOT TARGET ZLIB::ZLIB)
+            add_library(ZLIB::ZLIB ALIAS zlibstatic)
+        endif()
+    endif()
+
+    set(PNG_SHARED OFF CACHE BOOL "" FORCE)
+    set(PNG_STATIC ON CACHE BOOL "" FORCE)
+    set(PNG_TESTS OFF CACHE BOOL "" FORCE)
+    set(PNG_TOOLS OFF CACHE BOOL "" FORCE)
+    set(PNG_FRAMEWORK OFF CACHE BOOL "" FORCE)
+    set(PNG_EXECUTABLES OFF CACHE BOOL "" FORCE)
+    set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        libpng
+        GIT_REPOSITORY https://github.com/pnggroup/libpng.git
+        GIT_TAG        v1.6.44
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(libpng)
+    if(TARGET png_static)
+        target_include_directories(png_static SYSTEM PUBLIC
+            "${libpng_SOURCE_DIR}"
+            "${libpng_BINARY_DIR}"
+        )
+        if(NOT TARGET PNG::PNG)
+            add_library(PNG::PNG ALIAS png_static)
+        endif()
+    endif()
+endif()
 
 find_package(simdjson 5.2.0 EXACT CONFIG QUIET)
 if(NOT simdjson_FOUND)

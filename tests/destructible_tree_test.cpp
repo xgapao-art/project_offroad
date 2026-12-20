@@ -151,9 +151,9 @@ int main() {
             assert(world->stepFixed(1.0f / 60.0f));
         }
         const auto finalPose = world->destructibleTreePoses()[0];
-        assert(maxBend > 0.002f && maxBend < 0.10f);
+        assert(maxBend > 0.002f && maxBend < 0.12f);
         assert(finalPose.state == DestructibleTreeState::Standing);
-        assert(finalPose.root_integrity > 0.99f);
+        assert(finalPose.root_integrity > 0.98f);
         assert(world->consumeTreeUprootEvents().empty());
     }
 

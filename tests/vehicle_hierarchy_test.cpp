@@ -64,7 +64,8 @@ void testRootAndWheelNodeTransformComposition() {
 }
 
 void testDefender90GlbHierarchyAndBounds() {
-    const std::filesystem::path glbPath = "/home/karlos/vibecode/project_offroad/assets/vehicles/defender90_prototype01.glb";
+    const std::filesystem::path glbPath =
+        std::filesystem::path(OFFROAD_SOURCE_DIR) / "assets" / "vehicles" / "defender90_prototype01.glb";
     std::string error;
     auto asset = loadAssetFromFile(glbPath, error);
     CHECK(asset.has_value());

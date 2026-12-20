@@ -322,6 +322,22 @@ void testFilesystemFailures(const std::filesystem::path& defaults) {
     CHECK(!failLoad.warnings.empty());
 }
 
+void setEnvVar(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void unsetEnvVar(const char* name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 void testUserConfigDirectory() {
     struct EnvGuard {
         std::string name;
@@ -337,49 +353,68 @@ void testUserConfigDirectory() {
 
         ~EnvGuard() {
             if (had_value) {
-                setenv(name.c_str(), old_value.c_str(), 1);
+                setEnvVar(name.c_str(), old_value.c_str());
             } else {
-                unsetenv(name.c_str());
+                unsetEnvVar(name.c_str());
             }
         }
     };
 
+    std::string error;
+#if defined(_WIN32)
+    EnvGuard appDataGuard("APPDATA");
+
+    // 1. Absolute APPDATA returns APPDATA\ProjectOffroad
+    setEnvVar("APPDATA", "C:\\Temp\\offroad_appdata");
+    CHECK(getUserConfigDirectory(&error) == std::filesystem::path("C:\\Temp\\offroad_appdata") / "ProjectOffroad");
+    CHECK(error.empty());
+
+    // 2. Relative APPDATA is rejected safely
+    setEnvVar("APPDATA", "relative\\appdata");
+    CHECK(getUserConfigDirectory(&error).empty());
+    CHECK(!error.empty());
+
+    // 3. Unset/empty APPDATA returns empty path and clear error
+    unsetEnvVar("APPDATA");
+    CHECK(getUserConfigDirectory(&error).empty());
+    CHECK(!error.empty());
+#else
     EnvGuard xdgGuard("XDG_CONFIG_HOME");
     EnvGuard homeGuard("HOME");
 
     // 1. XDG_CONFIG_HOME takes precedence
-    setenv("XDG_CONFIG_HOME", "/tmp/offroad_xdg", 1);
-    setenv("HOME", "/tmp/offroad_home", 1);
-    std::string error;
+    setEnvVar("XDG_CONFIG_HOME", "/tmp/offroad_xdg");
+    setEnvVar("HOME", "/tmp/offroad_home");
     CHECK(getUserConfigDirectory(&error) == std::filesystem::path("/tmp/offroad_xdg/project_offroad"));
     CHECK(error.empty());
 
     // 2. Empty XDG_CONFIG_HOME falls back to HOME/.config/project_offroad
-    setenv("XDG_CONFIG_HOME", "", 1);
+    setEnvVar("XDG_CONFIG_HOME", "");
     CHECK(getUserConfigDirectory(&error) == std::filesystem::path("/tmp/offroad_home/.config/project_offroad"));
     CHECK(error.empty());
 
     // 3. Unset XDG_CONFIG_HOME falls back to HOME/.config/project_offroad
-    unsetenv("XDG_CONFIG_HOME");
+    unsetEnvVar("XDG_CONFIG_HOME");
     CHECK(getUserConfigDirectory(&error) == std::filesystem::path("/tmp/offroad_home/.config/project_offroad"));
     CHECK(error.empty());
 
     // 4. Relative XDG_CONFIG_HOME is rejected safely
-    setenv("XDG_CONFIG_HOME", "relative/xdg", 1);
+    setEnvVar("XDG_CONFIG_HOME", "relative/xdg");
     CHECK(getUserConfigDirectory(&error).empty());
     CHECK(!error.empty());
 
     // 5. Relative HOME with unset XDG_CONFIG_HOME is rejected safely
-    unsetenv("XDG_CONFIG_HOME");
-    setenv("HOME", "relative/home", 1);
+    unsetEnvVar("XDG_CONFIG_HOME");
+    setEnvVar("HOME", "relative/home");
     CHECK(getUserConfigDirectory(&error).empty());
     CHECK(!error.empty());
 
     // 6. Both unset returns empty path and clear error
-    unsetenv("XDG_CONFIG_HOME");
-    unsetenv("HOME");
+    unsetEnvVar("XDG_CONFIG_HOME");
+    unsetEnvVar("HOME");
     CHECK(getUserConfigDirectory(&error).empty());
     CHECK(!error.empty());
+#endif
 }
 
 struct TestCase {

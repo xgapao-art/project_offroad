@@ -352,6 +352,11 @@ add_executable(vehicle_hierarchy_tests
     vehicle_hierarchy_test.cpp
 )
 
+target_compile_definitions(vehicle_hierarchy_tests
+    PRIVATE
+        OFFROAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
 target_link_libraries(vehicle_hierarchy_tests
     PRIVATE
         project_offroad_vehicle
