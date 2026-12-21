@@ -83,7 +83,7 @@ void main() {
                     (inInstPos.z >= scene.lagoonBounds.y) && (inInstPos.z <= scene.lagoonBounds.w);
     vec2 iceUV = inLagoon ? clamp((inInstPos.xz - scene.lagoonBounds.xy) / lagoonSpan, 0.0, 1.0) : vec2(0.0);
     vec2 iceSample = inLagoon ? textureLod(iceStateMap, iceUV, 0.0).rg : vec2(0.0);
-    float iceThickM = iceSample.r * 0.25;
+    float iceThickM = iceSample.r * 0.90;
     float iceIntact = iceSample.g;
     // Smooth opacity ramp matched to water.frag (0 cm open water -> ~5.5 cm opaque ice; no binary pop-in/out).
     float iceHideFactor = inLagoon
@@ -91,7 +91,7 @@ void main() {
         : 0.0;
     float iceTopY = waterLevelY;
     if (inLagoon && scene.snowParams.x > 0.002 && iceIntact > 0.18) {
-        vec2 snowUV = clamp((inInstPos.xz - vec2(-80.0)) / 160.0, 0.0, 1.0);
+        vec2 snowUV = clamp((inInstPos.xz - vec2(-100.0)) / 200.0, 0.0, 1.0);
         vec4 snowSample = textureLod(snowMaskMap, snowUV, 0.0);
         float snowOnIce = scene.snowParams.x * (1.0 - snowSample.r * 0.92) + snowSample.b * 0.90;
         iceTopY += snowOnIce * smoothstep(0.35, 0.78, iceIntact);

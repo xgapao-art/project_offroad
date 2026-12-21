@@ -2277,15 +2277,38 @@ int main(int argc, char** argv) {
     offroad::world::WindSystem windSystem;
     float treeWindPhase = 0.0f;
     float smoothedTreeWindSpeed = 0.0f;
-    std::optional<offroad::renderer::VulkanBuffer> fallingLeavesVb;
-    std::optional<offroad::renderer::VulkanBuffer> fallingLeavesIb;
+    std::vector<offroad::renderer::VulkanBuffer> fallingLeavesVbs;
+    struct ScopedFallingLeavesMapGuard {
+        VkDevice device = VK_NULL_HANDLE;
+        std::vector<VkDeviceMemory> memories;
+        std::vector<void*> mapped;
+        void reset() noexcept {
+            if (device != VK_NULL_HANDLE) {
+                for (std::size_t i = 0; i < memories.size(); ++i) {
+                    if (i < mapped.size() && mapped[i] != nullptr && memories[i] != VK_NULL_HANDLE) {
+                        vkUnmapMemory(device, memories[i]);
+                    }
+                }
+            }
+            memories.clear();
+            mapped.clear();
+            device = VK_NULL_HANDLE;
+        }
+        ~ScopedFallingLeavesMapGuard() { reset(); }
+    } fallingLeavesVbMap;
+    std::optional<offroad::renderer::VulkanBuffer> fallingLeavesStaticIb;
     std::vector<offroad::assets::AssetVertex> fallingLeafVerts;
-    std::vector<std::uint32_t> fallingLeafIndices;
+    std::vector<std::uint32_t> fallingLeafScratchIndices;
+    std::uint32_t fallingLeafIndexCount = 0u;
+    std::uint32_t fallingLeavesDirtyMask = 0u;
     struct TreeFractureGpuSlot {
-        offroad::renderer::VulkanBuffer vertex_buffer;
-        offroad::renderer::VulkanBuffer index_buffer;
+        std::vector<offroad::renderer::VulkanBuffer> vertex_buffers;
+        std::vector<offroad::renderer::VulkanBuffer> index_buffers;
+        std::uint32_t dirty_frame_mask = 0u;
+        const offroad::world::TreeFractureMeshOutput* cached_mesh = nullptr;
     };
     std::vector<TreeFractureGpuSlot> treeFractureSlots;
+    bool anyTreeFractureDirty = false;
     struct TreePlacement {
         float x;
         float z;
@@ -2396,6 +2419,16 @@ int main(int argc, char** argv) {
         smokeCfg.max_rpm = slot.spec.engine_max_rpm;
         exhaustSmokeSystem = offroad::world::ExhaustSmokeSystem(smokeCfg);
     };
+    // Declared AFTER all Vulkan resources so reverse-order destruction always waits for GPU idle
+    // before any pipeline, swapchain, buffer, image, or descriptor pool is destroyed (even on early return 1).
+    struct DeviceIdleGuard {
+        VkDevice device = VK_NULL_HANDLE;
+        ~DeviceIdleGuard() {
+            if (device != VK_NULL_HANDLE) {
+                vkDeviceWaitIdle(device);
+            }
+        }
+    } deviceIdleGuard;
     std::string selectedGpuName;
     const auto vertShaderPath = resolveShaderPath("static_mesh.vert.spv");
     const auto fragShaderPath = resolveShaderPath("static_mesh.frag.spv");
@@ -2500,6 +2533,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << deviceError << '\n';
             return 1;
         }
+        deviceIdleGuard.device = logicalDevice->handle();
         printLogicalDeviceDiagnostics(*logicalDevice);
 
         const auto windowDiag = window->diagnostics();
@@ -4103,26 +4137,69 @@ int main(int argc, char** argv) {
                     sizeof(offroad::assets::AssetVertex),
                 std::uint8_t{0}
             );
-            const std::vector<std::uint8_t> initLeafI(
+            // Index topology for maple leaves is 100% static: pre-build and upload ONE immutable IB at startup.
+            std::vector<std::uint32_t> staticLeafIndices;
+            staticLeafIndices.reserve(
                 offroad::world::FallingLeavesSystem::kMaxLeaves *
-                    offroad::world::FallingLeavesSystem::kIndicesPerLeaf *
-                    sizeof(std::uint32_t),
-                std::uint8_t{0}
+                offroad::world::FallingLeavesSystem::kIndicesPerLeaf
             );
-            auto leafVRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+            for (std::size_t li = 0; li < offroad::world::FallingLeavesSystem::kMaxLeaves; ++li) {
+                const std::uint32_t baseIdx = static_cast<std::uint32_t>(
+                    li * offroad::world::FallingLeavesSystem::kVertsPerLeaf
+                );
+                for (std::uint32_t si = 0; si < 10u; ++si) {
+                    staticLeafIndices.push_back(baseIdx + 0u);
+                    staticLeafIndices.push_back(baseIdx + 1u + si);
+                    staticLeafIndices.push_back(baseIdx + 1u + ((si + 1u) % 10u));
+                }
+            }
+            fallingLeavesVbMap.reset();
+            fallingLeavesVbs.clear();
+            fallingLeavesStaticIb.reset();
+            fallingLeavesVbs.reserve(offroad::renderer::kDefaultFramesInFlight);
+            auto leafIRes = offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
                 *logicalDevice,
-                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                initLeafV
-            );
-            auto leafIRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
-                *logicalDevice,
+                *commandPool,
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                initLeafI
+                std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(staticLeafIndices.data()),
+                    staticLeafIndices.size() * sizeof(std::uint32_t)
+                )
             );
-            if (leafVRes.buffer.has_value() && leafIRes.buffer.has_value()) {
-                fallingLeavesVb = std::move(*leafVRes.buffer);
-                fallingLeavesIb = std::move(*leafIRes.buffer);
-            } else {
+            bool leafBufsOk = leafIRes.buffer.has_value();
+            if (leafBufsOk) {
+                fallingLeavesStaticIb = std::move(*leafIRes.buffer);
+                fallingLeavesVbMap.device = logicalDevice->handle();
+                for (std::uint32_t fi = 0; fi < offroad::renderer::kDefaultFramesInFlight; ++fi) {
+                    auto leafVRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+                        *logicalDevice,
+                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                        initLeafV
+                    );
+                    if (!leafVRes.buffer.has_value()) {
+                        leafBufsOk = false;
+                        break;
+                    }
+                    void* mappedPtr = nullptr;
+                    if (vkMapMemory(
+                            logicalDevice->handle(),
+                            leafVRes.buffer->memory(),
+                            0,
+                            leafVRes.buffer->size(),
+                            0,
+                            &mappedPtr) != VK_SUCCESS || mappedPtr == nullptr) {
+                        leafBufsOk = false;
+                        break;
+                    }
+                    fallingLeavesVbMap.memories.push_back(leafVRes.buffer->memory());
+                    fallingLeavesVbMap.mapped.push_back(mappedPtr);
+                    fallingLeavesVbs.push_back(std::move(*leafVRes.buffer));
+                }
+            }
+            if (!leafBufsOk) {
+                fallingLeavesVbMap.reset();
+                fallingLeavesVbs.clear();
+                fallingLeavesStaticIb.reset();
                 std::cerr << "Warning: failed to pre-allocate falling leaves GPU buffers.\n";
             }
         } else {
@@ -4772,21 +4849,31 @@ int main(int argc, char** argv) {
                     std::uint8_t{0}
                 );
                 for (std::size_t ti = 0; ti < treeCount; ++ti) {
-                    auto vRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
-                        *logicalDevice,
-                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                        initTreeV
-                    );
-                    auto iRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
-                        *logicalDevice,
-                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                        initTreeI
-                    );
-                    if (vRes.buffer.has_value() && iRes.buffer.has_value()) {
-                        treeFractureSlots.push_back(TreeFractureGpuSlot{
-                            std::move(*vRes.buffer),
-                            std::move(*iRes.buffer)
-                        });
+                    TreeFractureGpuSlot slot{};
+                    slot.vertex_buffers.reserve(offroad::renderer::kDefaultFramesInFlight);
+                    slot.index_buffers.reserve(offroad::renderer::kDefaultFramesInFlight);
+                    bool slotOk = true;
+                    for (std::uint32_t fi = 0; fi < offroad::renderer::kDefaultFramesInFlight; ++fi) {
+                        auto vRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+                            *logicalDevice,
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                            initTreeV
+                        );
+                        auto iRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+                            *logicalDevice,
+                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                            initTreeI
+                        );
+                        if (vRes.buffer.has_value() && iRes.buffer.has_value()) {
+                            slot.vertex_buffers.push_back(std::move(*vRes.buffer));
+                            slot.index_buffers.push_back(std::move(*iRes.buffer));
+                        } else {
+                            slotOk = false;
+                            break;
+                        }
+                    }
+                    if (slotOk) {
+                        treeFractureSlots.push_back(std::move(slot));
                     } else {
                         std::cerr << "Warning: failed to pre-allocate tree fracture GPU slot " << ti << '\n';
                     }
@@ -5221,6 +5308,51 @@ int main(int argc, char** argv) {
                 pipelineError
             );
             if (!waterPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            offroad::renderer::SmokePipelineConfig smokeConfig;
+            smokeConfig.color_format = swapchain->imageFormat();
+            smokeConfig.depth_format = depthImage->format();
+            smokePipeline = offroad::renderer::VulkanSmokePipeline::createFromFiles(
+                logicalDevice->handle(),
+                smokeVertShaderPath,
+                smokeFragShaderPath,
+                smokeConfig,
+                pipelineError
+            );
+            if (!smokePipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            offroad::renderer::MudPipelineConfig mudConfig;
+            mudConfig.color_format = swapchain->imageFormat();
+            mudConfig.depth_format = depthImage->format();
+            mudPipeline = offroad::renderer::VulkanMudPipeline::createFromFiles(
+                logicalDevice->handle(),
+                mudVertShaderPath,
+                mudFragShaderPath,
+                mudConfig,
+                pipelineError
+            );
+            if (!mudPipeline) {
+                std::cerr << "Error: " << pipelineError << '\n';
+                return false;
+            }
+
+            offroad::renderer::PrecipitationPipelineConfig precipConfig;
+            precipConfig.color_format = swapchain->imageFormat();
+            precipConfig.depth_format = depthImage->format();
+            precipitationPipeline = offroad::renderer::VulkanPrecipitationPipeline::createFromFiles(
+                logicalDevice->handle(),
+                precipitationVertShaderPath,
+                precipitationFragShaderPath,
+                precipConfig,
+                pipelineError
+            );
+            if (!precipitationPipeline) {
                 std::cerr << "Error: " << pipelineError << '\n';
                 return false;
             }
@@ -5762,6 +5894,9 @@ int main(int argc, char** argv) {
     float lmbDragAccumPx = 0.0f;
     bool wasLmbMouseLookDown = false;
     bool wasRmbZoomDown = false;
+    float lagoonWakeWaveTimerSec = 0.0f;
+    float brakeLightIntensity = 0.0f;
+    float reverseLightIntensity = 0.0f;
 
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
     while (!window->shouldClose()) {
@@ -5955,7 +6090,19 @@ int main(int argc, char** argv) {
             tireMudSystem.reset();
             dirtClodSystem.reset();
             treeFractureSystem.reset();
+            for (auto& slot : treeFractureSlots) {
+                slot.dirty_frame_mask = 0u;
+                slot.cached_mesh = nullptr;
+            }
+            anyTreeFractureDirty = false;
             fallingLeavesSystem.reset();
+            fallingLeafVerts.clear();
+            fallingLeafScratchIndices.clear();
+            fallingLeafIndexCount = 0u;
+            fallingLeavesDirtyMask = 0u;
+            lagoonWakeWaveTimerSec = 0.0f;
+            brakeLightIntensity = 0.0f;
+            reverseLightIntensity = 0.0f;
             std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
             std::fill(vehicleWetness.mud_grid.begin(), vehicleWetness.mud_grid.end(), 0.0f);
             std::fill(vehicleWetness.upload_bytes.begin(), vehicleWetness.upload_bytes.end(), std::uint8_t{0});
@@ -5985,20 +6132,20 @@ int main(int argc, char** argv) {
                     }
                 }
                 vHier->updateWorldTransforms();
-        physicsWorld->setTireTrackSystem(&tireTrackSystem);
-        if (waterLagoonConfig.enabled) {
-            offroad::physics::WaterPhysicsConfig wpCfg{};
-            wpCfg.enabled = true;
-            wpCfg.water_level_y = waterLagoonConfig.water_level_y;
-            wpCfg.world_min_x = waterLagoonConfig.world_min_x;
-            wpCfg.world_min_z = waterLagoonConfig.world_min_z;
-            wpCfg.world_size_x = waterLagoonConfig.world_size_x;
-            wpCfg.world_size_z = waterLagoonConfig.world_size_z;
-            physicsWorld->setWaterPhysicsConfig(wpCfg);
-            physicsWorld->setLagoonIceSystem(&lagoonIceSystem);
-        }
-        physicsWorld->setSnowAccumulationSystem(&snowAccumulationSystem);
             }
+            physicsWorld->setTireTrackSystem(&tireTrackSystem);
+            if (waterLagoonConfig.enabled) {
+                offroad::physics::WaterPhysicsConfig wpCfg{};
+                wpCfg.enabled = true;
+                wpCfg.water_level_y = waterLagoonConfig.water_level_y;
+                wpCfg.world_min_x = waterLagoonConfig.world_min_x;
+                wpCfg.world_min_z = waterLagoonConfig.world_min_z;
+                wpCfg.world_size_x = waterLagoonConfig.world_size_x;
+                wpCfg.world_size_z = waterLagoonConfig.world_size_z;
+                physicsWorld->setWaterPhysicsConfig(wpCfg);
+                physicsWorld->setLagoonIceSystem(&lagoonIceSystem);
+            }
+            physicsWorld->setSnowAccumulationSystem(&snowAccumulationSystem);
             sceneReset = true;
         }
         if (const auto precipKey = window->consumePrecipitationKeyRequested()) {
@@ -6045,7 +6192,6 @@ int main(int argc, char** argv) {
         if (!physicsWorld || !physicsWorld->isPaused()) {
             windSystem.update(deltaSeconds);
             if (waterLagoonConfig.enabled) {
-                static float lagoonWakeWaveTimerSec = 0.0f;
                 lagoonWakeWaveTimerSec += std::clamp(deltaSeconds, 0.0f, 0.10f);
                 if (physicsWorld && physicsWorld->hasChassisBody() && lagoonWakeWaveTimerSec >= 0.18f) {
                     const auto wsWake = physicsWorld->waterInteractionSample();
@@ -6639,28 +6785,17 @@ int main(int argc, char** argv) {
                         const offroad::world::TreeFractureMeshOutput* meshOut = nullptr;
                         if (treeFractureSystem.consumeNeedsGpuUpload(ti, meshOut) && meshOut != nullptr) {
                             if (!meshOut->vertices.empty() && !meshOut->indices.empty()) {
-                                std::string vUpErr, iUpErr;
-                                (void)treeFractureSlots[ti].vertex_buffer.uploadHostData(
-                                    std::span<const std::uint8_t>(
-                                        reinterpret_cast<const std::uint8_t*>(meshOut->vertices.data()),
-                                        meshOut->vertices.size() * sizeof(offroad::assets::AssetVertex)
-                                    ),
-                                    vUpErr
-                                );
-                                (void)treeFractureSlots[ti].index_buffer.uploadHostData(
-                                    std::span<const std::uint8_t>(
-                                        reinterpret_cast<const std::uint8_t*>(meshOut->indices.data()),
-                                        meshOut->indices.size() * sizeof(std::uint32_t)
-                                    ),
-                                    iUpErr
-                                );
+                                treeFractureSlots[ti].cached_mesh = meshOut;
+                                treeFractureSlots[ti].dirty_frame_mask =
+                                    (1u << static_cast<std::uint32_t>(treeFractureSlots[ti].vertex_buffers.size())) - 1u;
+                                anyTreeFractureDirty = true;
                             }
                         }
                     }
                 }
             }
             dirtClodSystem.update(clodIn, deltaSeconds);
-            if (!proceduralTreeRenderables.empty() && fallingLeavesVb.has_value() && fallingLeavesIb.has_value()) {
+            if (!proceduralTreeRenderables.empty() && !fallingLeavesVbs.empty() && fallingLeavesStaticIb.has_value()) {
                 if (!physicsWorld || !physicsWorld->isPaused()) {
                     static thread_local std::vector<std::uint8_t> treeStandingMask;
                     if (physicsWorld && physicsWorld->destructibleTreeCount() > 0) {
@@ -6691,24 +6826,11 @@ int main(int argc, char** argv) {
                         &snowAccumulationSystem,
                         waterLagoonConfig.enabled ? &lagoonIceSystem : nullptr
                     );
-                }
-                fallingLeavesSystem.buildBatchedMesh(fallingLeafVerts, fallingLeafIndices);
-                if (!fallingLeafVerts.empty() && !fallingLeafIndices.empty()) {
-                    std::string leafVErr, leafIErr;
-                    (void)fallingLeavesVb->uploadHostData(
-                        std::span<const std::uint8_t>(
-                            reinterpret_cast<const std::uint8_t*>(fallingLeafVerts.data()),
-                            fallingLeafVerts.size() * sizeof(offroad::assets::AssetVertex)
-                        ),
-                        leafVErr
-                    );
-                    (void)fallingLeavesIb->uploadHostData(
-                        std::span<const std::uint8_t>(
-                            reinterpret_cast<const std::uint8_t*>(fallingLeafIndices.data()),
-                            fallingLeafIndices.size() * sizeof(std::uint32_t)
-                        ),
-                        leafIErr
-                    );
+                    fallingLeavesSystem.buildBatchedMesh(fallingLeafVerts, fallingLeafScratchIndices);
+                    fallingLeafIndexCount = static_cast<std::uint32_t>(fallingLeafScratchIndices.size());
+                    fallingLeavesDirtyMask = !fallingLeafVerts.empty()
+                        ? ((1u << static_cast<std::uint32_t>(fallingLeavesVbs.size())) - 1u)
+                        : 0u;
                 }
             }
         }
@@ -6878,6 +7000,49 @@ int main(int argc, char** argv) {
             if (frameSync->waitForFrame(frameIdx, waitError) != offroad::renderer::FenceWaitStatus::Signaled) {
                 std::cerr << "Frame sync wait error: " << waitError << '\n';
                 return 1;
+            }
+            // Upload per-frame-in-flight dynamic tree fracture & falling-leaf buffers strictly AFTER waitForFrame(frameIdx)
+            if (anyTreeFractureDirty) {
+                bool stillDirty = false;
+                for (auto& slot : treeFractureSlots) {
+                    if (frameIdx < slot.vertex_buffers.size() &&
+                        frameIdx < slot.index_buffers.size() &&
+                        (slot.dirty_frame_mask & (1u << frameIdx)) != 0u &&
+                        slot.cached_mesh != nullptr &&
+                        !slot.cached_mesh->vertices.empty() &&
+                        !slot.cached_mesh->indices.empty()) {
+                        std::string vUpErr, iUpErr;
+                        (void)slot.vertex_buffers[frameIdx].uploadHostData(
+                            std::span<const std::uint8_t>(
+                                reinterpret_cast<const std::uint8_t*>(slot.cached_mesh->vertices.data()),
+                                slot.cached_mesh->vertices.size() * sizeof(offroad::assets::AssetVertex)
+                            ),
+                            vUpErr
+                        );
+                        (void)slot.index_buffers[frameIdx].uploadHostData(
+                            std::span<const std::uint8_t>(
+                                reinterpret_cast<const std::uint8_t*>(slot.cached_mesh->indices.data()),
+                                slot.cached_mesh->indices.size() * sizeof(std::uint32_t)
+                            ),
+                            iUpErr
+                        );
+                        slot.dirty_frame_mask &= ~(1u << frameIdx);
+                    }
+                    if (slot.dirty_frame_mask != 0u) {
+                        stillDirty = true;
+                    }
+                }
+                anyTreeFractureDirty = stillDirty;
+            }
+            if ((fallingLeavesDirtyMask & (1u << frameIdx)) != 0u &&
+                !fallingLeafVerts.empty() &&
+                frameIdx < fallingLeavesVbMap.mapped.size() &&
+                fallingLeavesVbMap.mapped[frameIdx] != nullptr) {
+                const std::size_t bytes = fallingLeafVerts.size() * sizeof(offroad::assets::AssetVertex);
+                if (bytes <= fallingLeavesVbs[frameIdx].size()) {
+                    std::memcpy(fallingLeavesVbMap.mapped[frameIdx], fallingLeafVerts.data(), bytes);
+                }
+                fallingLeavesDirtyMask &= ~(1u << frameIdx);
             }
             offroad::renderer::SceneUniforms sceneUniforms{};
             std::memcpy(sceneUniforms.view_proj, viewProj.data(), sizeof(sceneUniforms.view_proj));
@@ -7642,8 +7807,6 @@ int main(int argc, char** argv) {
 
         drawCommands.clear();
         vehicleDrawCommands.clear();
-        static float brakeLightIntensity = 0.0f;
-        static float reverseLightIntensity = 0.0f;
         bool headlightsBroken = false;
         {
             const auto vtLights = physicsWorld ? physicsWorld->vehicleTelemetry() : offroad::physics::VehicleTelemetry{};
@@ -7794,7 +7957,9 @@ int main(int argc, char** argv) {
                 }
                 const bool skipTreeShadow = (pose.fade_alpha < 0.45f);
                 const auto* fracturedPieces = treeFractureSystem.treePieces(ti);
-                if (fracturedPieces != nullptr && ti < treeFractureSlots.size()) {
+                if (fracturedPieces != nullptr && ti < treeFractureSlots.size() &&
+                    frameIdx < treeFractureSlots[ti].vertex_buffers.size() &&
+                    frameIdx < treeFractureSlots[ti].index_buffers.size()) {
                     const auto& slot = treeFractureSlots[ti];
                     for (const auto& piece : *fracturedPieces) {
                         const auto modelMatrix = offroad::world::TreeFractureSystem::composePieceMatrix(
@@ -7808,8 +7973,8 @@ int main(int argc, char** argv) {
                             }
                             const auto& tpl = uploadedPrimitives[sd.template_prim_index];
                             offroad::renderer::StaticMeshDrawCommand cmd;
-                            cmd.vertex_buffer = slot.vertex_buffer.handle();
-                            cmd.index_buffer = slot.index_buffer.handle();
+                            cmd.vertex_buffer = slot.vertex_buffers[frameIdx].handle();
+                            cmd.index_buffer = slot.index_buffers[frameIdx].handle();
                             cmd.index_count = sd.index_count;
                             cmd.first_index = sd.index_offset;
                             cmd.pipeline = sd.double_sided
@@ -7875,7 +8040,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (!fallingLeafIndices.empty() && fallingLeavesVb.has_value() && fallingLeavesIb.has_value()) {
+        if (fallingLeafIndexCount > 0u && frameIdx < fallingLeavesVbs.size() && fallingLeavesStaticIb.has_value()) {
             static constexpr std::array<float, 16> kLeafIdentity{
                 1.0f, 0.0f, 0.0f, 0.0f,
                 0.0f, 1.0f, 0.0f, 0.0f,
@@ -7884,9 +8049,9 @@ int main(int argc, char** argv) {
             };
             const auto lightMvp = offroad::renderer::mulMat4(lightViewProj, kLeafIdentity);
             offroad::renderer::StaticMeshDrawCommand cmd;
-            cmd.vertex_buffer = fallingLeavesVb->handle();
-            cmd.index_buffer = fallingLeavesIb->handle();
-            cmd.index_count = static_cast<std::uint32_t>(fallingLeafIndices.size());
+            cmd.vertex_buffer = fallingLeavesVbs[frameIdx].handle();
+            cmd.index_buffer = fallingLeavesStaticIb->handle();
+            cmd.index_count = fallingLeafIndexCount;
             cmd.pipeline = doubleSidedMeshPipeline->handle();
             std::memcpy(cmd.push_constants.model, kLeafIdentity.data(), sizeof(cmd.push_constants.model));
             cmd.push_constants.base_color[0] = 1.0f;

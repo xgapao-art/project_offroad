@@ -68,6 +68,7 @@ void ExhaustSmokeSystem::reset() noexcept {
     active_count_ = 0;
     total_emitted_count_ = 0;
     emit_accumulator_ = 0.0f;
+    radiator_steam_accum_ = 0.0f;
     smoothed_load_ = 0.0f;
     smoothed_rate_ = 0.0f;
     prev_throttle_ = 0.0f;
@@ -425,11 +426,10 @@ void ExhaustSmokeSystem::emitRadiatorSteam(
     const float clampedDt = std::min(dt, config_.max_delta_seconds);
     const int count = (intensity > 0.65f) ? 2 : 1;
     // Emit light white/grey rising steam puffs every ~0.08 s using the existing particle pool
-    static float sSteamAccum = 0.0f;
-    sSteamAccum += (6.0f + 10.0f * std::clamp(intensity, 0.0f, 1.0f)) * clampedDt;
+    radiator_steam_accum_ += (6.0f + 10.0f * std::clamp(intensity, 0.0f, 1.0f)) * clampedDt;
     int emitted = 0;
-    while (sSteamAccum >= 1.0f && emitted < count) {
-        sSteamAccum -= 1.0f;
+    while (radiator_steam_accum_ >= 1.0f && emitted < count) {
+        radiator_steam_accum_ -= 1.0f;
         ++emitted;
         const std::size_t slot = acquireSlot();
         SmokeParticle& p = particles_[slot];

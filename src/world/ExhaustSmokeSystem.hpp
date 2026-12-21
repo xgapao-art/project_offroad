@@ -141,6 +141,7 @@ private:
     std::size_t active_count_ = 0;
     std::uint64_t total_emitted_count_ = 0;
     float emit_accumulator_ = 0.0f;
+    float radiator_steam_accum_ = 0.0f;
     float smoothed_load_ = 0.0f;
     float smoothed_rate_ = 0.0f;
     float prev_throttle_ = 0.0f;

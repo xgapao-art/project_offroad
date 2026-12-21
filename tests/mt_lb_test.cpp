@@ -533,6 +533,30 @@ int main() {
     wpCfg.enabled = false;
     world->setWaterPhysicsConfig(wpCfg);
 
+    // 7b. Phase 1A regression: recoverVehicleInPlace() resets MT-LB attitude, both tracks, and all 12 road wheels
+    world->teleportVehicleTo({0.0f, groundY + 0.55f, 0.0f}, 0.0f);
+    world->setDriveTarget(1.0f);
+    world->setHandBrakeTarget(0.0f);
+    for (int i = 0; i < 60; ++i) {
+        assert(world->stepFixed(1.0f / 60.0f));
+    }
+    world->setChassisRotationEulerForTest(0.25f, 0.45f, 1.20f);
+    world->recoverVehicleInPlace();
+    const auto recMtlb = world->vehicleTelemetry();
+    assert(std::abs(recMtlb.chassis_pitch_deg) < 2.0f);
+    assert(std::abs(recMtlb.chassis_roll_deg) < 2.0f);
+    assert(std::abs(recMtlb.track_linear_vel_mps[0]) < 1e-4f);
+    assert(std::abs(recMtlb.track_linear_vel_mps[1]) < 1e-4f);
+    for (int i = 0; i < 4; ++i) {
+        assert(std::abs(recMtlb.wheels[static_cast<std::size_t>(i)].angular_velocity_rad_s) < 1e-4f);
+    }
+    world->setDriveTarget(0.0f);
+    for (int i = 0; i < 60; ++i) {
+        assert(world->stepFixed(1.0f / 60.0f));
+    }
+    const auto settledMtlb = world->vehicleTelemetry();
+    assert(std::isfinite(settledMtlb.chassis_speed_mps) && std::abs(settledMtlb.chassis_roll_deg) < 6.0f);
+
     // 8. Runtime switch cycle: Defender 90 -> K-700 -> MT-LB -> Defender 90
     auto defPhys = buildVehicleSuspensionConfig(defender90Spec(), *defAsset, {0.0f, groundY + 0.6f, 0.0f});
     auto k700Phys = buildVehicleSuspensionConfig(kirovetsK700Spec(), *k700Asset, {0.0f, groundY + 0.8f, 0.0f});

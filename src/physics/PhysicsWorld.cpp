@@ -3280,9 +3280,12 @@ bool PhysicsWorld::stepFixed(float dt) {
                         const JPH::Vec3 wVel = bodyInterface.GetPointVelocity(impl_->chassis_body_id, wPos);
                         const float wSpeed = wVel.Length();
                         const float horizSpeed = std::hypot(wVel.GetX(), wVel.GetZ());
-                        const auto* wv = static_cast<const JPH::WheelWV*>(wheels[wi]);
                         const float spinSpeed = std::abs(wheels[wi]->GetAngularVelocity()) * radius;
-                        const float slip = std::isfinite(wv->mLongitudinalSlip) ? std::abs(wv->mLongitudinalSlip) : 0.0f;
+                        float slip = 0.0f;
+                        if (!impl_->is_tracked) {
+                            const auto* wv = static_cast<const JPH::WheelWV*>(wheels[wi]);
+                            slip = std::isfinite(wv->mLongitudinalSlip) ? std::abs(wv->mLongitudinalSlip) : 0.0f;
+                        }
                         const float curSuspLen = wheels[wi]->GetSuspensionLength();
                         const float suspSpeed = impl_->has_prev_wheel_lengths
                             ? std::abs((curSuspLen - impl_->prev_wheel_lengths[wi]) / dt)
@@ -5054,7 +5057,6 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     bodyInterface.GetPositionAndRotation(impl_->chassis_body_id, pos, rot);
 
     // Compute yaw from projected forward (-Z) vector in XZ plane; fallback to right (+X) if vertical
-    const JPH::Vec3 chassisUp = rot * JPH::Vec3(0.0f, 1.0f, 0.0f);
     const JPH::Vec3 fwd = rot * JPH::Vec3(0.0f, 0.0f, -1.0f);
     float fx = fwd.GetX();
     float fz = fwd.GetZ();
@@ -5064,10 +5066,7 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
         fz = -right.GetX();
     }
     const float yaw = (fx * fx + fz * fz > 1.0e-6f) ? std::atan2(-fx, -fz) : 0.0f;
-    const JPH::Quat levelRot = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), yaw);
-
-    // Right the vehicle if flipped/heavily rolled (< 0.55) or level it cleanly for a 4-wheel drop
-    const JPH::Quat targetRot = (chassisUp.GetY() < 0.55f) ? levelRot : levelRot;
+    const JPH::Quat targetRot = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), yaw);
 
     // Reset sand sinkage & restore Jolt wheel attachment/radius so wheels are freed from dug ruts
     impl_->wheel_sand_factor.fill(0.0f);
@@ -5112,6 +5111,19 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
             wsMut->mRadius = impl_->wheel_radii[i];
             w->SetAngularVelocity(0.0f);
         }
+        if (impl_->is_tracked) {
+            const auto& allWheels = impl_->vehicle_constraint->GetWheels();
+            for (JPH::Wheel* w : allWheels) {
+                if (w) {
+                    w->SetAngularVelocity(0.0f);
+                }
+            }
+            if (auto* tv = static_cast<JPH::TrackedVehicleController*>(
+                    impl_->vehicle_constraint->GetController())) {
+                tv->GetTracks()[0].mAngularVelocity = 0.0f;
+                tv->GetTracks()[1].mAngularVelocity = 0.0f;
+            }
+        }
     }
 
     // Sample maximum terrain (+ load-bearing ice) height under center and all 4 wheel footprints under targetRot
@@ -5141,15 +5153,37 @@ void PhysicsWorld::recoverVehicleInPlace() noexcept {
     // At neutral Defender ride height, tire bottoms sit near root local Y = 0.0 m;
     // lift chassis root 0.50 m above maxGroundY so all 4 tires clear the terrain by 0.50 m.
     const float targetRootY = maxGroundY + 0.50f;
+    const JPH::RVec3 targetPos(
+        static_cast<JPH::Real>(cx),
+        static_cast<JPH::Real>(targetRootY),
+        static_cast<JPH::Real>(cz)
+    );
     bodyInterface.SetPositionAndRotation(
         impl_->chassis_body_id,
-        JPH::RVec3(static_cast<JPH::Real>(cx), static_cast<JPH::Real>(targetRootY), static_cast<JPH::Real>(cz)),
+        targetPos,
         targetRot,
         JPH::EActivation::Activate
     );
     bodyInterface.SetLinearVelocity(impl_->chassis_body_id, JPH::Vec3::sZero());
     bodyInterface.SetAngularVelocity(impl_->chassis_body_id, JPH::Vec3::sZero());
     bodyInterface.ActivateBody(impl_->chassis_body_id);
+    if (impl_->is_articulated && !impl_->rear_chassis_body_id.IsInvalid()) {
+        bodyInterface.SetPositionAndRotation(
+            impl_->rear_chassis_body_id,
+            targetPos,
+            targetRot,
+            JPH::EActivation::Activate
+        );
+        bodyInterface.SetLinearAndAngularVelocity(
+            impl_->rear_chassis_body_id,
+            JPH::Vec3::sZero(),
+            JPH::Vec3::sZero()
+        );
+        bodyInterface.ActivateBody(impl_->rear_chassis_body_id);
+        if (impl_->articulation_constraint) {
+            impl_->articulation_constraint->SetTargetOrientationCS(JPH::Quat::sIdentity());
+        }
+    }
     impl_->prev_chassis_vel = JPH::Vec3::sZero();
     impl_->has_prev_chassis_vel = false;
     impl_->syncRenderPosesToCurrent();
@@ -5643,6 +5677,16 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         out.current_gear = controller->GetTransmission().GetCurrentGear();
         out.engine_rpm = controller->GetEngine().GetCurrentRPM();
     }
+    if (impl_->is_articulated && !impl_->four_wheel_drive_enabled && impl_->rear_vehicle_constraint) {
+        if (const auto* rearCtrl = static_cast<const JPH::WheeledVehicleController*>(
+                impl_->rear_vehicle_constraint->GetController())) {
+            out.current_gear = rearCtrl->GetTransmission().GetCurrentGear();
+            out.engine_rpm = rearCtrl->GetEngine().GetCurrentRPM();
+        }
+    }
+    if (impl_->damage_state.engine_disabled) {
+        out.engine_rpm = 0.0f;
+    }
     out.brake_lights_on = (out.brake_input > 0.05f) || (out.hand_brake_input > 0.5f);
     out.reverse_lights_on = (out.current_gear < 0);
     out.low_range_enabled = impl_->low_range_enabled;
@@ -5684,9 +5728,6 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         out.wheels,
         {fwd.GetX(), fwd.GetY(), fwd.GetZ()}
     );
-    if (impl_->damage_state.engine_disabled) {
-        out.engine_rpm = 0.0f;
-    }
     out.force_budget = impl_->last_force_budget;
     out.damage = impl_->damage_state;
     out.is_articulated = impl_->is_articulated;
@@ -5700,13 +5741,6 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         const JPH::Vec3 uRel = qRel * JPH::Vec3(0.0f, 1.0f, 0.0f);
         out.articulation_yaw_deg = JPH::RadiansToDegrees(std::atan2(fRel.GetX(), -fRel.GetZ()));
         out.articulation_roll_deg = JPH::RadiansToDegrees(std::atan2(uRel.GetX(), uRel.GetY()));
-        if (!impl_->four_wheel_drive_enabled && impl_->rear_vehicle_constraint) {
-            if (const auto* rearCtrl = static_cast<const JPH::WheeledVehicleController*>(
-                    impl_->rear_vehicle_constraint->GetController())) {
-                out.current_gear = rearCtrl->GetTransmission().GetCurrentGear();
-                out.engine_rpm = rearCtrl->GetEngine().GetCurrentRPM();
-            }
-        }
     } else {
         out.rear_frame_world_matrix = toColumnMajorArray(
             impl_->physics_system->GetBodyInterface().GetWorldTransform(impl_->chassis_body_id)
@@ -5938,9 +5972,8 @@ void PhysicsWorld::setSnowAccumulationSystem(offroad::world::SnowAccumulationSys
         impl_->wheel_snow_compaction.fill(0.0f);
         impl_->wheel_snow_wetness.fill(0.0f);
         impl_->last_force_budget = ForceBudgetTelemetry{};
-    impl_->wheel_longitudinal_force_n.fill(0.0f);
+        impl_->wheel_longitudinal_force_n.fill(0.0f);
         impl_->wheel_has_last_snow_carve.fill(false);
-    impl_->resetDamage();
         impl_->snow_actively_plowing = false;
         impl_->snow_reverse_plowing = false;
         impl_->snow_underbody_stuck = false;

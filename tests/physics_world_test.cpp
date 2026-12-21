@@ -1781,6 +1781,14 @@ void testVehicleDamageBoulderImpactAndReset() {
     CHECK(hitDmg.engine_health < 0.5f);
     CHECK(pw->vehicleTelemetry().engine_rpm == 0.0f);
 
+    // Phase 1A regression: setSnowAccumulationSystem() must NOT silently reset vehicle damage
+    pw->setSnowAccumulationSystem(nullptr);
+    const auto afterSnowSetterDmg = pw->vehicleDamageState();
+    CHECK(afterSnowSetterDmg.impact_count == hitDmg.impact_count);
+    CHECK(afterSnowSetterDmg.zone_front == hitDmg.zone_front);
+    CHECK(afterSnowSetterDmg.engine_disabled);
+    CHECK(afterSnowSetterDmg.engine_health == hitDmg.engine_health);
+
     // Recovery/reset must restore pristine damage state & drivable engine
     pw->recoverVehicleInPlace();
     const auto resetDmg = pw->vehicleDamageState();

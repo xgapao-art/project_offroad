@@ -2,6 +2,7 @@
 #include "physics/PhysicsWorld.hpp"
 #include "vehicle/VehicleHierarchy.hpp"
 #include "vehicle/VehicleSpec.hpp"
+#include "world/ProceduralBoulder.hpp"
 #include "world/SnowAccumulationSystem.hpp"
 #include "world/TerrainGenerator.hpp"
 #include "world/TireTrackSystem.hpp"
@@ -691,7 +692,89 @@ int main() {
             assert(fwdPosZ < revPosZ - 2.5f);
         }
 
-        // 7h. Runtime vehicle switch Defender 90 -> K-700 -> Defender 90
+        // 7h. Phase 1A regressions: K-700 2H reverse lights, 2H engine_disabled RPM=0, and articulated recoverVehicleInPlace()
+        {
+            auto pwReg = PhysicsWorld::create(pCfg, err);
+            assert(pwReg && pwReg->createTerrainCollider(flatTerrain, err));
+            auto kRegCfg = buildVehicleSuspensionConfig(k700Spec, *k700Asset, {0.0f, 0.45f, 0.0f});
+            assert(pwReg->createSuspendedVehicle(kRegCfg, err));
+
+            // 1) In 2H reverse, reverse_lights_on must reflect rear transmission current_gear < 0
+            pwReg->setFourWheelDrive(false);
+            pwReg->setDiffLocks(false);
+            pwReg->setLowRange(false);
+            pwReg->setDriveTarget(-1.0f);
+            bool saw2HReverseLight = false;
+            for (int i = 0; i < 90; ++i) {
+                assert(pwReg->stepFixed(1.0f / 60.0f));
+                const auto vt = pwReg->vehicleTelemetry();
+                if (vt.current_gear < 0 && vt.reverse_lights_on) {
+                    saw2HReverseLight = true;
+                    break;
+                }
+            }
+            assert(saw2HReverseLight);
+
+            // 2) Articulated recoverVehicleInPlace() must relocate & align BOTH front and rear frames cleanly
+            pwReg->setDriveTarget(1.0f);
+            pwReg->setSteeringTarget(1.0f);
+            for (int i = 0; i < 60; ++i) {
+                assert(pwReg->stepFixed(1.0f / 60.0f));
+            }
+            pwReg->setChassisRotationEulerForTest(0.25f, 0.60f, 1.15f);
+            pwReg->recoverVehicleInPlace();
+            const auto recVt = pwReg->vehicleTelemetry();
+            const auto frontPos = pwReg->chassisPosition();
+            const float rearX = recVt.rear_frame_world_matrix[12];
+            const float rearY = recVt.rear_frame_world_matrix[13];
+            const float rearZ = recVt.rear_frame_world_matrix[14];
+            const float frameDist = std::sqrt(
+                (frontPos[0] - rearX) * (frontPos[0] - rearX) +
+                (frontPos[1] - rearY) * (frontPos[1] - rearY) +
+                (frontPos[2] - rearZ) * (frontPos[2] - rearZ)
+            );
+            assert(frameDist < 0.05f);
+            assert(std::abs(recVt.articulation_yaw_deg) < 2.0f);
+            assert(std::abs(recVt.articulation_roll_deg) < 2.0f);
+            pwReg->setDriveTarget(0.0f);
+            pwReg->setSteeringTarget(0.0f);
+            for (int i = 0; i < 60; ++i) {
+                assert(pwReg->stepFixed(1.0f / 60.0f));
+            }
+            const auto settledRecVt = pwReg->vehicleTelemetry();
+            assert(std::isfinite(settledRecVt.chassis_speed_mps) && settledRecVt.chassis_speed_mps < 2.0f);
+            assert(std::abs(settledRecVt.chassis_roll_deg) < 8.0f);
+
+            // 3) In 2H with engine_disabled == true, telemetry engine_rpm must stay 0.0 (not overwritten by rearCtrl)
+            const auto boulder = offroad::world::buildProceduralBoulderMesh();
+            offroad::assets::AssetColliderPart bCol{};
+            bCol.node_name = "StaticBoulder";
+            bCol.kind = offroad::assets::ColliderShapeKind::ConvexHull;
+            bCol.vertices = boulder.collision_vertices;
+            bCol.bounds = boulder.bounds;
+            const float by = flatTerrain.sampleHeight(0.0f, -26.0f) - boulder.bounds.min[1] - 0.25f;
+            assert(pwReg->createStaticPropCollider({bCol}, {0.0f, by, -26.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, err, 0.85f, 0.05f));
+            pwReg->setFourWheelDrive(true);
+            pwReg->setDiffLocks(true);
+            pwReg->setLowRange(false);
+            for (int ram = 0; ram < 4 && !pwReg->vehicleDamageState().engine_disabled; ++ram) {
+                pwReg->teleportVehicleTo({0.0f, 0.45f, 0.0f}, 0.0f);
+                pwReg->setDriveTarget(1.0f);
+                for (int i = 0; i < 360; ++i) {
+                    assert(pwReg->stepFixed(1.0f / 60.0f));
+                    if (pwReg->vehicleDamageState().engine_disabled) {
+                        break;
+                    }
+                }
+            }
+            assert(pwReg->vehicleDamageState().engine_disabled);
+            pwReg->setFourWheelDrive(false); // switch to 2H while wrecked
+            assert(pwReg->stepFixed(1.0f / 60.0f));
+            assert(pwReg->vehicleTelemetry().engine_rpm == 0.0f);
+            std::printf("K-700 Phase 1A regressions (2H reverse lights, 2H wrecked RPM=0, articulated recover) passed.\n");
+        }
+
+        // 7i. Runtime vehicle switch Defender 90 -> K-700 -> Defender 90
         auto defCfg = buildVehicleSuspensionConfig(defender90Spec(), *defAsset, {0.0f, 0.45f, 0.0f});
         assert(pw->createSuspendedVehicle(defCfg, err));
         assert(!pw->vehicleTelemetry().is_articulated);

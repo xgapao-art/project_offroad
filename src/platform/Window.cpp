@@ -221,11 +221,13 @@ Window::Window(Window&& other) noexcept
     , diagnostic_overlay_toggle_requested_(std::exchange(other.diagnostic_overlay_toggle_requested_, false))
     , placement_mode_toggle_requested_(std::exchange(other.placement_mode_toggle_requested_, false))
     , scene_reset_requested_(std::exchange(other.scene_reset_requested_, false))
+    , vehicle_recover_requested_(std::exchange(other.vehicle_recover_requested_, false))
     , camera_mode_toggle_requested_(std::exchange(other.camera_mode_toggle_requested_, false))
     , handbrake_toggle_requested_(std::exchange(other.handbrake_toggle_requested_, false))
     , four_wheel_drive_toggle_requested_(std::exchange(other.four_wheel_drive_toggle_requested_, false))
     , diff_lock_toggle_requested_(std::exchange(other.diff_lock_toggle_requested_, false))
     , frame_pacing_diag_toggle_requested_(std::exchange(other.frame_pacing_diag_toggle_requested_, false))
+    , vehicle_switch_requested_(std::exchange(other.vehicle_switch_requested_, false))
     , precipitation_key_requested_(std::exchange(other.precipitation_key_requested_, std::nullopt))
     , focused_(std::exchange(other.focused_, false))
     , mouse_look_active_(std::exchange(other.mouse_look_active_, false))
@@ -252,10 +254,12 @@ Window& Window::operator=(Window&& other) noexcept {
         diagnostic_overlay_toggle_requested_ = std::exchange(other.diagnostic_overlay_toggle_requested_, false);
         placement_mode_toggle_requested_ = std::exchange(other.placement_mode_toggle_requested_, false);
         scene_reset_requested_ = std::exchange(other.scene_reset_requested_, false);
+        vehicle_recover_requested_ = std::exchange(other.vehicle_recover_requested_, false);
         camera_mode_toggle_requested_ = std::exchange(other.camera_mode_toggle_requested_, false);
         handbrake_toggle_requested_ = std::exchange(other.handbrake_toggle_requested_, false);
         four_wheel_drive_toggle_requested_ = std::exchange(other.four_wheel_drive_toggle_requested_, false);
         diff_lock_toggle_requested_ = std::exchange(other.diff_lock_toggle_requested_, false);
+        vehicle_switch_requested_ = std::exchange(other.vehicle_switch_requested_, false);
         frame_pacing_diag_toggle_requested_ = std::exchange(other.frame_pacing_diag_toggle_requested_, false);
         precipitation_key_requested_ = std::exchange(other.precipitation_key_requested_, std::nullopt);
         focused_ = std::exchange(other.focused_, false);

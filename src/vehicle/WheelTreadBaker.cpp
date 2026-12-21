@@ -39,6 +39,7 @@ void readPngCallback(png_structp pngPtr, png_bytep dst, png_size_t len) {
 }
 
 bool decodePngRgba(const std::vector<std::uint8_t>& bytes, DecodedRgba& out) {
+    constexpr png_uint_32 kMaxPngDim = 8192u;
     if (bytes.size() < 8 || png_sig_cmp(bytes.data(), 0, 8) != 0) {
         return false;
     }
@@ -51,17 +52,28 @@ bool decodePngRgba(const std::vector<std::uint8_t>& bytes, DecodedRgba& out) {
         png_destroy_read_struct(&pngPtr, nullptr, nullptr);
         return false;
     }
+
+    // Declare all C++ objects with non-trivial destructors BEFORE setjmp so libpng longjmp never skips destruction (UB).
+    std::vector<png_bytep> rows;
+    PngCursor cursor{bytes.data(), bytes.size(), 0};
+
     if (setjmp(png_jmpbuf(pngPtr))) {
         png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
+        out.width = 0;
+        out.height = 0;
+        out.pixels.clear();
         return false;
     }
-    PngCursor cursor{bytes.data(), bytes.size(), 0};
     png_set_read_fn(pngPtr, &cursor, readPngCallback);
     png_read_info(pngPtr, infoPtr);
     const png_uint_32 w = png_get_image_width(pngPtr, infoPtr);
     const png_uint_32 h = png_get_image_height(pngPtr, infoPtr);
     const png_byte colorType = png_get_color_type(pngPtr, infoPtr);
     const png_byte bitDepth = png_get_bit_depth(pngPtr, infoPtr);
+    if (w == 0 || h == 0 || w > kMaxPngDim || h > kMaxPngDim) {
+        png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
+        return false;
+    }
     if (bitDepth == 16) png_set_strip_16(pngPtr);
     if (colorType == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(pngPtr);
     if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) png_set_expand_gray_1_2_4_to_8(pngPtr);
@@ -73,16 +85,22 @@ bool decodePngRgba(const std::vector<std::uint8_t>& bytes, DecodedRgba& out) {
         png_set_gray_to_rgb(pngPtr);
     }
     png_read_update_info(pngPtr, infoPtr);
-    if (w == 0 || h == 0) {
-        png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
-        return false;
-    }
+
     out.width = w;
     out.height = h;
     out.pixels.resize(static_cast<std::size_t>(w) * h * 4u);
-    std::vector<png_bytep> rows(h);
+    rows.resize(h);
     for (png_uint_32 y = 0; y < h; ++y) {
         rows[y] = out.pixels.data() + static_cast<std::size_t>(y) * w * 4u;
+    }
+
+    // Re-arm setjmp right before png_read_image so no C++ allocations occur across the jump target.
+    if (setjmp(png_jmpbuf(pngPtr))) {
+        png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
+        out.width = 0;
+        out.height = 0;
+        out.pixels.clear();
+        return false;
     }
     png_read_image(pngPtr, rows.data());
     png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);

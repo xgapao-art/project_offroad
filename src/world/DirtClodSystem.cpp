@@ -820,7 +820,11 @@ void DirtClodSystem::emitBumperSnowSpray(
         bumper_emit_accum_[cornerIndex] -= 1.0f;
         const std::size_t slot = acquireFragmentSlot();
         auto& frag = fragments_[slot];
+        const bool wasActive = frag.active;
         frag.active = true;
+        if (!wasActive && active_fragment_count_ < kMaxFragments) {
+            ++active_fragment_count_;
+        }
         frag.age_sec = 0.0f;
         frag.max_lifetime_sec = nextRange(prng_state_, 0.45f, 0.95f);
         frag.current_scale_factor = 1.0f;
@@ -961,9 +965,9 @@ void DirtClodSystem::spawnFragmentFromSurface(
     const std::array<float, 3> ejectDir{-fwd[0] * spinSign, 0.0f, -fwd[2] * spinSign};
     const std::array<float, 3> latDir{fwd[2], 0.0f, -fwd[0]};
 
-    constexpr float kWheelRadiusM = 0.39f;
+    const float wheelRadiusM = (wheel.wheel_radius_m > 0.05f) ? wheel.wheel_radius_m : 0.39f;
     const float groundFwdVel = wheel.wheel_velocity_mps[0] * fwd[0] + wheel.wheel_velocity_mps[2] * fwd[2];
-    const float tireRimVel = wheel.angular_velocity_rad_s * kWheelRadiusM;
+    const float tireRimVel = wheel.angular_velocity_rad_s * wheelRadiusM;
     const float slipVel = tireRimVel - groundFwdVel;
     const float rawLaunchSpeed = std::max(std::abs(slipVel), 0.35f * std::abs(tireRimVel)) + 0.12f * std::abs(groundFwdVel);
     const float launchSpeed = std::clamp(rawLaunchSpeed * nextRange(prng_state_, 0.78f, 1.18f), 1.4f, 11.5f);
@@ -1134,6 +1138,7 @@ void DirtClodSystem::emitTreeRootBurst(
     for (int k = 0; k < kRootFragments; ++k) {
         const std::size_t slot = acquireFragmentSlot();
         auto& frag = fragments_[slot];
+        const bool wasActive = frag.active;
         frag.active = true;
         frag.age_sec = 0.0f;
         frag.max_lifetime_sec = nextRange(prng_state_, config_.min_fragment_lifetime_sec, config_.max_fragment_lifetime_sec);
@@ -1183,7 +1188,9 @@ void DirtClodSystem::emitTreeRootBurst(
             nextRange(prng_state_, -8.0f, 8.0f),
             nextRange(prng_state_, -8.0f, 8.0f)
         };
-        ++active_fragment_count_;
+        if (!wasActive && active_fragment_count_ < kMaxFragments) {
+            ++active_fragment_count_;
+        }
     }
 
     if (snowDepthMeters > 0.02f) {
@@ -1227,6 +1234,7 @@ void DirtClodSystem::emitTreeFractureSplinters(
     for (int k = 0; k < splinterCount; ++k) {
         const std::size_t slot = acquireFragmentSlot();
         auto& frag = fragments_[slot];
+        const bool wasActive = frag.active;
         frag.active = true;
         frag.age_sec = 0.0f;
         frag.max_lifetime_sec = nextRange(prng_state_, 1.2f, 2.5f);
@@ -1275,7 +1283,9 @@ void DirtClodSystem::emitTreeFractureSplinters(
             nextRange(prng_state_, -14.0f, 14.0f),
             nextRange(prng_state_, -14.0f, 14.0f)
         };
-        ++active_fragment_count_;
+        if (!wasActive && active_fragment_count_ < kMaxFragments) {
+            ++active_fragment_count_;
+        }
     }
 
     if (crownPos != nullptr && snowDepthMeters > 0.02f) {
