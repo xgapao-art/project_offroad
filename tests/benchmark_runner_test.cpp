@@ -108,6 +108,7 @@ void testEightPhaseTimelineWarmupAndJson() {
 
     offroad::app::BenchmarkRunner runner;
     runner.initialize(scene, meta);
+    runner.setGpuTimestampsSupported(true);
 
     // Verify dynamic target resolution picked two distinct real trees and lagoon bank outside basin
     const auto& rt = runner.resolvedTargets();
@@ -163,11 +164,32 @@ void testEightPhaseTimelineWarmupAndJson() {
         if (act.is_measured) {
             ++measuredCount;
             // Distinct synthetic ms per measured phase (10.0 + phase_index)
-            runner.recordFrameTimeMs(10.0 + static_cast<double>(act.phase_index));
+            const double ph = static_cast<double>(act.phase_index);
+            offroad::app::BenchmarkCpuSample cpu{};
+            cpu.physics_ms = 1.0 + 0.1 * ph;
+            cpu.world_sim_ms = 2.0 + 0.1 * ph;
+            cpu.uploads_ms = 0.5;
+            cpu.acquire_wait_ms = 0.25;
+            cpu.record_ms = 0.75;
+            cpu.submit_present_ms = 0.5;
+            runner.recordFrameTimeMs(10.0 + ph, cpu);
+            offroad::app::BenchmarkGpuSample gpu{};
+            gpu.masks_and_transfers_ms = 0.4;
+            gpu.shadow_ms = 1.2;
+            gpu.env_cubemap_ms = 0.8;
+            gpu.main_env_ms = 3.0 + 0.5 * ph;
+            gpu.ssr_copy_ms = 0.3;
+            gpu.vehicle_fx_ui_ms = 1.3;
+            gpu.total_ms = gpu.masks_and_transfers_ms + gpu.shadow_ms + gpu.env_cubemap_ms +
+                           gpu.main_env_ms + gpu.ssr_copy_ms + gpu.vehicle_fx_ui_ms;
+            runner.recordGpuSampleForFrame(act.global_frame, gpu);
         } else {
             ++warmupCount;
             // Warmup gets huge synthetic spike (999 ms) which MUST be excluded from stats!
-            runner.recordFrameTimeMs(999.0);
+            offroad::app::BenchmarkCpuSample badCpu{999.0, 999.0, 999.0, 999.0, 999.0, 999.0};
+            runner.recordFrameTimeMs(999.0, badCpu);
+            offroad::app::BenchmarkGpuSample badGpu{999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0};
+            runner.recordGpuSampleForFrame(act.global_frame, badGpu);
         }
     }
 
@@ -207,10 +229,19 @@ void testEightPhaseTimelineWarmupAndJson() {
     assert(parsed.at("phases").size() == 8u);
     assert(parsed.at("phases")[0].at("name") == "dry_drive_cameras");
     assert(parsed.at("phases")[7].at("name") == "frozen_world_overview");
+    assert(parsed.at("metadata").at("gpu_timestamps_supported") == true);
+    assert(parsed.at("overall").contains("cpu_breakdown_ms"));
+    assert(parsed.at("overall").contains("gpu_breakdown_ms"));
+    assert(parsed.at("overall").at("cpu_breakdown_ms").at("samples") == 2640);
+    assert(parsed.at("overall").at("gpu_breakdown_ms").at("samples") == 2640);
+    assert(approxEq(parsed.at("phases")[0].at("cpu_breakdown_ms").at("cpu_physics"), 1.1));
+    assert(approxEq(parsed.at("phases")[0].at("gpu_breakdown_ms").at("gpu_main_env"), 3.5));
 
     const auto table = runner.formatSummaryTable();
     assert(table.find("OVERALL") != std::string::npos);
     assert(table.find("blizzard_deep_snow") != std::string::npos);
+    assert(table.find("CPU Breakdown (avg ms)") != std::string::npos);
+    assert(table.find("GPU Pass Breakdown (avg ms)") != std::string::npos);
 
     const std::filesystem::path tmpJson =
         std::filesystem::temp_directory_path() / "project_offroad_benchmark_runner_test.json";

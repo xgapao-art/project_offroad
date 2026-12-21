@@ -150,7 +150,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VehicleWetnessUploadData* lagoonIce,
     const PrecipitationDrawData* precipitation,
     const VehicleWetnessUploadData* snowMask,
-    VulkanTrackMask* trackProfileMask
+    VulkanTrackMask* trackProfileMask,
+    const GpuTimestampPassConfig* gpuTimestamps
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -180,7 +181,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         lagoonIce,
         precipitation,
         snowMask,
-        trackProfileMask
+        trackProfileMask,
+        gpuTimestamps
     );
 }
 
@@ -238,7 +240,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VehicleWetnessUploadData* lagoonIce,
     const PrecipitationDrawData* precipitation,
     const VehicleWetnessUploadData* snowMask,
-    VulkanTrackMask* trackProfileMask
+    VulkanTrackMask* trackProfileMask,
+    const GpuTimestampPassConfig* gpuTimestamps
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -392,6 +395,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         return FrameStatus::Error;
     }
 
+    const auto tHostUploadStart = collectTimings ? Clock::now() : Clock::time_point{};
     if (hasOverlayDraw) {
         const auto vertexBytes = std::as_bytes(overlay->vertices);
         const std::span<const std::uint8_t> byteSpan(
@@ -434,6 +438,9 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         if (!precipitation->frame_vertex_buffers[frameIndex].uploadHostDataPersistent(byteSpan, error)) {
             return FrameStatus::Error;
         }
+    }
+    if (collectTimings) {
+        last_frame_timings_.host_uploads_ms = durationMs(tHostUploadStart, Clock::now());
     }
 
     const VkSemaphore imageAvailableSemaphore = frameSync.imageAvailableSemaphores()[frameIndex];
@@ -504,6 +511,21 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         return classifyErrorResult(beginRes);
     }
 
+    const bool writeGpuTimestamps =
+        (gpuTimestamps != nullptr &&
+         gpuTimestamps->query_pool != VK_NULL_HANDLE &&
+         ops_.cmd_reset_query_pool != nullptr &&
+         ops_.cmd_write_timestamp != nullptr);
+    auto markGpuTimestamp = [&](std::uint32_t queryIdx, VkPipelineStageFlagBits stage) {
+        if (writeGpuTimestamps) {
+            ops_.cmd_write_timestamp(cmd, stage, gpuTimestamps->query_pool, queryIdx);
+        }
+    };
+    if (writeGpuTimestamps) {
+        ops_.cmd_reset_query_pool(cmd, gpuTimestamps->query_pool, 0, GpuTimestampPassConfig::kQueryCount);
+        markGpuTimestamp(0u, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    }
+
     if (trackMask != nullptr) {
         if (!trackMask->recordUpdate(cmd, frameIndex, error)) {
             return FrameStatus::Error;
@@ -529,6 +551,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             return FrameStatus::Error;
         }
     }
+    markGpuTimestamp(1u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     if (shadowPass != nullptr) {
         VkImageMemoryBarrier toShadowDepthBarrier{};
@@ -666,6 +689,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         );
         shadow_initialized_ = true;
     }
+    markGpuTimestamp(2u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     auto uploadStagingImage = [&](const VehicleWetnessUploadData* upload) {
         if (upload == nullptr ||
@@ -732,6 +756,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     uploadStagingImage(vehicleWetness);
     uploadStagingImage(lagoonIce);
     uploadStagingImage(snowMask);
+    markGpuTimestamp(3u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     if (envCubemap != nullptr &&
         envCubemap->color_image != VK_NULL_HANDLE &&
@@ -1075,6 +1100,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             }
         }
     }
+    markGpuTimestamp(4u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     VkImageMemoryBarrier toColorBarrier{};
     toColorBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1301,6 +1327,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         }
     }
 
+    bool wroteSsrTimestamps = false;
     if (ssr != nullptr &&
         ssr->color_image != VK_NULL_HANDLE &&
         ssr->depth_image != VK_NULL_HANDLE &&
@@ -1309,6 +1336,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         hasCompleteDepthArg &&
         ops_.cmd_copy_image != nullptr) {
         ops_.cmd_end_rendering(cmd);
+        markGpuTimestamp(5u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
         auto makeBarrier = [](VkImage img, VkImageAspectFlags aspect,
                               VkAccessFlags srcAccess, VkAccessFlags dstAccess,
@@ -1402,6 +1430,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
         colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        markGpuTimestamp(6u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        wroteSsrTimestamps = true;
         ops_.cmd_begin_rendering(cmd, &renderingInfo);
 
         const auto* vehBatch = ssr->vehicle_draw_batch;
@@ -1702,6 +1732,11 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         0, nullptr,
         1, &toPresentBarrier
     );
+    if (!wroteSsrTimestamps) {
+        markGpuTimestamp(5u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        markGpuTimestamp(6u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
+    markGpuTimestamp(7u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     const VkResult endRes = ops_.end_command_buffer(cmd);
     if (collectTimings) {

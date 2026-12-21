@@ -155,8 +155,14 @@ enum class FrameStatus {
     Error
 };
 
+struct GpuTimestampPassConfig {
+    static constexpr std::uint32_t kQueryCount = 8u;
+    VkQueryPool query_pool = VK_NULL_HANDLE;
+};
+
 struct FramePhaseTimingsMs {
     double wait_fence_ms = 0.0;
+    double host_uploads_ms = 0.0;
     double acquire_image_ms = 0.0;
     double wait_image_ms = 0.0;
     double record_commands_ms = 0.0;
@@ -300,6 +306,18 @@ struct FrameExecutorOps {
         std::uint32_t,
         const std::uint32_t*
     );
+    using CmdResetQueryPoolFn = void (*)(
+        VkCommandBuffer,
+        VkQueryPool,
+        std::uint32_t,
+        std::uint32_t
+    );
+    using CmdWriteTimestampFn = void (*)(
+        VkCommandBuffer,
+        VkPipelineStageFlagBits,
+        VkQueryPool,
+        std::uint32_t
+    );
 
     AcquireNextImageFn acquire_next_image = vkAcquireNextImageKHR;
     BeginCommandBufferFn begin_command_buffer = vkBeginCommandBuffer;
@@ -321,6 +339,8 @@ struct FrameExecutorOps {
     CmdDrawIndexedFn cmd_draw_indexed = vkCmdDrawIndexed;
     CmdDrawFn cmd_draw = vkCmdDraw;
     CmdBindDescriptorSetsFn cmd_bind_descriptor_sets = vkCmdBindDescriptorSets;
+    CmdResetQueryPoolFn cmd_reset_query_pool = vkCmdResetQueryPool;
+    CmdWriteTimestampFn cmd_write_timestamp = vkCmdWriteTimestamp;
 };
 
 // Non-owning Vulkan 1.3 dynamic-rendering frame coordinator.
@@ -387,7 +407,8 @@ public:
         const VehicleWetnessUploadData* lagoonIce = nullptr,
         const PrecipitationDrawData* precipitation = nullptr,
         const VehicleWetnessUploadData* snowMask = nullptr,
-        VulkanTrackMask* trackProfileMask = nullptr
+        VulkanTrackMask* trackProfileMask = nullptr,
+        const GpuTimestampPassConfig* gpuTimestamps = nullptr
     );
 
     [[nodiscard]]
@@ -431,7 +452,8 @@ public:
         const VehicleWetnessUploadData* lagoonIce = nullptr,
         const PrecipitationDrawData* precipitation = nullptr,
         const VehicleWetnessUploadData* snowMask = nullptr,
-        VulkanTrackMask* trackProfileMask = nullptr
+        VulkanTrackMask* trackProfileMask = nullptr,
+        const GpuTimestampPassConfig* gpuTimestamps = nullptr
     );
 
     [[nodiscard]]

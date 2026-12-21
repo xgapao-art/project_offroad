@@ -61,6 +61,47 @@ struct BenchmarkStats {
     double max_ms = 0.0;
 };
 
+struct BenchmarkCpuSample {
+    double physics_ms = 0.0;
+    double world_sim_ms = 0.0;
+    double uploads_ms = 0.0;
+    double acquire_wait_ms = 0.0;
+    double record_ms = 0.0;
+    double submit_present_ms = 0.0;
+};
+
+struct BenchmarkCpuBreakdown {
+    std::size_t samples = 0;
+    double physics_ms = 0.0;
+    double world_sim_ms = 0.0;
+    double uploads_ms = 0.0;
+    double acquire_wait_ms = 0.0;
+    double record_ms = 0.0;
+    double submit_present_ms = 0.0;
+    double sum_ms = 0.0;
+};
+
+struct BenchmarkGpuSample {
+    double total_ms = 0.0;
+    double masks_and_transfers_ms = 0.0;
+    double shadow_ms = 0.0;
+    double env_cubemap_ms = 0.0;
+    double main_env_ms = 0.0;
+    double ssr_copy_ms = 0.0;
+    double vehicle_fx_ui_ms = 0.0;
+};
+
+struct BenchmarkGpuBreakdown {
+    std::size_t samples = 0;
+    double total_ms = 0.0;
+    double masks_and_transfers_ms = 0.0;
+    double shadow_ms = 0.0;
+    double env_cubemap_ms = 0.0;
+    double main_env_ms = 0.0;
+    double ssr_copy_ms = 0.0;
+    double vehicle_fx_ui_ms = 0.0;
+};
+
 struct BenchmarkFrameAction {
     std::uint32_t global_frame = 0;
     std::size_t phase_index = 0; // 0 = warmup, 1..8 = measured phases
@@ -144,9 +185,20 @@ public:
 
     /// Records the measured wall-clock frame time (ms) for the current frame and advances by 1 frame.
     void recordFrameTimeMs(double frameTimeMs);
+    void recordFrameTimeMs(double frameTimeMs, const BenchmarkCpuSample& cpuSample);
+
+    /// Records a delayed GPU timestamp sample for the specified `globalFrame` (exluding warmup).
+    void recordGpuSampleForFrame(std::uint32_t globalFrame, const BenchmarkGpuSample& gpuSample);
+
+    void setGpuTimestampsSupported(bool supported) noexcept { gpu_timestamps_supported_ = supported; }
+    [[nodiscard]] bool gpuTimestampsSupported() const noexcept { return gpu_timestamps_supported_; }
 
     [[nodiscard]] BenchmarkStats computeOverallStats() const;
     [[nodiscard]] BenchmarkStats computePhaseStats(std::size_t measuredPhaseIdx) const;
+    [[nodiscard]] BenchmarkCpuBreakdown computeOverallCpuBreakdown() const;
+    [[nodiscard]] BenchmarkCpuBreakdown computePhaseCpuBreakdown(std::size_t measuredPhaseIdx) const;
+    [[nodiscard]] BenchmarkGpuBreakdown computeOverallGpuBreakdown() const;
+    [[nodiscard]] BenchmarkGpuBreakdown computePhaseGpuBreakdown(std::size_t measuredPhaseIdx) const;
 
     [[nodiscard]] std::string formatSummaryTable() const;
     [[nodiscard]] std::string toJsonString() const;
@@ -166,8 +218,13 @@ private:
     BenchmarkSceneGeometry scene_{};
     ResolvedBenchmarkTargets targets_{};
     std::uint32_t current_frame_ = 0u;
+    bool gpu_timestamps_supported_ = false;
     std::vector<double> overall_ms_;
     std::array<std::vector<double>, kMeasuredPhaseCount> phase_ms_{};
+    std::vector<BenchmarkCpuSample> overall_cpu_;
+    std::array<std::vector<BenchmarkCpuSample>, kMeasuredPhaseCount> phase_cpu_{};
+    std::vector<BenchmarkGpuSample> overall_gpu_;
+    std::array<std::vector<BenchmarkGpuSample>, kMeasuredPhaseCount> phase_gpu_{};
 };
 
 } // namespace offroad::app

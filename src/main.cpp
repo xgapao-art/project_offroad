@@ -5994,7 +5994,107 @@ int main(int argc, char** argv) {
     float brakeLightIntensity = 0.0f;
     float reverseLightIntensity = 0.0f;
 
+    struct BenchmarkGpuTimestampProfiler {
+        VkDevice device = VK_NULL_HANDLE;
+        double ns_per_tick = 0.0;
+        bool supported = false;
+        std::vector<VkQueryPool> pools;
+        std::vector<std::optional<std::uint32_t>> slot_global_frame;
+
+        void init(VkPhysicalDevice physDev, VkDevice dev, std::uint32_t graphicsQueueFamily, std::size_t frameSlots) {
+            device = dev;
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(physDev, &props);
+            if (props.limits.timestampPeriod <= 0.0f) {
+                return;
+            }
+            std::uint32_t qCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(physDev, &qCount, nullptr);
+            if (graphicsQueueFamily >= qCount) {
+                return;
+            }
+            std::vector<VkQueueFamilyProperties> qProps(qCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(physDev, &qCount, qProps.data());
+            if (qProps[graphicsQueueFamily].timestampValidBits == 0u) {
+                return;
+            }
+            ns_per_tick = static_cast<double>(props.limits.timestampPeriod);
+            pools.resize(frameSlots, VK_NULL_HANDLE);
+            slot_global_frame.resize(frameSlots, std::nullopt);
+            VkQueryPoolCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            ci.queryCount = offroad::renderer::GpuTimestampPassConfig::kQueryCount;
+            for (std::size_t i = 0; i < frameSlots; ++i) {
+                if (vkCreateQueryPool(device, &ci, nullptr, &pools[i]) != VK_SUCCESS) {
+                    cleanup();
+                    return;
+                }
+            }
+            supported = true;
+        }
+
+        void readbackSlot(std::uint32_t slotIdx, offroad::app::BenchmarkRunner& runner) {
+            if (!supported || slotIdx >= pools.size() || !slot_global_frame[slotIdx].has_value()) {
+                return;
+            }
+            std::array<std::uint64_t, offroad::renderer::GpuTimestampPassConfig::kQueryCount> ticks{};
+            const VkResult res = vkGetQueryPoolResults(
+                device,
+                pools[slotIdx],
+                0,
+                offroad::renderer::GpuTimestampPassConfig::kQueryCount,
+                sizeof(ticks),
+                ticks.data(),
+                sizeof(std::uint64_t),
+                VK_QUERY_RESULT_64_BIT
+            );
+            if (res == VK_SUCCESS) {
+                auto deltaMs = [&](std::size_t a, std::size_t b) noexcept -> double {
+                    return (ticks[b] >= ticks[a])
+                        ? (static_cast<double>(ticks[b] - ticks[a]) * ns_per_tick * 1.0e-6)
+                        : 0.0;
+                };
+                offroad::app::BenchmarkGpuSample gpu{};
+                gpu.total_ms = deltaMs(0, 7);
+                gpu.masks_and_transfers_ms = deltaMs(0, 1) + deltaMs(2, 3);
+                gpu.shadow_ms = deltaMs(1, 2);
+                gpu.env_cubemap_ms = deltaMs(3, 4);
+                gpu.main_env_ms = deltaMs(4, 5);
+                gpu.ssr_copy_ms = deltaMs(5, 6);
+                gpu.vehicle_fx_ui_ms = deltaMs(6, 7);
+                runner.recordGpuSampleForFrame(*slot_global_frame[slotIdx], gpu);
+            }
+            slot_global_frame[slotIdx].reset();
+        }
+
+        void drainAll(offroad::app::BenchmarkRunner& runner) {
+            for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(pools.size()); ++i) {
+                readbackSlot(i, runner);
+            }
+        }
+
+        void cleanup() noexcept {
+            if (device != VK_NULL_HANDLE) {
+                for (VkQueryPool& p : pools) {
+                    if (p != VK_NULL_HANDLE) {
+                        vkDestroyQueryPool(device, p, nullptr);
+                        p = VK_NULL_HANDLE;
+                    }
+                }
+            }
+            pools.clear();
+            slot_global_frame.clear();
+            supported = false;
+        }
+
+        ~BenchmarkGpuTimestampProfiler() {
+            cleanup();
+        }
+    };
+
     std::optional<offroad::app::BenchmarkRunner> benchmarkRunner;
+    BenchmarkGpuTimestampProfiler benchmarkGpuProfiler{};
     bool benchmarkAborted = false;
     std::uint32_t lastBenchTransitionFrame = std::numeric_limits<std::uint32_t>::max();
     if (cli.benchmark_mode) {
@@ -6030,6 +6130,14 @@ int main(int argc, char** argv) {
 
         benchmarkRunner.emplace();
         benchmarkRunner->initialize(benchScene, benchMeta);
+        benchmarkGpuProfiler.init(
+            logicalDevice->physicalDevice(),
+            logicalDevice->handle(),
+            logicalDevice->graphicsQueueFamily(),
+            offroad::renderer::kDefaultFramesInFlight
+        );
+        benchmarkRunner->setGpuTimestampsSupported(benchmarkGpuProfiler.supported);
+        frameExecutor->setTimingEnabled(true);
         if (physicsWorld) {
             physicsWorld->setPaused(false);
         }
@@ -6051,6 +6159,7 @@ int main(int argc, char** argv) {
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
     while (!window->shouldClose()) {
         const auto benchFrameStart = std::chrono::steady_clock::now();
+        offroad::app::BenchmarkCpuSample benchCpuSample{};
         if (window->isMinimized()) {
             window->waitAndProcessEvents();
             continue;
@@ -6745,10 +6854,14 @@ int main(int argc, char** argv) {
             physicsWorld->setSteeringTarget(steeringTarget);
             physicsWorld->setDriveTarget(driveTarget);
             if (benchmarkRunner.has_value()) {
+                const auto tPhysStart = std::chrono::steady_clock::now();
                 if (!physicsWorld->stepFixed(offroad::app::BenchmarkRunner::kFixedStepSeconds)) {
                     std::cerr << "Physics fixed simulation step failed.\n";
                     return 1;
                 }
+                benchCpuSample.physics_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tPhysStart
+                ).count();
                 simSteppedThisFrame = true;
                 substepsThisFrame = 1u;
                 interpAlphaThisFrame = 1.0f;
@@ -7272,11 +7385,31 @@ int main(int argc, char** argv) {
 
         const std::uint32_t frameIdx = frameSync->currentFrameIndex();
         bool wetnessUploadNeeded = !vehicleWetness.gpu_initialized;
+        std::chrono::steady_clock::time_point benchUploadsStart{};
         {
+            const auto tBenchWaitStart = benchmarkRunner.has_value()
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
+            if (benchmarkRunner.has_value()) {
+                const double preWaitMs = std::chrono::duration<double, std::milli>(
+                    tBenchWaitStart - benchFrameStart
+                ).count();
+                benchCpuSample.world_sim_ms = std::max(0.0, preWaitMs - benchCpuSample.physics_ms);
+            }
             std::string waitError;
             if (frameSync->waitForFrame(frameIdx, waitError) != offroad::renderer::FenceWaitStatus::Signaled) {
                 std::cerr << "Frame sync wait error: " << waitError << '\n';
                 return 1;
+            }
+            if (benchmarkRunner.has_value()) {
+                const auto tBenchWaitEnd = std::chrono::steady_clock::now();
+                benchCpuSample.acquire_wait_ms = std::chrono::duration<double, std::milli>(
+                    tBenchWaitEnd - tBenchWaitStart
+                ).count();
+                if (benchmarkGpuProfiler.supported) {
+                    benchmarkGpuProfiler.readbackSlot(frameIdx, *benchmarkRunner);
+                }
+                benchUploadsStart = std::chrono::steady_clock::now();
             }
             // Upload per-frame-in-flight dynamic tree fracture & falling-leaf buffers strictly AFTER waitForFrame(frameIdx)
             if (anyTreeFractureDirty) {
@@ -9183,6 +9316,19 @@ int main(int argc, char** argv) {
 
         std::string frameError;
         const std::uint32_t frameIdxBefore = frameSync->currentFrameIndex();
+        if (benchmarkRunner.has_value()) {
+            benchCpuSample.uploads_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - benchUploadsStart
+            ).count();
+        }
+        offroad::renderer::GpuTimestampPassConfig gpuTimestampCfg{};
+        const offroad::renderer::GpuTimestampPassConfig* gpuTimestampPtr = nullptr;
+        if (benchmarkRunner.has_value() &&
+            benchmarkGpuProfiler.supported &&
+            frameIdxBefore < benchmarkGpuProfiler.pools.size()) {
+            gpuTimestampCfg.query_pool = benchmarkGpuProfiler.pools[frameIdxBefore];
+            gpuTimestampPtr = &gpuTimestampCfg;
+        }
         const auto status = frameExecutor->renderFrame(
             *swapchain,
             *swapchainImageViews,
@@ -9207,7 +9353,8 @@ int main(int argc, char** argv) {
             (lagoonIceGpu.image != VK_NULL_HANDLE && iceUploadNeeded) ? &lagoonIceUpload : nullptr,
             &precipDrawData,
             (snowMaskGpu.image != VK_NULL_HANDLE && snowUploadNeeded) ? &snowMaskUpload : nullptr,
-            trackProfileMask ? &*trackProfileMask : nullptr
+            trackProfileMask ? &*trackProfileMask : nullptr,
+            gpuTimestampPtr
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore
@@ -9216,15 +9363,29 @@ int main(int argc, char** argv) {
             ++tracedFrames;
         }
 
+        auto recordBenchmarkFrame = [&]() {
+            if (!benchmarkRunner.has_value()) {
+                return;
+            }
+            const double benchMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - benchFrameStart
+            ).count();
+            const auto& ft = frameExecutor->lastFrameTimings();
+            benchCpuSample.uploads_ms += ft.host_uploads_ms;
+            benchCpuSample.acquire_wait_ms += ft.wait_fence_ms + ft.acquire_image_ms + ft.wait_image_ms;
+            benchCpuSample.record_ms = ft.record_commands_ms;
+            benchCpuSample.submit_present_ms = ft.queue_submit_ms + ft.queue_present_ms;
+            const std::uint32_t recordedGlobalFrame = benchmarkRunner->currentFrame();
+            if (benchmarkGpuProfiler.supported && frameIdxBefore < benchmarkGpuProfiler.slot_global_frame.size()) {
+                benchmarkGpuProfiler.slot_global_frame[frameIdxBefore] = recordedGlobalFrame;
+            }
+            benchmarkRunner->recordFrameTimeMs(benchMs, benchCpuSample);
+        };
+
         switch (status) {
             case offroad::renderer::FrameStatus::Rendered:
                 fpsCounter.recordFrame(std::chrono::steady_clock::now());
-                if (benchmarkRunner.has_value()) {
-                    const double benchMs = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - benchFrameStart
-                    ).count();
-                    benchmarkRunner->recordFrameTimeMs(benchMs);
-                }
+                recordBenchmarkFrame();
                 if (framePacingDiagEnabled) {
                     framePacingTracker.recordLoopSample(
                         static_cast<double>(deltaSeconds),
@@ -9238,12 +9399,7 @@ int main(int argc, char** argv) {
                 break;
             case offroad::renderer::FrameStatus::SwapchainSuboptimal:
                 fpsCounter.recordFrame(std::chrono::steady_clock::now());
-                if (benchmarkRunner.has_value()) {
-                    const double benchMs = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - benchFrameStart
-                    ).count();
-                    benchmarkRunner->recordFrameTimeMs(benchMs);
-                }
+                recordBenchmarkFrame();
                 if (framePacingDiagEnabled) {
                     framePacingTracker.recordLoopSample(
                         static_cast<double>(deltaSeconds),
@@ -9283,6 +9439,7 @@ int main(int argc, char** argv) {
     }
 
     if (benchmarkRunner.has_value()) {
+        benchmarkGpuProfiler.drainAll(*benchmarkRunner);
         if (benchmarkAborted || !benchmarkRunner->isFinished()) {
             std::cerr << "[Benchmark] Aborted early at frame "
                       << benchmarkRunner->currentFrame() << "/"

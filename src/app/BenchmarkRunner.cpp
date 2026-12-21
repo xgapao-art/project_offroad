@@ -58,6 +58,88 @@ nlohmann::json statsToJson(const BenchmarkStats& s) {
     };
 }
 
+double cleanNonNegMs(double v) noexcept {
+    return (std::isfinite(v) && v >= 0.0) ? v : 0.0;
+}
+
+BenchmarkCpuBreakdown averageCpuSamples(const std::vector<BenchmarkCpuSample>& samples) noexcept {
+    BenchmarkCpuBreakdown out{};
+    if (samples.empty()) {
+        return out;
+    }
+    out.samples = samples.size();
+    const double invN = 1.0 / static_cast<double>(samples.size());
+    for (const auto& s : samples) {
+        out.physics_ms += cleanNonNegMs(s.physics_ms);
+        out.world_sim_ms += cleanNonNegMs(s.world_sim_ms);
+        out.uploads_ms += cleanNonNegMs(s.uploads_ms);
+        out.acquire_wait_ms += cleanNonNegMs(s.acquire_wait_ms);
+        out.record_ms += cleanNonNegMs(s.record_ms);
+        out.submit_present_ms += cleanNonNegMs(s.submit_present_ms);
+    }
+    out.physics_ms *= invN;
+    out.world_sim_ms *= invN;
+    out.uploads_ms *= invN;
+    out.acquire_wait_ms *= invN;
+    out.record_ms *= invN;
+    out.submit_present_ms *= invN;
+    out.sum_ms = out.physics_ms + out.world_sim_ms + out.uploads_ms +
+                 out.acquire_wait_ms + out.record_ms + out.submit_present_ms;
+    return out;
+}
+
+BenchmarkGpuBreakdown averageGpuSamples(const std::vector<BenchmarkGpuSample>& samples) noexcept {
+    BenchmarkGpuBreakdown out{};
+    if (samples.empty()) {
+        return out;
+    }
+    out.samples = samples.size();
+    const double invN = 1.0 / static_cast<double>(samples.size());
+    for (const auto& s : samples) {
+        out.total_ms += cleanNonNegMs(s.total_ms);
+        out.masks_and_transfers_ms += cleanNonNegMs(s.masks_and_transfers_ms);
+        out.shadow_ms += cleanNonNegMs(s.shadow_ms);
+        out.env_cubemap_ms += cleanNonNegMs(s.env_cubemap_ms);
+        out.main_env_ms += cleanNonNegMs(s.main_env_ms);
+        out.ssr_copy_ms += cleanNonNegMs(s.ssr_copy_ms);
+        out.vehicle_fx_ui_ms += cleanNonNegMs(s.vehicle_fx_ui_ms);
+    }
+    out.total_ms *= invN;
+    out.masks_and_transfers_ms *= invN;
+    out.shadow_ms *= invN;
+    out.env_cubemap_ms *= invN;
+    out.main_env_ms *= invN;
+    out.ssr_copy_ms *= invN;
+    out.vehicle_fx_ui_ms *= invN;
+    return out;
+}
+
+nlohmann::json cpuBreakdownToJson(const BenchmarkCpuBreakdown& b) {
+    return nlohmann::json{
+        {"samples", b.samples},
+        {"cpu_physics", b.physics_ms},
+        {"cpu_world_sim", b.world_sim_ms},
+        {"cpu_uploads", b.uploads_ms},
+        {"cpu_acquire_wait", b.acquire_wait_ms},
+        {"cpu_record", b.record_ms},
+        {"cpu_submit_present", b.submit_present_ms},
+        {"cpu_sum", b.sum_ms}
+    };
+}
+
+nlohmann::json gpuBreakdownToJson(const BenchmarkGpuBreakdown& b) {
+    return nlohmann::json{
+        {"samples", b.samples},
+        {"gpu_total", b.total_ms},
+        {"gpu_masks_and_transfers", b.masks_and_transfers_ms},
+        {"gpu_shadow", b.shadow_ms},
+        {"gpu_env_cubemap", b.env_cubemap_ms},
+        {"gpu_main_env", b.main_env_ms},
+        {"gpu_ssr_copy", b.ssr_copy_ms},
+        {"gpu_vehicle_fx_ui", b.vehicle_fx_ui_ms}
+    };
+}
+
 } // namespace
 
 BenchmarkStats computeBenchmarkStats(const std::vector<double>& frameTimesMs) {
@@ -124,9 +206,17 @@ void BenchmarkRunner::initialize(
     current_frame_ = 0u;
     overall_ms_.clear();
     overall_ms_.reserve(kMeasuredFrames);
-    for (auto& pv : phase_ms_) {
-        pv.clear();
-        pv.reserve(420u);
+    overall_cpu_.clear();
+    overall_cpu_.reserve(kMeasuredFrames);
+    overall_gpu_.clear();
+    overall_gpu_.reserve(kMeasuredFrames);
+    for (std::size_t i = 0; i < kMeasuredPhaseCount; ++i) {
+        phase_ms_[i].clear();
+        phase_ms_[i].reserve(420u);
+        phase_cpu_[i].clear();
+        phase_cpu_[i].reserve(420u);
+        phase_gpu_[i].clear();
+        phase_gpu_[i].reserve(420u);
     }
     resolveSceneTargets(scene);
 }
@@ -688,6 +778,40 @@ void BenchmarkRunner::recordFrameTimeMs(double frameTimeMs) {
     ++current_frame_;
 }
 
+void BenchmarkRunner::recordFrameTimeMs(double frameTimeMs, const BenchmarkCpuSample& cpuSample) {
+    if (current_frame_ >= kTotalFrames) {
+        return;
+    }
+    std::size_t segIdx = 0u;
+    std::uint32_t lf = 0u;
+    locateCurrentSegment(current_frame_, segIdx, lf);
+    const auto& spec = phaseSpecs()[segIdx];
+    if (spec.measured && segIdx >= 1u && (segIdx - 1u) < kMeasuredPhaseCount) {
+        overall_ms_.push_back(frameTimeMs);
+        phase_ms_[segIdx - 1u].push_back(frameTimeMs);
+        overall_cpu_.push_back(cpuSample);
+        phase_cpu_[segIdx - 1u].push_back(cpuSample);
+    }
+    ++current_frame_;
+}
+
+void BenchmarkRunner::recordGpuSampleForFrame(
+    std::uint32_t globalFrame,
+    const BenchmarkGpuSample& gpuSample
+) {
+    if (globalFrame >= kTotalFrames) {
+        return;
+    }
+    std::size_t segIdx = 0u;
+    std::uint32_t lf = 0u;
+    locateCurrentSegment(globalFrame, segIdx, lf);
+    const auto& spec = phaseSpecs()[segIdx];
+    if (spec.measured && segIdx >= 1u && (segIdx - 1u) < kMeasuredPhaseCount) {
+        overall_gpu_.push_back(gpuSample);
+        phase_gpu_[segIdx - 1u].push_back(gpuSample);
+    }
+}
+
 BenchmarkStats BenchmarkRunner::computeOverallStats() const {
     return computeBenchmarkStats(overall_ms_);
 }
@@ -697,6 +821,28 @@ BenchmarkStats BenchmarkRunner::computePhaseStats(std::size_t measuredPhaseIdx) 
         return {};
     }
     return computeBenchmarkStats(phase_ms_[measuredPhaseIdx]);
+}
+
+BenchmarkCpuBreakdown BenchmarkRunner::computeOverallCpuBreakdown() const {
+    return averageCpuSamples(overall_cpu_);
+}
+
+BenchmarkCpuBreakdown BenchmarkRunner::computePhaseCpuBreakdown(std::size_t measuredPhaseIdx) const {
+    if (measuredPhaseIdx >= kMeasuredPhaseCount) {
+        return {};
+    }
+    return averageCpuSamples(phase_cpu_[measuredPhaseIdx]);
+}
+
+BenchmarkGpuBreakdown BenchmarkRunner::computeOverallGpuBreakdown() const {
+    return averageGpuSamples(overall_gpu_);
+}
+
+BenchmarkGpuBreakdown BenchmarkRunner::computePhaseGpuBreakdown(std::size_t measuredPhaseIdx) const {
+    if (measuredPhaseIdx >= kMeasuredPhaseCount) {
+        return {};
+    }
+    return averageGpuSamples(phase_gpu_[measuredPhaseIdx]);
 }
 
 std::string BenchmarkRunner::formatSummaryTable() const {
@@ -742,6 +888,70 @@ std::string BenchmarkRunner::formatSummaryTable() const {
     oss << "---------------------------------------------------------------------------\n";
     printRow("OVERALL", computeOverallStats());
     oss << "===========================================================================\n";
+
+    if (!overall_cpu_.empty()) {
+        oss << "\nCPU Breakdown (avg ms)\n";
+        oss << "-------------------------------------------------------------------------------------------------\n";
+        oss << std::left << std::setw(24) << "Phase"
+            << std::right << std::setw(9) << "Physics"
+            << std::setw(10) << "WorldSim"
+            << std::setw(9) << "Uploads"
+            << std::setw(10) << "Acq/Wait"
+            << std::setw(9) << "Record"
+            << std::setw(11) << "Sub/Pres"
+            << std::setw(9) << "SumMs" << '\n';
+        oss << "-------------------------------------------------------------------------------------------------\n";
+        auto printCpuRow = [&](const char* label, const BenchmarkCpuBreakdown& c) {
+            oss << std::left << std::setw(24) << label
+                << std::right << std::fixed << std::setprecision(2)
+                << std::setw(9) << c.physics_ms
+                << std::setw(10) << c.world_sim_ms
+                << std::setw(9) << c.uploads_ms
+                << std::setw(10) << c.acquire_wait_ms
+                << std::setw(9) << c.record_ms
+                << std::setw(11) << c.submit_present_ms
+                << std::setw(9) << c.sum_ms << '\n';
+        };
+        for (std::size_t i = 0; i < kMeasuredPhaseCount; ++i) {
+            printCpuRow(specs[i + 1u].name, computePhaseCpuBreakdown(i));
+        }
+        oss << "-------------------------------------------------------------------------------------------------\n";
+        printCpuRow("OVERALL", computeOverallCpuBreakdown());
+        oss << "=================================================================================================\n";
+    }
+
+    if (!overall_gpu_.empty()) {
+        oss << "\nGPU Pass Breakdown (avg ms)\n";
+        oss << "-------------------------------------------------------------------------------------------------\n";
+        oss << std::left << std::setw(24) << "Phase"
+            << std::right << std::setw(9) << "Total"
+            << std::setw(11) << "Masks/Xfr"
+            << std::setw(9) << "Shadow"
+            << std::setw(10) << "EnvCube"
+            << std::setw(10) << "MainEnv"
+            << std::setw(9) << "SSRCopy"
+            << std::setw(11) << "Veh/FX/UI" << '\n';
+        oss << "-------------------------------------------------------------------------------------------------\n";
+        auto printGpuRow = [&](const char* label, const BenchmarkGpuBreakdown& g) {
+            oss << std::left << std::setw(24) << label
+                << std::right << std::fixed << std::setprecision(2)
+                << std::setw(9) << g.total_ms
+                << std::setw(11) << g.masks_and_transfers_ms
+                << std::setw(9) << g.shadow_ms
+                << std::setw(10) << g.env_cubemap_ms
+                << std::setw(10) << g.main_env_ms
+                << std::setw(9) << g.ssr_copy_ms
+                << std::setw(11) << g.vehicle_fx_ui_ms << '\n';
+        };
+        for (std::size_t i = 0; i < kMeasuredPhaseCount; ++i) {
+            printGpuRow(specs[i + 1u].name, computePhaseGpuBreakdown(i));
+        }
+        oss << "-------------------------------------------------------------------------------------------------\n";
+        printGpuRow("OVERALL", computeOverallGpuBreakdown());
+        oss << "=================================================================================================\n";
+    } else if (!gpu_timestamps_supported_) {
+        oss << "\nGPU Pass Breakdown: unavailable (device/queue lacks Vulkan timestamp support)\n";
+    }
     return oss.str();
 }
 
@@ -757,9 +967,17 @@ std::string BenchmarkRunner::toJsonString() const {
         {"vehicle", metadata_.vehicle},
         {"warmup_frames", kWarmupFrames},
         {"measured_frames", overall_ms_.size()},
-        {"total_frames", kTotalFrames}
+        {"total_frames", kTotalFrames},
+        {"gpu_timestamps_supported", gpu_timestamps_supported_}
     };
-    root["overall"] = statsToJson(computeOverallStats());
+    nlohmann::json overallJson = statsToJson(computeOverallStats());
+    if (!overall_cpu_.empty()) {
+        overallJson["cpu_breakdown_ms"] = cpuBreakdownToJson(computeOverallCpuBreakdown());
+    }
+    if (!overall_gpu_.empty()) {
+        overallJson["gpu_breakdown_ms"] = gpuBreakdownToJson(computeOverallGpuBreakdown());
+    }
+    root["overall"] = std::move(overallJson);
 
     nlohmann::json phases = nlohmann::json::array();
     const auto& specs = phaseSpecs();
@@ -767,6 +985,12 @@ std::string BenchmarkRunner::toJsonString() const {
         nlohmann::json pj = statsToJson(computePhaseStats(i));
         pj["name"] = specs[i + 1u].name;
         pj["index"] = i + 1u;
+        if (!phase_cpu_[i].empty()) {
+            pj["cpu_breakdown_ms"] = cpuBreakdownToJson(computePhaseCpuBreakdown(i));
+        }
+        if (!phase_gpu_[i].empty()) {
+            pj["gpu_breakdown_ms"] = gpuBreakdownToJson(computePhaseGpuBreakdown(i));
+        }
         phases.push_back(std::move(pj));
     }
     root["phases"] = std::move(phases);

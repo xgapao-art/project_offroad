@@ -79,6 +79,62 @@ def main() -> int:
     print("-" * 124)
     print(format_row("OVERALL", base.get("overall", {}), new.get("overall", {})))
     print("=" * 124)
+
+    def print_breakdown_comparison(title: str, key: str, fields: list[tuple[str, str]]) -> None:
+        bo = base.get("overall", {}).get(key)
+        no = new.get("overall", {}).get(key)
+        if not isinstance(bo, dict) or not isinstance(no, dict):
+            return
+        print(f"\n=== {title} (avg ms: base -> new, delta) ===")
+        header = f"{'Phase':<24}" + "".join(f" | {label:^23}" for _, label in fields)
+        sep = "-" * len(header)
+        print(sep)
+        print(header)
+        print(sep)
+
+        def fmt_bk_row(name: str, bdict: dict, ndict: dict) -> str:
+            parts = [f"{name:<24}"]
+            for field, _ in fields:
+                bv = float(bdict.get(field, 0.0))
+                nv = float(ndict.get(field, 0.0))
+                diff = nv - bv
+                parts.append(f" | {bv:5.2f}->{nv:5.2f} ({diff:+5.2f}ms)")
+            return "".join(parts)
+
+        for p in base.get("phases", []):
+            name = p["name"]
+            np = new_phases.get(name)
+            if np and isinstance(p.get(key), dict) and isinstance(np.get(key), dict):
+                print(fmt_bk_row(name, p[key], np[key]))
+        print(sep)
+        print(fmt_bk_row("OVERALL", bo, no))
+        print("=" * len(header))
+
+    print_breakdown_comparison(
+        "CPU Breakdown Comparison",
+        "cpu_breakdown_ms",
+        [
+            ("cpu_physics", "Physics"),
+            ("cpu_world_sim", "WorldSim"),
+            ("cpu_uploads", "Uploads"),
+            ("cpu_acquire_wait", "Acq/Wait"),
+            ("cpu_record", "Record"),
+            ("cpu_submit_present", "Sub/Pres"),
+        ],
+    )
+    print_breakdown_comparison(
+        "GPU Pass Breakdown Comparison",
+        "gpu_breakdown_ms",
+        [
+            ("gpu_total", "Total"),
+            ("gpu_masks_and_transfers", "Masks/Xfr"),
+            ("gpu_shadow", "Shadow"),
+            ("gpu_env_cubemap", "EnvCube"),
+            ("gpu_main_env", "MainEnv"),
+            ("gpu_ssr_copy", "SSRCopy"),
+            ("gpu_vehicle_fx_ui", "Veh/FX/UI"),
+        ],
+    )
     return 0
 
 
