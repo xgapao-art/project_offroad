@@ -829,6 +829,7 @@ VulkanBuffer::VulkanBuffer(VulkanBuffer&& other) noexcept
     , memory_(std::exchange(other.memory_, VK_NULL_HANDLE))
     , size_(std::exchange(other.size_, 0))
     , memory_properties_(std::exchange(other.memory_properties_, 0))
+    , persistent_mapped_(std::exchange(other.persistent_mapped_, nullptr))
     , ops_(other.ops_) {}
 
 VulkanBuffer& VulkanBuffer::operator=(VulkanBuffer&& other) noexcept {
@@ -839,6 +840,7 @@ VulkanBuffer& VulkanBuffer::operator=(VulkanBuffer&& other) noexcept {
         memory_ = std::exchange(other.memory_, VK_NULL_HANDLE);
         size_ = std::exchange(other.size_, 0);
         memory_properties_ = std::exchange(other.memory_properties_, 0);
+        persistent_mapped_ = std::exchange(other.persistent_mapped_, nullptr);
         ops_ = other.ops_;
     }
     return *this;
@@ -899,6 +901,55 @@ bool VulkanBuffer::uploadHostData(
     return true;
 }
 
+bool VulkanBuffer::uploadHostDataPersistent(
+    std::span<const std::uint8_t> data,
+    std::string& error,
+    VkDeviceSize dstOffset
+) {
+    if (device_ == VK_NULL_HANDLE || buffer_ == VK_NULL_HANDLE || memory_ == VK_NULL_HANDLE) {
+        error = "Cannot upload host data: VulkanBuffer is not initialized.";
+        return false;
+    }
+
+    constexpr VkMemoryPropertyFlags kRequiredCoherent =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if ((memory_properties_ & kRequiredCoherent) != kRequiredCoherent) {
+        error = "Cannot upload host data: buffer memory is not HOST_VISIBLE | HOST_COHERENT.";
+        return false;
+    }
+
+    if (data.empty()) {
+        error.clear();
+        return true;
+    }
+
+    VkDeviceSize endOffset = 0;
+    if (!checkedAddDeviceSize(dstOffset, static_cast<VkDeviceSize>(data.size()), endOffset) ||
+        endOffset > size_) {
+        error = "Cannot upload host data: offset + data size exceeds buffer size.";
+        return false;
+    }
+
+    if (persistent_mapped_ == nullptr) {
+        if (!ops_.map_memory || !ops_.unmap_memory) {
+            error = "Cannot upload host data: map_memory or unmap_memory is null.";
+            return false;
+        }
+        void* mapped = nullptr;
+        const VkResult mapRes = ops_.map_memory(device_, memory_, 0, size_, 0, &mapped);
+        if (mapRes != VK_SUCCESS || mapped == nullptr) {
+            error = "vkMapMemory failed (VkResult " +
+                    std::to_string(static_cast<int>(mapRes)) + ").";
+            return false;
+        }
+        persistent_mapped_ = mapped;
+    }
+
+    std::memcpy(static_cast<std::uint8_t*>(persistent_mapped_) + dstOffset, data.data(), data.size());
+    error.clear();
+    return true;
+}
+
 VkBuffer VulkanBuffer::handle() const noexcept {
     return buffer_;
 }
@@ -921,6 +972,10 @@ VkMemoryPropertyFlags VulkanBuffer::memoryProperties() const noexcept {
 
 void VulkanBuffer::release() noexcept {
     if (device_ != VK_NULL_HANDLE) {
+        if (persistent_mapped_ != nullptr && memory_ != VK_NULL_HANDLE && ops_.unmap_memory) {
+            ops_.unmap_memory(device_, memory_);
+            persistent_mapped_ = nullptr;
+        }
         if (buffer_ != VK_NULL_HANDLE && ops_.destroy_buffer) {
             ops_.destroy_buffer(device_, buffer_, nullptr);
         }
@@ -937,6 +992,7 @@ void VulkanBuffer::abandonWithoutDestroy() noexcept {
     device_ = VK_NULL_HANDLE;
     size_ = 0;
     memory_properties_ = 0;
+    persistent_mapped_ = nullptr;
 }
 
 } // namespace offroad::renderer

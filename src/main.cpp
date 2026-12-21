@@ -7289,14 +7289,14 @@ int main(int argc, char** argv) {
                         !slot.cached_mesh->vertices.empty() &&
                         !slot.cached_mesh->indices.empty()) {
                         std::string vUpErr, iUpErr;
-                        (void)slot.vertex_buffers[frameIdx].uploadHostData(
+                        (void)slot.vertex_buffers[frameIdx].uploadHostDataPersistent(
                             std::span<const std::uint8_t>(
                                 reinterpret_cast<const std::uint8_t*>(slot.cached_mesh->vertices.data()),
                                 slot.cached_mesh->vertices.size() * sizeof(offroad::assets::AssetVertex)
                             ),
                             vUpErr
                         );
-                        (void)slot.index_buffers[frameIdx].uploadHostData(
+                        (void)slot.index_buffers[frameIdx].uploadHostDataPersistent(
                             std::span<const std::uint8_t>(
                                 reinterpret_cast<const std::uint8_t*>(slot.cached_mesh->indices.data()),
                                 slot.cached_mesh->indices.size() * sizeof(std::uint32_t)
@@ -7756,7 +7756,7 @@ int main(int argc, char** argv) {
                     // Completely dry, outside lagoon, and no new mud/rain: skip 3D loop and GPU upload
                     if (wetnessUploadNeeded) {
                         std::string wetUploadErr;
-                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostData(
+                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
                             vehicleWetness.upload_bytes,
                             wetUploadErr
                         );
@@ -7807,7 +7807,7 @@ int main(int argc, char** argv) {
                     vehicleWetness.mud_has_active = anyMud;
                     wetnessUploadNeeded = true;
                     std::string wetUploadErr;
-                    (void)vehicleWetness.staging_buffers[frameIdx].uploadHostData(
+                    (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
                         vehicleWetness.upload_bytes,
                         wetUploadErr
                     );
@@ -7922,7 +7922,7 @@ int main(int argc, char** argv) {
                     if (anyWet || anyMud || mudUpdated || !vehicleWetness.gpu_initialized) {
                         wetnessUploadNeeded = true;
                         std::string wetUploadErr;
-                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostData(
+                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
                             vehicleWetness.upload_bytes,
                             wetUploadErr
                         );
@@ -8074,7 +8074,7 @@ int main(int argc, char** argv) {
 
             const auto uboBytes = std::as_bytes(std::span<const offroad::renderer::SceneUniforms>(&sceneUniforms, 1));
             std::string uboErr;
-            if (!sceneUniformBuffers[frameIdx].uploadHostData(
+            if (!sceneUniformBuffers[frameIdx].uploadHostDataPersistent(
                     std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(uboBytes.data()), uboBytes.size()),
                     uboErr)) {
                 std::cerr << "Scene UBO upload error: " << uboErr << '\n';
@@ -8969,7 +8969,7 @@ int main(int argc, char** argv) {
                     ringUbo.rings[ri][3] = popEvents[ri].bubble_radius_m;
                 }
                 std::string bUploadErr;
-                (void)waterBubbleUniformBuffers[frameIdx].uploadHostData(
+                (void)waterBubbleUniformBuffers[frameIdx].uploadHostDataPersistent(
                     std::span<const std::uint8_t>(
                         reinterpret_cast<const std::uint8_t*>(&ringUbo),
                         sizeof(ringUbo)
@@ -9106,7 +9106,7 @@ int main(int argc, char** argv) {
 
                 std::string cubeUboErr;
                 const auto cubeBytes = std::as_bytes(std::span<const offroad::renderer::SceneUniforms>(&cubeUniforms, 1));
-                (void)envCubemapUniformBuffers[idx].uploadHostData(
+                (void)envCubemapUniformBuffers[idx].uploadHostDataPersistent(
                     std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(cubeBytes.data()), cubeBytes.size()),
                     cubeUboErr
                 );
@@ -9120,7 +9120,7 @@ int main(int argc, char** argv) {
             frameIdx < lagoonIceGpu.staging_buffers.size() &&
             (lagoonIceSystem.gpuDirty() || !lagoonIceGpu.gpu_initialized)) {
             std::string iceUpErr;
-            if (lagoonIceGpu.staging_buffers[frameIdx].uploadHostData(lagoonIceSystem.gpuBytes(), iceUpErr)) {
+            if (lagoonIceGpu.staging_buffers[frameIdx].uploadHostDataPersistent(lagoonIceSystem.gpuBytes(), iceUpErr)) {
                 lagoonIceGpu.gpu_initialized = true;
                 lagoonIceSystem.clearGpuDirty();
                 iceUploadNeeded = true;
@@ -9137,7 +9137,7 @@ int main(int argc, char** argv) {
             (snowAccumulationSystem.gpuDirty() || !snowMaskGpu.gpu_initialized)) {
             std::string snowUpErr;
             if (!snowMaskGpu.gpu_initialized) {
-                if (snowMaskGpu.staging_buffers[frameIdx].uploadHostData(snowAccumulationSystem.gpuBytes(), snowUpErr)) {
+                if (snowMaskGpu.staging_buffers[frameIdx].uploadHostDataPersistent(snowAccumulationSystem.gpuBytes(), snowUpErr)) {
                     snowMaskGpu.gpu_initialized = true;
                     snowAccumulationSystem.clearGpuDirty();
                     snowUploadNeeded = true;
@@ -9146,7 +9146,7 @@ int main(int argc, char** argv) {
                 const auto rect = snowAccumulationSystem.gpuDirtyRect();
                 if (!rect.empty()) {
                     snowAccumulationSystem.copyGpuDirtyRectBytes(snowDirtyScratch);
-                    if (snowMaskGpu.staging_buffers[frameIdx].uploadHostData(snowDirtyScratch, snowUpErr)) {
+                    if (snowMaskGpu.staging_buffers[frameIdx].uploadHostDataPersistent(snowDirtyScratch, snowUpErr)) {
                         snowAccumulationSystem.clearGpuDirty();
                         snowUploadOffset = VkOffset3D{
                             static_cast<std::int32_t>(rect.x),

@@ -304,6 +304,20 @@ void PrecipitationSystem::update(const PrecipitationUpdateInput& input, float de
     const float wSpeed = std::max(0.0f, sanitizeFinite(input.wind.effective_speed_mps, 0.0f));
     const float turb = std::max(0.0f, sanitizeFinite(input.wind.turbulence, 0.0f));
 
+    // Hoist loop-invariant drag, flutter, and exponential blend factors out of the 4,096-particle loop.
+    const float rainDriftX = wDirX * wSpeed * config_.rain_wind_drag;
+    const float rainDriftZ = wDirZ * wSpeed * config_.rain_wind_drag;
+    const float snowDriftX = wDirX * wSpeed * config_.snow_wind_drag;
+    const float snowDriftZ = wDirZ * wSpeed * config_.snow_wind_drag;
+    const float hailDriftX = wDirX * wSpeed * config_.hail_wind_drag;
+    const float hailDriftZ = wDirZ * wSpeed * config_.hail_wind_drag;
+    const float snowFlutterAmp = 0.48f + 0.42f * turb + 0.12f * wSpeed;
+    const float rainBlend = (dt > 0.0f) ? (1.0f - std::exp(-dt * 4.5f)) : 0.0f;
+    const float snowBlend = (dt > 0.0f) ? (1.0f - std::exp(-dt * 3.5f)) : 0.0f;
+    const float hailBlend = (dt > 0.0f) ? (1.0f - std::exp(-dt * 2.5f)) : 0.0f;
+    const float simClock21 = sim_clock_sec_ * 2.1f;
+    const float simClock18 = sim_clock_sec_ * 1.8f;
+
     std::uint32_t liveCount = 0u;
     for (std::size_t i = 0; i < kMaxParticles; ++i) {
         if (i >= targetCount) {
@@ -325,26 +339,16 @@ void PrecipitationSystem::update(const PrecipitationUpdateInput& input, float de
         if (dt > 0.0f) {
             if (!p.bounced) {
                 if (p.kind == PrecipitationKind::Rain) {
-                    const float targetVx = wDirX * wSpeed * config_.rain_wind_drag;
-                    const float targetVz = wDirZ * wSpeed * config_.rain_wind_drag;
-                    const float blend = 1.0f - std::exp(-dt * 4.5f);
-                    p.vel[0] += (targetVx - p.vel[0]) * blend;
-                    p.vel[2] += (targetVz - p.vel[2]) * blend;
+                    p.vel[0] += (rainDriftX - p.vel[0]) * rainBlend;
+                    p.vel[2] += (rainDriftZ - p.vel[2]) * rainBlend;
                 } else if (p.kind == PrecipitationKind::Snow) {
-                    const float flutterAmp = 0.48f + 0.42f * turb + 0.12f * wSpeed;
-                    const float flutterX = std::cos(p.phase_rad + sim_clock_sec_ * 2.1f) * flutterAmp;
-                    const float flutterZ = std::sin(p.phase_rad * 1.37f + sim_clock_sec_ * 1.8f) * flutterAmp;
-                    const float targetVx = wDirX * wSpeed * config_.snow_wind_drag + flutterX;
-                    const float targetVz = wDirZ * wSpeed * config_.snow_wind_drag + flutterZ;
-                    const float blend = 1.0f - std::exp(-dt * 3.5f);
-                    p.vel[0] += (targetVx - p.vel[0]) * blend;
-                    p.vel[2] += (targetVz - p.vel[2]) * blend;
+                    const float flutterX = std::cos(p.phase_rad + simClock21) * snowFlutterAmp;
+                    const float flutterZ = std::sin(p.phase_rad * 1.37f + simClock18) * snowFlutterAmp;
+                    p.vel[0] += ((snowDriftX + flutterX) - p.vel[0]) * snowBlend;
+                    p.vel[2] += ((snowDriftZ + flutterZ) - p.vel[2]) * snowBlend;
                 } else {
-                    const float targetVx = wDirX * wSpeed * config_.hail_wind_drag;
-                    const float targetVz = wDirZ * wSpeed * config_.hail_wind_drag;
-                    const float blend = 1.0f - std::exp(-dt * 2.5f);
-                    p.vel[0] += (targetVx - p.vel[0]) * blend;
-                    p.vel[2] += (targetVz - p.vel[2]) * blend;
+                    p.vel[0] += (hailDriftX - p.vel[0]) * hailBlend;
+                    p.vel[2] += (hailDriftZ - p.vel[2]) * hailBlend;
                 }
             } else {
                 p.vel[1] -= 9.81f * dt;

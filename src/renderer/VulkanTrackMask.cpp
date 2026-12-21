@@ -872,7 +872,7 @@ bool VulkanTrackMask::recordUpdate(
             reinterpret_cast<const std::uint8_t*>(scratch_vertices_.data()),
             scratch_vertices_.size() * sizeof(TrackMaskVertex)
         );
-        if (!frame_vertex_buffers_[frameIndex].uploadHostData(byteSpan, error)) {
+        if (!frame_vertex_buffers_[frameIndex].uploadHostDataPersistent(byteSpan, error)) {
             vkCmdEndRendering(cmd);
             return false;
         }

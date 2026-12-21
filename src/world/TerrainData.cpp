@@ -74,12 +74,17 @@ bool validateTerrainConfig(
 }
 
 bool TerrainData::isValid() const noexcept {
-    std::size_t expectedCount = 0;
-    std::string ignoredError;
-    if (!validateTerrainConfig(config, expectedCount, ignoredError)) {
+    if (config.sample_count_x < 2 || config.sample_count_z < 2 ||
+        !std::isfinite(config.cell_size) || config.cell_size <= 0.0f ||
+        !std::isfinite(config.origin_x) || !std::isfinite(config.origin_z)) {
         return false;
     }
-    return heights.size() == expectedCount;
+    const std::size_t countX = static_cast<std::size_t>(config.sample_count_x);
+    const std::size_t countZ = static_cast<std::size_t>(config.sample_count_z);
+    if (countX > std::numeric_limits<std::size_t>::max() / countZ) {
+        return false;
+    }
+    return heights.size() == countX * countZ;
 }
 
 float TerrainData::gridToWorldX(std::uint32_t ix) const noexcept {
@@ -107,24 +112,28 @@ float TerrainData::sampleHeight(float worldX, float worldZ) const noexcept {
         return 0.0f;
     }
 
-    const float maxX = static_cast<float>(config.sample_count_x - 1);
-    const float maxZ = static_cast<float>(config.sample_count_z - 1);
+    const std::uint32_t maxXi = config.sample_count_x - 1;
+    const std::uint32_t maxZi = config.sample_count_z - 1;
+    const float invCellSize = 1.0f / config.cell_size;
 
-    const float gx = std::clamp((worldX - config.origin_x) / config.cell_size, 0.0f, maxX);
-    const float gz = std::clamp((worldZ - config.origin_z) / config.cell_size, 0.0f, maxZ);
+    const float gx = std::clamp((worldX - config.origin_x) * invCellSize, 0.0f, static_cast<float>(maxXi));
+    const float gz = std::clamp((worldZ - config.origin_z) * invCellSize, 0.0f, static_cast<float>(maxZi));
 
     const std::uint32_t x0 = static_cast<std::uint32_t>(std::floor(gx));
     const std::uint32_t z0 = static_cast<std::uint32_t>(std::floor(gz));
-    const std::uint32_t x1 = std::min(x0 + 1, config.sample_count_x - 1);
-    const std::uint32_t z1 = std::min(z0 + 1, config.sample_count_z - 1);
+    const std::uint32_t x1 = std::min(x0 + 1, maxXi);
+    const std::uint32_t z1 = std::min(z0 + 1, maxZi);
 
     const float tx = gx - static_cast<float>(x0);
     const float tz = gz - static_cast<float>(z0);
 
-    const float h00 = heightAt(x0, z0);
-    const float h10 = heightAt(x1, z0);
-    const float h01 = heightAt(x0, z1);
-    const float h11 = heightAt(x1, z1);
+    const std::size_t stride = static_cast<std::size_t>(config.sample_count_x);
+    const std::size_t row0 = static_cast<std::size_t>(z0) * stride;
+    const std::size_t row1 = static_cast<std::size_t>(z1) * stride;
+    const float h00 = heights[row0 + x0];
+    const float h10 = heights[row0 + x1];
+    const float h01 = heights[row1 + x0];
+    const float h11 = heights[row1 + x1];
 
     const float hx0 = h00 + (h10 - h00) * tx;
     const float hx1 = h01 + (h11 - h01) * tx;
@@ -143,19 +152,21 @@ std::array<float, 3> TerrainData::computeNormal(
     const std::uint32_t maxZ = config.sample_count_z - 1;
     const std::uint32_t cx = std::min(ix, maxX);
     const std::uint32_t cz = std::min(iz, maxZ);
+    const std::size_t stride = static_cast<std::size_t>(config.sample_count_x);
+    const std::size_t rowC = static_cast<std::size_t>(cz) * stride;
 
     float hL = 0.0f;
     float hR = 0.0f;
     float dx = config.cell_size;
     if (cx == 0) {
-        hL = heightAt(0, cz);
-        hR = heightAt(1, cz);
+        hL = heights[rowC];
+        hR = heights[rowC + 1];
     } else if (cx == maxX) {
-        hL = heightAt(cx - 1, cz);
-        hR = heightAt(cx, cz);
+        hL = heights[rowC + (cx - 1)];
+        hR = heights[rowC + cx];
     } else {
-        hL = heightAt(cx - 1, cz);
-        hR = heightAt(cx + 1, cz);
+        hL = heights[rowC + (cx - 1)];
+        hR = heights[rowC + (cx + 1)];
         dx = 2.0f * config.cell_size;
     }
 
@@ -163,14 +174,14 @@ std::array<float, 3> TerrainData::computeNormal(
     float hU = 0.0f;
     float dz = config.cell_size;
     if (cz == 0) {
-        hD = heightAt(cx, 0);
-        hU = heightAt(cx, 1);
+        hD = heights[cx];
+        hU = heights[stride + cx];
     } else if (cz == maxZ) {
-        hD = heightAt(cx, cz - 1);
-        hU = heightAt(cx, cz);
+        hD = heights[static_cast<std::size_t>(cz - 1) * stride + cx];
+        hU = heights[rowC + cx];
     } else {
-        hD = heightAt(cx, cz - 1);
-        hU = heightAt(cx, cz + 1);
+        hD = heights[static_cast<std::size_t>(cz - 1) * stride + cx];
+        hU = heights[static_cast<std::size_t>(cz + 1) * stride + cx];
         dz = 2.0f * config.cell_size;
     }
 

@@ -547,7 +547,7 @@ foreach(SHADER_SRC IN LISTS PROJECT_OFFROAD_SHADER_SOURCES)
     add_custom_command(
         OUTPUT "${SHADER_SPV}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
-        COMMAND "${GLSLC_EXECUTABLE}" "${SHADER_SRC}" -o "${SHADER_SPV}"
+        COMMAND "${GLSLC_EXECUTABLE}" -O "${SHADER_SRC}" -o "${SHADER_SPV}"
         DEPENDS "${SHADER_SRC}"
         COMMENT "Compiling GLSL shader ${SHADER_NAME} to SPIR-V"
         VERBATIM

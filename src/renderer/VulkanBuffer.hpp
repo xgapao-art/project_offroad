@@ -312,6 +312,16 @@ public:
         VkDeviceSize dstOffset = 0
     );
 
+    /// Lazily maps the entire HOST_VISIBLE | HOST_COHERENT buffer once and copies
+    /// `data` into the persistent mapping without per-call vkMapMemory/vkUnmapMemory.
+    /// Automatically unmapped when the VulkanBuffer is destroyed or moved over.
+    [[nodiscard]]
+    bool uploadHostDataPersistent(
+        std::span<const std::uint8_t> data,
+        std::string& error,
+        VkDeviceSize dstOffset = 0
+    );
+
     [[nodiscard]]
     VkBuffer handle() const noexcept;
 
@@ -345,6 +355,7 @@ private:
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     VkDeviceSize size_ = 0;
     VkMemoryPropertyFlags memory_properties_ = 0;
+    void* persistent_mapped_ = nullptr;
     BufferOps ops_{};
 };
 

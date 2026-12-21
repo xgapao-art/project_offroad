@@ -398,7 +398,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
             vertexBytes.size()
         );
-        if (!overlay->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
+        if (!overlay->frame_vertex_buffers[frameIndex].uploadHostDataPersistent(byteSpan, error)) {
             return FrameStatus::Error;
         }
     }
@@ -409,7 +409,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
             vertexBytes.size()
         );
-        if (!mud->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
+        if (!mud->frame_vertex_buffers[frameIndex].uploadHostDataPersistent(byteSpan, error)) {
             return FrameStatus::Error;
         }
     }
@@ -420,7 +420,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
             vertexBytes.size()
         );
-        if (!smoke->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
+        if (!smoke->frame_vertex_buffers[frameIndex].uploadHostDataPersistent(byteSpan, error)) {
             return FrameStatus::Error;
         }
     }
@@ -431,7 +431,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
             vertexBytes.size()
         );
-        if (!precipitation->frame_vertex_buffers[frameIndex].uploadHostData(byteSpan, error)) {
+        if (!precipitation->frame_vertex_buffers[frameIndex].uploadHostDataPersistent(byteSpan, error)) {
             return FrameStatus::Error;
         }
     }

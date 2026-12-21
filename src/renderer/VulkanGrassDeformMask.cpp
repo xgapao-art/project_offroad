@@ -622,7 +622,7 @@ bool VulkanGrassDeformMask::recordUpdate(
                     reinterpret_cast<const std::uint8_t*>(scratch_wheel_vertices_.data()),
                     scratch_wheel_vertices_.size() * sizeof(GrassWheelDirVertex)
                 );
-                if (!wheel_vertex_buffers_[frameIndex].uploadHostData(bytes, error)) {
+                if (!wheel_vertex_buffers_[frameIndex].uploadHostDataPersistent(bytes, error)) {
                     vkCmdEndRendering(cmd);
                     return false;
                 }

@@ -920,6 +920,53 @@ void testBatchedDeviceLocalUpload() {
     }
 }
 
+void testPersistentHostUploadMapsOnceAndUnmapsOnDestroy() {
+    BufferMockTracker tracker{};
+    initDefaultMemProps(tracker);
+    BufferMockTracker::active() = &tracker;
+    std::string error;
+
+    {
+        auto buf = VulkanBuffer::create(
+            fakePhysicalDevice(1),
+            fakeDevice(2),
+            128,
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            error,
+            makeBufferOps()
+        );
+        CHECK(buf.has_value());
+
+        const std::vector<std::uint8_t> p1 = {1, 2, 3, 4};
+        const std::vector<std::uint8_t> p2 = {9, 8, 7, 6};
+        CHECK(buf->uploadHostDataPersistent(p1, error));
+        CHECK(tracker.map_calls == 1);
+        CHECK(tracker.unmap_calls == 0);
+
+        // Subsequent uploads reuse the existing mapping with zero extra vkMapMemory calls
+        CHECK(buf->uploadHostDataPersistent(p2, error, 4));
+        CHECK(tracker.map_calls == 1);
+        CHECK(tracker.unmap_calls == 0);
+        CHECK(tracker.mapped_storage.size() == 128);
+        CHECK(tracker.mapped_storage[0] == 1);
+        CHECK(tracker.mapped_storage[3] == 4);
+        CHECK(tracker.mapped_storage[4] == 9);
+        CHECK(tracker.mapped_storage[7] == 6);
+
+        // Moving preserves persistent mapping ownership without remapping or premature unmap
+        VulkanBuffer moved(std::move(*buf));
+        CHECK(tracker.unmap_calls == 0);
+        CHECK(moved.uploadHostDataPersistent(p2, error, 0));
+        CHECK(tracker.map_calls == 1);
+        CHECK(tracker.unmap_calls == 0);
+    }
+
+    CHECK(tracker.unmap_calls == 1);
+    CHECK(tracker.destroy_buffer_calls == 1);
+    CHECK(tracker.free_memory_calls == 1);
+}
+
 } // namespace
 
 int main() {
@@ -929,6 +976,7 @@ int main() {
     testStagingUploadAndFailures();
     testHostVisibleDirectUploadAndFailure();
     testBatchedDeviceLocalUpload();
+    testPersistentHostUploadMapsOnceAndUnmapsOnDestroy();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";
