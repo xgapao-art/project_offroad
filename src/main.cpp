@@ -39,6 +39,7 @@
 #include "vehicle/WheelTreadBaker.hpp"
 #include "world/DirtClodSystem.hpp"
 #include "world/ProceduralBoulder.hpp"
+#include "world/ProceduralTreeMesh.hpp"
 #include "world/TreeFractureSystem.hpp"
 #include "world/ExhaustSmokeSystem.hpp"
 #include "world/TireMudSystem.hpp"
@@ -323,6 +324,8 @@ struct MaterialGpuBundle {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorSet default_set = VK_NULL_HANDLE;
+    VkDescriptorSet tree_bark_set = VK_NULL_HANDLE;
+    std::uint32_t tree_bark_pbr_flags = 0u;
     std::vector<GpuImage2D> images;
     std::vector<VkDescriptorSet> vehicle_material_sets;
     std::vector<std::uint32_t> vehicle_material_flags;
@@ -350,6 +353,8 @@ struct MaterialGpuBundle {
             layout = VK_NULL_HANDLE;
         }
         default_set = VK_NULL_HANDLE;
+        tree_bark_set = VK_NULL_HANDLE;
+        tree_bark_pbr_flags = 0u;
         vehicle_material_sets.clear();
         vehicle_material_flags.clear();
         device = VK_NULL_HANDLE;
@@ -721,6 +726,39 @@ bool initMaterialDescriptorLayoutAndDefaults(
         writes[b].pImageInfo = &defImgs[b];
     }
     vkUpdateDescriptorSets(bundle.device, 3u, writes.data(), 0, nullptr);
+
+    // Upload seamless procedural maple bark albedo + roughness + normal map into the existing PBR material layout.
+    const auto barkTex = offroad::world::buildProceduralMapleBarkTextures(512u, 0xB4A7C13Du);
+    std::size_t barkAlbedoIdx = 0u;
+    std::size_t barkMrIdx = 0u;
+    std::size_t barkNormIdx = 0u;
+    if (uploadRgbaTexture2D(device, commandPool, barkTex.width, barkTex.height, VK_FORMAT_R8G8B8A8_SRGB, barkTex.albedo_rgba, bundle, barkAlbedoIdx, error) &&
+        uploadRgbaTexture2D(device, commandPool, barkTex.width, barkTex.height, VK_FORMAT_R8G8B8A8_UNORM, barkTex.metallic_roughness_rgba, bundle, barkMrIdx, error) &&
+        uploadRgbaTexture2D(device, commandPool, barkTex.width, barkTex.height, VK_FORMAT_R8G8B8A8_UNORM, barkTex.normal_rgba, bundle, barkNormIdx, error)) {
+        VkDescriptorSetAllocateInfo barkAlloc{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+            bundle.pool, 1u, &bundle.layout
+        };
+        if (vkAllocateDescriptorSets(bundle.device, &barkAlloc, &bundle.tree_bark_set) == VK_SUCCESS) {
+            const std::array<VkDescriptorImageInfo, 3> barkImgs{{
+                {bundle.sampler, bundle.images[barkAlbedoIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {bundle.sampler, bundle.images[barkMrIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {bundle.sampler, bundle.images[barkNormIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+            }};
+            std::array<VkWriteDescriptorSet, 3> barkWrites{};
+            for (std::uint32_t b = 0; b < 3u; ++b) {
+                barkWrites[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                barkWrites[b].dstSet = bundle.tree_bark_set;
+                barkWrites[b].dstBinding = b;
+                barkWrites[b].descriptorCount = 1u;
+                barkWrites[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                barkWrites[b].pImageInfo = &barkImgs[b];
+            }
+            vkUpdateDescriptorSets(bundle.device, 3u, barkWrites.data(), 0, nullptr);
+            // hasBaseTex (0x4) | hasMrTex (0x8) | hasNormTex (0x10) | hasPbrFactors (0x20), roughness=1.0 (scaled by MR map), metallic=0
+            bundle.tree_bark_pbr_flags = 0x4u | 0x8u | 0x10u | 0x20u | (255u << 8u);
+        }
+    }
     return true;
 }
 
@@ -2235,12 +2273,30 @@ int main(int argc, char** argv) {
     offroad::world::TireMudSystem tireMudSystem;
     offroad::world::DirtClodSystem dirtClodSystem;
     offroad::world::TreeFractureSystem treeFractureSystem;
+    offroad::world::FallingLeavesSystem fallingLeavesSystem;
     offroad::world::WindSystem windSystem;
+    float treeWindPhase = 0.0f;
+    float smoothedTreeWindSpeed = 0.0f;
+    std::optional<offroad::renderer::VulkanBuffer> fallingLeavesVb;
+    std::optional<offroad::renderer::VulkanBuffer> fallingLeavesIb;
+    std::vector<offroad::assets::AssetVertex> fallingLeafVerts;
+    std::vector<std::uint32_t> fallingLeafIndices;
     struct TreeFractureGpuSlot {
         offroad::renderer::VulkanBuffer vertex_buffer;
         offroad::renderer::VulkanBuffer index_buffer;
     };
     std::vector<TreeFractureGpuSlot> treeFractureSlots;
+    struct TreePlacement {
+        float x;
+        float z;
+        float yaw_rad;
+    };
+    struct ProceduralTreeRenderable {
+        std::size_t bark_prim_idx = 0;
+        std::size_t foliage_prim_idx = 0;
+    };
+    std::vector<TreePlacement> treePlacements;
+    std::vector<ProceduralTreeRenderable> proceduralTreeRenderables;
     std::uint64_t treeBreakCounter = 0;
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::vector<UploadedPrimitive> dirtClodPrimitives;
@@ -3895,49 +3951,180 @@ int main(int argc, char** argv) {
                 0.0f, 0.0f, 1.0f, 0.0f,
                 0.0f, 0.0f, 0.0f, 1.0f
             };
-            std::vector<PendingMeshUpload> treePending;
-            if (!loadedAsset->root_nodes.empty()) {
-                for (std::size_t rootIdx : loadedAsset->root_nodes) {
-                    collectAssetPrimitivesRecursive(*loadedAsset, rootIdx, identityM, treePending);
-                }
-            } else if (!loadedAsset->nodes.empty()) {
-                collectAssetPrimitivesRecursive(*loadedAsset, 0, identityM, treePending);
-            }
+            treePlacements = cli.asset_path.has_value()
+                ? std::vector<TreePlacement>{{0.0f, 0.0f, 0.0f}}
+                : std::vector<TreePlacement>{
+                    {  0.0f,   0.0f, 0.00f},
+                    { -7.0f,  -6.5f, 0.85f},
+                    { 14.0f,  -4.0f, 1.95f},
+                    { 16.5f,   7.5f, 3.10f},
+                    { -3.5f, -15.5f, 4.25f},
+                    { 11.0f, -18.0f, 5.40f},
+                    { 22.0f,  16.0f, 2.35f}
+                };
+            proceduralTreeRenderables.clear();
+            proceduralTreeRenderables.reserve(treePlacements.size());
             std::vector<offroad::world::TreeTemplateSubmesh> templateSubmeshes;
-            templateSubmeshes.reserve(treePending.size());
-            for (std::size_t k = 0; k < treePending.size(); ++k) {
-                const auto& src = treePending[k];
-                offroad::world::TreeTemplateSubmesh sub{};
-                sub.vertices.reserve(src.vertices.size());
-                float maxXZSq = 0.0f;
-                const auto& m = src.model_matrix;
-                for (const auto& sv : src.vertices) {
-                    offroad::assets::AssetVertex tv = sv;
-                    const float px = sv.position[0], py = sv.position[1], pz = sv.position[2];
-                    tv.position[0] = m[0] * px + m[4] * py + m[8]  * pz + m[12];
-                    tv.position[1] = m[1] * px + m[5] * py + m[9]  * pz + m[13];
-                    tv.position[2] = m[2] * px + m[6] * py + m[10] * pz + m[14];
-                    const float nx = sv.normal[0], ny = sv.normal[1], nz = sv.normal[2];
-                    const float rnx = m[0] * nx + m[4] * ny + m[8]  * nz;
-                    const float rny = m[1] * nx + m[5] * ny + m[9]  * nz;
-                    const float rnz = m[2] * nx + m[6] * ny + m[10] * nz;
-                    const float nLen = std::sqrt(rnx * rnx + rny * rny + rnz * rnz);
-                    if (nLen > 1.0e-5f) {
-                        tv.normal[0] = rnx / nLen;
-                        tv.normal[1] = rny / nLen;
-                        tv.normal[2] = rnz / nLen;
-                    }
-                    maxXZSq = std::max(maxXZSq, tv.position[0] * tv.position[0] + tv.position[2] * tv.position[2]);
-                    sub.vertices.push_back(tv);
+            std::vector<offroad::world::TreeLeafSource> leafSources;
+            leafSources.reserve(treePlacements.size());
+            const std::array<float, 4> whiteVertexTint{1.0f, 1.0f, 1.0f, 1.0f};
+            for (std::size_t ti = 0; ti < treePlacements.size(); ++ti) {
+                const auto& tp = treePlacements[ti];
+                offroad::world::DeciduousTreeConfig decCfg{};
+                decCfg.seed = offroad::world::makeTreeSeedFromPlacement(ti, tp.x, tp.z);
+                const auto decMesh = offroad::world::buildProceduralDeciduousTreeMesh(decCfg);
+
+                const std::size_t barkIdx = uploadedPrimitives.size();
+                std::string treeUpErr;
+                if (!uploadIndexedMeshToGpu(
+                        *logicalDevice,
+                        *commandPool,
+                        decMesh.bark_vertices,
+                        decMesh.bark_indices,
+                        whiteVertexTint,
+                        identityM,
+                        uploadedPrimitives,
+                        treeUpErr,
+                        std::nullopt,
+                        false,
+                        false,
+                        cli.verify_buffer_readback)) {
+                    std::cerr << "Error uploading procedural tree bark " << ti << ": " << treeUpErr << '\n';
+                    return 1;
                 }
-                sub.indices.assign(src.indices.begin(), src.indices.end());
-                sub.base_color = src.base_color;
-                sub.double_sided = src.double_sided;
-                sub.is_trunk = (maxXZSq < 0.45f * 0.45f);
-                sub.template_prim_index = assetFirstPrimIdx + k;
-                templateSubmeshes.push_back(std::move(sub));
+                uploadedPrimitives[barkIdx].is_tree_template = true;
+                if (materialBundle.tree_bark_set != VK_NULL_HANDLE) {
+                    uploadedPrimitives[barkIdx].material_descriptor_set = materialBundle.tree_bark_set;
+                    uploadedPrimitives[barkIdx].pbr_flags = materialBundle.tree_bark_pbr_flags;
+                }
+
+                const std::size_t foliageIdx = uploadedPrimitives.size();
+                if (!uploadIndexedMeshToGpu(
+                        *logicalDevice,
+                        *commandPool,
+                        decMesh.foliage_vertices,
+                        decMesh.foliage_indices,
+                        whiteVertexTint,
+                        identityM,
+                        uploadedPrimitives,
+                        treeUpErr,
+                        std::nullopt,
+                        false,
+                        true,
+                        cli.verify_buffer_readback)) {
+                    std::cerr << "Error uploading procedural tree foliage " << ti << ": " << treeUpErr << '\n';
+                    return 1;
+                }
+                uploadedPrimitives[foliageIdx].is_tree_template = true;
+
+                proceduralTreeRenderables.push_back(ProceduralTreeRenderable{barkIdx, foliageIdx});
+
+                offroad::world::TreeLeafSource leafSrc{};
+                leafSrc.world_position = {tp.x, terrainData->sampleHeight(tp.x, tp.z), tp.z};
+                leafSrc.yaw_rad = tp.yaw_rad;
+                leafSrc.local_anchors = decMesh.leaf_spawn_anchors;
+                leafSrc.palette_linear = decMesh.leaf_palette_linear;
+                leafSources.push_back(std::move(leafSrc));
+
+                if (ti == 0u) {
+                    offroad::world::TreeTemplateSubmesh barkSub{};
+                    barkSub.vertices = decMesh.bark_vertices;
+                    barkSub.indices = decMesh.bark_indices;
+                    barkSub.base_color = whiteVertexTint;
+                    barkSub.double_sided = false;
+                    barkSub.is_trunk = true;
+                    barkSub.template_prim_index = barkIdx;
+                    templateSubmeshes.push_back(std::move(barkSub));
+
+                    // Subsample whole 5-lobed maple leaves for dynamic TreeFractureSystem slots
+                    // so dense standing trees never overflow kMaxVerticesPerSlot / kMaxIndicesPerSlot.
+                    constexpr std::size_t kLeafV = offroad::world::FallingLeavesSystem::kVertsPerLeaf;
+                    constexpr std::size_t kLeafI = offroad::world::FallingLeavesSystem::kIndicesPerLeaf;
+                    const std::size_t maxFoliageVerts =
+                        (offroad::world::TreeFractureSystem::kMaxVerticesPerSlot > decMesh.bark_vertices.size() + 512u)
+                            ? (offroad::world::TreeFractureSystem::kMaxVerticesPerSlot - decMesh.bark_vertices.size() - 512u)
+                            : 0u;
+                    const std::size_t maxFoliageLeavesByV = maxFoliageVerts / kLeafV;
+                    const std::size_t maxFoliageIndices =
+                        (offroad::world::TreeFractureSystem::kMaxIndicesPerSlot > decMesh.bark_indices.size() + 1536u)
+                            ? (offroad::world::TreeFractureSystem::kMaxIndicesPerSlot - decMesh.bark_indices.size() - 1536u)
+                            : 0u;
+                    const std::size_t maxFoliageLeavesByI = maxFoliageIndices / kLeafI;
+                    const std::size_t maxLeaves = std::min(maxFoliageLeavesByV, maxFoliageLeavesByI);
+                    const std::size_t totalLeaves = decMesh.foliage_vertices.size() / kLeafV;
+
+                    offroad::world::TreeTemplateSubmesh foliageSub{};
+                    foliageSub.base_color = whiteVertexTint;
+                    foliageSub.double_sided = true;
+                    foliageSub.is_trunk = false;
+                    foliageSub.template_prim_index = foliageIdx;
+                    if (totalLeaves <= maxLeaves) {
+                        foliageSub.vertices = decMesh.foliage_vertices;
+                        foliageSub.indices = decMesh.foliage_indices;
+                    } else if (maxLeaves > 0u) {
+                        foliageSub.vertices.reserve(maxLeaves * kLeafV);
+                        foliageSub.indices.reserve(maxLeaves * kLeafI);
+                        for (std::size_t k = 0; k < maxLeaves; ++k) {
+                            const std::size_t srcLeaf = (k * totalLeaves) / maxLeaves;
+                            const std::size_t srcVBase = srcLeaf * kLeafV;
+                            const std::size_t srcIBase = srcLeaf * kLeafI;
+                            if (srcVBase + kLeafV > decMesh.foliage_vertices.size() ||
+                                srcIBase + kLeafI > decMesh.foliage_indices.size()) {
+                                break;
+                            }
+                            const std::uint32_t dstVBase = static_cast<std::uint32_t>(foliageSub.vertices.size());
+                            for (std::size_t v = 0; v < kLeafV; ++v) {
+                                foliageSub.vertices.push_back(decMesh.foliage_vertices[srcVBase + v]);
+                            }
+                            for (std::size_t i = 0; i < kLeafI; ++i) {
+                                foliageSub.indices.push_back(
+                                    dstVBase + (decMesh.foliage_indices[srcIBase + i] - static_cast<std::uint32_t>(srcVBase))
+                                );
+                            }
+                        }
+                    }
+                    templateSubmeshes.push_back(std::move(foliageSub));
+                }
+
+                const std::size_t totalVerts = decMesh.bark_vertices.size() + decMesh.foliage_vertices.size();
+                const std::size_t totalTris = (decMesh.bark_indices.size() + decMesh.foliage_indices.size()) / 3u;
+                const std::size_t leafCount = decMesh.foliage_indices.size() / offroad::world::FallingLeavesSystem::kIndicesPerLeaf;
+                std::cout << "Procedural deciduous tree[" << ti << "] at (" << tp.x << ", " << tp.z
+                          << ") palette=" << decMesh.palette_name
+                          << " leaves=" << leafCount
+                          << " verts=" << totalVerts << " tris=" << totalTris
+                          << " height=" << (decMesh.bounds.max[1] - decMesh.bounds.min[1]) << "m\n";
             }
             treeFractureSystem.setTemplateSubmeshes(std::move(templateSubmeshes));
+            fallingLeavesSystem.setTreeSources(std::move(leafSources));
+            const std::vector<std::uint8_t> initLeafV(
+                offroad::world::FallingLeavesSystem::kMaxLeaves *
+                    offroad::world::FallingLeavesSystem::kVertsPerLeaf *
+                    sizeof(offroad::assets::AssetVertex),
+                std::uint8_t{0}
+            );
+            const std::vector<std::uint8_t> initLeafI(
+                offroad::world::FallingLeavesSystem::kMaxLeaves *
+                    offroad::world::FallingLeavesSystem::kIndicesPerLeaf *
+                    sizeof(std::uint32_t),
+                std::uint8_t{0}
+            );
+            auto leafVRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+                *logicalDevice,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                initLeafV
+            );
+            auto leafIRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
+                *logicalDevice,
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                initLeafI
+            );
+            if (leafVRes.buffer.has_value() && leafIRes.buffer.has_value()) {
+                fallingLeavesVb = std::move(*leafVRes.buffer);
+                fallingLeavesIb = std::move(*leafIRes.buffer);
+            } else {
+                std::cerr << "Warning: failed to pre-allocate falling leaves GPU buffers.\n";
+            }
         } else {
             const float propWorldY = terrainData->sampleHeight(0.0f, 0.0f);
             for (std::size_t pi = assetFirstPrimIdx; pi < assetEndPrimIdx; ++pi) {
@@ -4557,23 +4744,7 @@ int main(int argc, char** argv) {
         }
         if (!propColliders.empty()) {
             if (useDestructibleTrees) {
-                struct TreePlacement {
-                    float x;
-                    float z;
-                    float yaw_rad;
-                };
-                const std::vector<TreePlacement> placements = cli.asset_path.has_value()
-                    ? std::vector<TreePlacement>{{0.0f, 0.0f, 0.0f}}
-                    : std::vector<TreePlacement>{
-                        {  0.0f,   0.0f, 0.00f},
-                        { -7.0f,  -6.5f, 0.85f},
-                        { 14.0f,  -4.0f, 1.95f},
-                        { 16.5f,   7.5f, 3.10f},
-                        { -3.5f, -15.5f, 4.25f},
-                        { 11.0f, -18.0f, 5.40f},
-                        { 22.0f,  16.0f, 2.35f}
-                    };
-                for (const auto& tp : placements) {
+                for (const auto& tp : treePlacements) {
                     offroad::physics::DestructibleTreeConfig treeCfg{};
                     treeCfg.colliders = propColliders;
                     treeCfg.world_position = {
@@ -5770,6 +5941,8 @@ int main(int argc, char** argv) {
             }
             waterVisualTimeSec = 0.0;
             windSystem.reset();
+            treeWindPhase = 0.0f;
+            smoothedTreeWindSpeed = 0.0f;
             lagoonIceSystem.reset();
             lagoonIceGpu.gpu_initialized = false;
             snowAccumulationSystem.reset();
@@ -5782,6 +5955,7 @@ int main(int argc, char** argv) {
             tireMudSystem.reset();
             dirtClodSystem.reset();
             treeFractureSystem.reset();
+            fallingLeavesSystem.reset();
             std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
             std::fill(vehicleWetness.mud_grid.begin(), vehicleWetness.mud_grid.end(), 0.0f);
             std::fill(vehicleWetness.upload_bytes.begin(), vehicleWetness.upload_bytes.end(), std::uint8_t{0});
@@ -6374,6 +6548,14 @@ int main(int argc, char** argv) {
                 };
             }
             if (physicsWorld) {
+                for (const auto& burstEv : physicsWorld->consumeTreeImpactLeafBurstEvents()) {
+                    fallingLeavesSystem.emitImpactBurst(
+                        burstEv.tree_index,
+                        burstEv.push_dir_xz,
+                        burstEv.impact_speed_mps,
+                        windSystem.state()
+                    );
+                }
                 for (const auto& ev : physicsWorld->consumeTreeUprootEvents()) {
                     const auto baseSurface = offroad::world::sampleGroundSurfaceAt(
                         ev.base_position[0],
@@ -6478,6 +6660,57 @@ int main(int argc, char** argv) {
                 }
             }
             dirtClodSystem.update(clodIn, deltaSeconds);
+            if (!proceduralTreeRenderables.empty() && fallingLeavesVb.has_value() && fallingLeavesIb.has_value()) {
+                if (!physicsWorld || !physicsWorld->isPaused()) {
+                    static thread_local std::vector<std::uint8_t> treeStandingMask;
+                    if (physicsWorld && physicsWorld->destructibleTreeCount() > 0) {
+                        const auto poses = physicsWorld->destructibleTreePoses();
+                        treeStandingMask.resize(poses.size());
+                        for (std::size_t ti = 0; ti < poses.size(); ++ti) {
+                            treeStandingMask[ti] =
+                                (poses[ti].state == offroad::physics::DestructibleTreeState::Standing ||
+                                 poses[ti].state == offroad::physics::DestructibleTreeState::Bending) ? 1u : 0u;
+                            if (poses[ti].state == offroad::physics::DestructibleTreeState::Bending) {
+                                fallingLeavesSystem.emitMotionShed(
+                                    ti,
+                                    poses[ti].bend_angular_vel_rad_s,
+                                    poses[ti].last_push_dir_xz,
+                                    deltaSeconds,
+                                    windSystem.state()
+                                );
+                            }
+                        }
+                    } else {
+                        treeStandingMask.assign(proceduralTreeRenderables.size(), 1u);
+                    }
+                    fallingLeavesSystem.update(
+                        deltaSeconds,
+                        windSystem.state(),
+                        treeStandingMask,
+                        clodIn.terrain,
+                        &snowAccumulationSystem,
+                        waterLagoonConfig.enabled ? &lagoonIceSystem : nullptr
+                    );
+                }
+                fallingLeavesSystem.buildBatchedMesh(fallingLeafVerts, fallingLeafIndices);
+                if (!fallingLeafVerts.empty() && !fallingLeafIndices.empty()) {
+                    std::string leafVErr, leafIErr;
+                    (void)fallingLeavesVb->uploadHostData(
+                        std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(fallingLeafVerts.data()),
+                            fallingLeafVerts.size() * sizeof(offroad::assets::AssetVertex)
+                        ),
+                        leafVErr
+                    );
+                    (void)fallingLeavesIb->uploadHostData(
+                        std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(fallingLeafIndices.data()),
+                            fallingLeafIndices.size() * sizeof(std::uint32_t)
+                        ),
+                        leafIErr
+                    );
+                }
+            }
         }
 
         if ((placementMoved || (physicsWorld && !physicsWorld->isPaused())) &&
@@ -7327,6 +7560,24 @@ int main(int argc, char** argv) {
             sceneUniforms.snow_params[1] = snowAccumulationSystem.wetness();
             sceneUniforms.snow_params[2] = vehicleSnowCover;
             sceneUniforms.snow_params[3] = waterLagoonConfig.enabled ? waterLagoonConfig.water_level_y : -100.0f;
+            {
+                const auto& ws = windSystem.state();
+                const float windDt = (!physicsWorld || !physicsWorld->isPaused())
+                    ? std::clamp(deltaSeconds, 0.0f, 0.10f)
+                    : 0.0f;
+                const float windAlpha = 1.0f - std::exp(-windDt / 0.55f);
+                smoothedTreeWindSpeed += (ws.effective_speed_mps - smoothedTreeWindSpeed) * windAlpha;
+                treeWindPhase += windDt * (1.0f + std::min(smoothedTreeWindSpeed, 6.0f) * 0.18f);
+                constexpr float kPhaseWrap = 6283.18530718f; // 1000 * 2*pi
+                if (treeWindPhase >= kPhaseWrap || !std::isfinite(treeWindPhase)) {
+                    treeWindPhase = std::isfinite(treeWindPhase) ? std::fmod(treeWindPhase, kPhaseWrap) : 0.0f;
+                }
+                sceneUniforms.tree_wind_params[0] = ws.direction_xz[0];
+                sceneUniforms.tree_wind_params[1] = ws.direction_xz[1];
+                sceneUniforms.tree_wind_params[2] = smoothedTreeWindSpeed;
+                sceneUniforms.tree_wind_params[3] = treeWindPhase;
+                sceneUniforms.tree_frost_params[0] = std::clamp((1.0f - ws.air_temperature_c) / 9.0f, 0.0f, 1.0f);
+            }
             for (std::size_t li = 0; li < 3; ++li) {
                 const auto& tm = vehicleSlots[li].tread_map;
                 sceneUniforms.tread_params[li][0] = 1.0f / std::max(0.25f, tm.circumference_m);
@@ -7568,7 +7819,7 @@ int main(int argc, char** argv) {
                             std::memcpy(cmd.push_constants.base_color, sd.base_color.data(), sizeof(cmd.push_constants.base_color));
                             cmd.push_constants.flags[0] = sd.double_sided ? 1u : 0u;
                             cmd.push_constants.flags[1] = 0u;
-                            cmd.push_constants.flags[2] = 0u;
+                            cmd.push_constants.flags[2] = sd.double_sided ? 9u : 8u;
                             cmd.push_constants.flags[3] = tpl.wheel_axis_mode | tpl.pbr_flags | fadeFlags;
                             cmd.push_constants.emissive_color[3] = 0.0f;
                             cmd.material_descriptor_set = tpl.material_descriptor_set;
@@ -7582,10 +7833,7 @@ int main(int argc, char** argv) {
                     }
                     continue;
                 }
-                for (const auto& prim : uploadedPrimitives) {
-                    if (!prim.is_tree_template) {
-                        continue;
-                    }
+                auto emitTreePrim = [&](const UploadedPrimitive& prim, std::uint32_t treeRoleFlag) {
                     const auto modelMatrix = offroad::renderer::mulMat4(pose.model_matrix, prim.model_matrix);
                     const auto lightMvp = offroad::renderer::mulMat4(lightViewProj, modelMatrix);
                     offroad::renderer::StaticMeshDrawCommand cmd;
@@ -7599,7 +7847,7 @@ int main(int argc, char** argv) {
                     std::memcpy(cmd.push_constants.base_color, prim.base_color.data(), sizeof(cmd.push_constants.base_color));
                     cmd.push_constants.flags[0] = prim.double_sided ? 1u : 0u;
                     cmd.push_constants.flags[1] = 0u;
-                    cmd.push_constants.flags[2] = 0u;
+                    cmd.push_constants.flags[2] = treeRoleFlag;
                     cmd.push_constants.flags[3] = prim.wheel_axis_mode | prim.pbr_flags | fadeFlags;
                     cmd.push_constants.emissive_color[3] = 0.0f;
                     cmd.material_descriptor_set = prim.material_descriptor_set;
@@ -7609,8 +7857,53 @@ int main(int argc, char** argv) {
                         : shadowPipeline->handle();
                     cmd.skip_shadow = skipTreeShadow;
                     drawCommands.push_back(cmd);
+                };
+                if (ti < proceduralTreeRenderables.size()) {
+                    const auto& tr = proceduralTreeRenderables[ti];
+                    const bool isStanding =
+                        (pose.state == offroad::physics::DestructibleTreeState::Standing ||
+                         pose.state == offroad::physics::DestructibleTreeState::Bending);
+                    emitTreePrim(uploadedPrimitives[tr.bark_prim_idx], isStanding ? 6u : 8u);
+                    emitTreePrim(uploadedPrimitives[tr.foliage_prim_idx], isStanding ? 7u : 9u);
+                } else {
+                    for (const auto& prim : uploadedPrimitives) {
+                        if (!prim.is_tree_template) {
+                            continue;
+                        }
+                        emitTreePrim(prim, prim.double_sided ? 9u : 8u);
+                    }
                 }
             }
+        }
+        if (!fallingLeafIndices.empty() && fallingLeavesVb.has_value() && fallingLeavesIb.has_value()) {
+            static constexpr std::array<float, 16> kLeafIdentity{
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f
+            };
+            const auto lightMvp = offroad::renderer::mulMat4(lightViewProj, kLeafIdentity);
+            offroad::renderer::StaticMeshDrawCommand cmd;
+            cmd.vertex_buffer = fallingLeavesVb->handle();
+            cmd.index_buffer = fallingLeavesIb->handle();
+            cmd.index_count = static_cast<std::uint32_t>(fallingLeafIndices.size());
+            cmd.pipeline = doubleSidedMeshPipeline->handle();
+            std::memcpy(cmd.push_constants.model, kLeafIdentity.data(), sizeof(cmd.push_constants.model));
+            cmd.push_constants.base_color[0] = 1.0f;
+            cmd.push_constants.base_color[1] = 1.0f;
+            cmd.push_constants.base_color[2] = 1.0f;
+            cmd.push_constants.base_color[3] = 1.0f;
+            cmd.push_constants.flags[0] = 1u;
+            cmd.push_constants.flags[1] = 0u;
+            cmd.push_constants.flags[2] = 9u;
+            cmd.push_constants.flags[3] = 0u;
+            cmd.push_constants.emissive_color[3] = 0.0f;
+            cmd.material_descriptor_set = materialBundle.default_set;
+            std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
+            cmd.shadow_pipeline = doubleSidedShadowPipeline->handle();
+            cmd.skip_shadow = false;
+            cmd.skip_cubemap = true;
+            drawCommands.push_back(cmd);
         }
 
         if (dirtClodPrimitives.size() == offroad::world::DirtClodSystem::kMeshVariantCount) {
@@ -8328,6 +8621,14 @@ int main(int argc, char** argv) {
                 cubeUniforms.snow_params[1] = snowAccumulationSystem.wetness();
                 cubeUniforms.snow_params[2] = vehicleSnowCover;
                 cubeUniforms.snow_params[3] = waterLagoonConfig.enabled ? waterLagoonConfig.water_level_y : -100.0f;
+                {
+                    const auto& ws = windSystem.state();
+                    cubeUniforms.tree_wind_params[0] = ws.direction_xz[0];
+                    cubeUniforms.tree_wind_params[1] = ws.direction_xz[1];
+                    cubeUniforms.tree_wind_params[2] = smoothedTreeWindSpeed;
+                    cubeUniforms.tree_wind_params[3] = treeWindPhase;
+                    cubeUniforms.tree_frost_params[0] = std::clamp((1.0f - ws.air_temperature_c) / 9.0f, 0.0f, 1.0f);
+                }
                 if (waterLagoonConfig.enabled) {
                     cubeUniforms.lagoon_bounds[0] = waterLagoonConfig.world_min_x;
                     cubeUniforms.lagoon_bounds[1] = waterLagoonConfig.world_min_z;

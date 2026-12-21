@@ -258,6 +258,8 @@ add_library(project_offroad_world STATIC
     src/world/DirtClodSystem.hpp
     src/world/ProceduralBoulder.cpp
     src/world/ProceduralBoulder.hpp
+    src/world/ProceduralTreeMesh.cpp
+    src/world/ProceduralTreeMesh.hpp
     src/world/TreeFractureSystem.cpp
     src/world/TreeFractureSystem.hpp
     src/world/SurfaceMaterial.hpp

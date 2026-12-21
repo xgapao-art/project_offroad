@@ -97,8 +97,8 @@ struct TreeCutBurstRequest {
 
 class TreeFractureSystem {
 public:
-    static constexpr std::size_t kMaxVerticesPerSlot = 4096;
-    static constexpr std::size_t kMaxIndicesPerSlot = 12288;
+    static constexpr std::size_t kMaxVerticesPerSlot = 6144;
+    static constexpr std::size_t kMaxIndicesPerSlot = 18432;
 
     void setTemplateSubmeshes(std::vector<TreeTemplateSubmesh> submeshes);
     void ensureTreeCapacity(std::size_t treeCount);

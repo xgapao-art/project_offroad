@@ -16,6 +16,7 @@ struct StaticMeshVertexLayout {
     std::uint32_t normal_offset = 12;
     std::uint32_t tangent_offset = 24;
     std::uint32_t texcoord0_offset = 40;
+    std::uint32_t color0_offset = 48;
 };
 
 struct SceneUniforms {
@@ -46,9 +47,11 @@ struct SceneUniforms {
     float damage_impact_pos_rad[8][4]{}; // xyz=chassis-local pos, w=radius_m
     float damage_impact_dir_str[8][4]{}; // xyz=chassis-local inward dir, w=strength [0..1]
     float damage_wheel_deflation[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float tree_wind_params[4]{1.0f, 0.0f, 0.0f, 0.0f}; // x=dir_x, y=dir_z, z=smoothed_speed_mps, w=continuous_phase
+    float tree_frost_params[4]{0.0f, 0.0f, 0.0f, 0.0f}; // x=cold_frost_factor [0..1] (matches grass)
 };
 
-static_assert(sizeof(SceneUniforms) == 960);
+static_assert(sizeof(SceneUniforms) == 992);
 
 struct StaticMeshPushConstants {
     float model[16]{};

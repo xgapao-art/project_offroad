@@ -485,6 +485,7 @@ struct PhysicsWorld::Impl {
         float state_timer_s = 0.0f;
         float fade_alpha = 1.0f;
         float sink_offset_m = 0.0f;
+        float leaf_burst_cooldown_s = 0.0f;
         bool active_push_contact = false;
         std::array<float, 3> downed_pos{0.0f, 0.0f, 0.0f};
         JPH::Quat downed_rot = JPH::Quat::sIdentity();
@@ -807,6 +808,7 @@ struct PhysicsWorld::Impl {
     }
     std::vector<DestructibleTreeRecord> destructible_trees;
     std::vector<TreeUprootEvent> pending_tree_uproot_events;
+    std::vector<TreeImpactLeafBurstEvent> pending_tree_leaf_bursts;
     JPH::Vec3 last_substep_drive_force_xz = JPH::Vec3::sZero();
     JPH::Vec3 smoothed_drive_force_xz = JPH::Vec3::sZero();
 
@@ -1065,6 +1067,7 @@ struct PhysicsWorld::Impl {
             pending_tree_contacts.clear();
         }
         pending_tree_uproot_events.clear();
+        pending_tree_leaf_bursts.clear();
         if (!physics_system || destructible_trees.empty()) {
             destructible_trees.clear();
             return;
@@ -1239,6 +1242,16 @@ struct PhysicsWorld::Impl {
         uprootEv.impact_speed_mps = impactSpeedMps;
         uprootEv.instant_impact = instantImpact;
         pending_tree_uproot_events.push_back(uprootEv);
+
+        if (rec.leaf_burst_cooldown_s <= 0.0f && (impactSpeedMps >= 1.2f || impactImpulseNs >= 800.0f)) {
+            TreeImpactLeafBurstEvent burstEv{};
+            burstEv.tree_index = treeIndex;
+            burstEv.push_dir_xz = {pDir.GetX(), 0.0f, pDir.GetZ()};
+            burstEv.impact_speed_mps = std::max(impactSpeedMps, impactImpulseNs / std::max(1.0f, chassis_mass_kg * 0.45f));
+            burstEv.horiz_impulse_ns = impactImpulseNs;
+            pending_tree_leaf_bursts.push_back(burstEv);
+            rec.leaf_burst_cooldown_s = 0.55f;
+        }
     }
 
     ~Impl() {
@@ -4280,6 +4293,19 @@ bool PhysicsWorld::stepFixed(float dt) {
             rec.bend_axis_xz = axisXZ;
 
             if (ev.is_added && ev.horiz_impulse_ns > 80.0f) {
+                if (rec.leaf_burst_cooldown_s <= 0.0f &&
+                    (ev.rel_vel_into_tree >= 1.2f || ev.horiz_impulse_ns >= 800.0f)) {
+                    TreeImpactLeafBurstEvent burstEv{};
+                    burstEv.tree_index = ev.tree_index;
+                    burstEv.push_dir_xz = ev.push_dir_xz;
+                    burstEv.impact_speed_mps = std::max(
+                        std::max(0.0f, ev.rel_vel_into_tree),
+                        ev.horiz_impulse_ns / std::max(1.0f, impl_->chassis_mass_kg * 0.45f)
+                    );
+                    burstEv.horiz_impulse_ns = ev.horiz_impulse_ns;
+                    impl_->pending_tree_leaf_bursts.push_back(burstEv);
+                    rec.leaf_burst_cooldown_s = 0.55f;
+                }
                 if (rec.state == DestructibleTreeState::Standing) {
                     rec.state = DestructibleTreeState::Bending;
                     rec.state_timer_s = 0.0f;
@@ -4313,6 +4339,9 @@ bool PhysicsWorld::stepFixed(float dt) {
 
         for (std::size_t idx = 0; idx < impl_->destructible_trees.size(); ++idx) {
             auto& rec = impl_->destructible_trees[idx];
+            if (rec.leaf_burst_cooldown_s > 0.0f) {
+                rec.leaf_burst_cooldown_s = std::max(0.0f, rec.leaf_burst_cooldown_s - dt);
+            }
             switch (rec.state) {
                 case DestructibleTreeState::Standing:
                     break;
@@ -6078,6 +6107,7 @@ std::vector<DestructibleTreePose> PhysicsWorld::destructibleTreePoses() const {
         pose.state = rec.state;
         pose.root_integrity = rec.root_integrity;
         pose.bend_angle_rad = rec.bend_angle_rad;
+        pose.bend_angular_vel_rad_s = rec.bend_angular_vel_rad_s;
         pose.permanent_lean_rad = rec.permanent_lean_rad;
         pose.fade_alpha = rec.fade_alpha;
         pose.sink_offset_m = rec.sink_offset_m;
@@ -6085,6 +6115,7 @@ std::vector<DestructibleTreePose> PhysicsWorld::destructibleTreePoses() const {
         pose.collision_enabled = !rec.body_id.IsInvalid() &&
             (rec.state == DestructibleTreeState::Standing ||
              rec.state == DestructibleTreeState::Bending);
+        pose.last_push_dir_xz = rec.last_push_dir_xz;
         pose.world_position = rec.current_pos;
         const JPH::RMat44 mat = JPH::RMat44::sRotationTranslation(
             rec.current_rot,
@@ -6102,6 +6133,15 @@ std::vector<TreeUprootEvent> PhysicsWorld::consumeTreeUprootEvents() {
         return events;
     }
     events.swap(impl_->pending_tree_uproot_events);
+    return events;
+}
+
+std::vector<TreeImpactLeafBurstEvent> PhysicsWorld::consumeTreeImpactLeafBurstEvents() {
+    std::vector<TreeImpactLeafBurstEvent> events;
+    if (!impl_) {
+        return events;
+    }
+    events.swap(impl_->pending_tree_leaf_bursts);
     return events;
 }
 

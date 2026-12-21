@@ -176,7 +176,7 @@ std::optional<VulkanMeshPipeline> VulkanMeshPipeline::create(
     binding.stride = config.vertex_layout.stride;
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-    std::array<VkVertexInputAttributeDescription, 4> attributes{};
+    std::array<VkVertexInputAttributeDescription, 5> attributes{};
     attributes[0].location = 0;
     attributes[0].binding = 0;
     attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
@@ -196,6 +196,11 @@ std::optional<VulkanMeshPipeline> VulkanMeshPipeline::create(
     attributes[3].binding = 0;
     attributes[3].format = VK_FORMAT_R32G32_SFLOAT;
     attributes[3].offset = config.vertex_layout.texcoord0_offset;
+
+    attributes[4].location = 4;
+    attributes[4].binding = 0;
+    attributes[4].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    attributes[4].offset = config.vertex_layout.color0_offset;
 
     VkPipelineVertexInputStateCreateInfo vertexInput{};
     vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;

@@ -35,6 +35,8 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 damageImpactPosRad[8]; // xyz=chassis-local pos, w=radius_m
     vec4 damageImpactDirStr[8]; // xyz=chassis-local inward dir, w=strength [0..1]
     vec4 damageWheelDeflation;  // xyzw=per-wheel tire_deflation [0..1]
+    vec4 treeWindParams;        // xy=dir_xz, z=smoothed_speed_mps, w=continuous_phase
+    vec4 treeFrostParams;       // x=cold_frost_factor [0..1] (matches grass)
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
@@ -1291,7 +1293,33 @@ void main() {
         pbrMetallic = mix(pbrMetallic, 0.0, mudMask);
     }
 
-    // Upward-facing ambient snow (vehicle, props, intact terrain clods) + front bumper/grille/hood/windshield plow wash
+    // Sub-zero frost / rime on procedural maple trees (matches grass.frag cold-frost curve).
+    // 6u/7u = standing/bending bark & leaves (with vertex wind sway in static_mesh.vert);
+    // 8u/9u = uprooted/fractured/falling bark & leaves (no canopy wind sway, identical frost & snow).
+    bool isTreeBark = (pc.flags.z == 6u || pc.flags.z == 8u);
+    bool isTreeLeaf = (pc.flags.z == 7u || pc.flags.z == 9u);
+    float treeColdFrost = (isTreeBark || isTreeLeaf) ? clamp(scene.treeFrostParams.x, 0.0, 1.0) : 0.0;
+    float barkRidgeCatch = 1.0;
+    if (isTreeBark) {
+        float barkLuma = dot(baseAlbedo, vec3(0.299, 0.587, 0.114));
+        // Calibrated to linearized maple bark (#3F3730..#8F8476 sRGB -> ~0.04..0.24 linear luma)
+        // so raised bark ridges catch frost/snow strongly while recessed crevices stay dark.
+        barkRidgeCatch = smoothstep(0.04, 0.21, barkLuma);
+        if (treeColdFrost > 0.001) {
+            // Apply hoarfrost all around vertical trunks (no normal.y suppression for dry frost)
+            vec3 barkFrostCol = mix(vec3(barkLuma), vec3(0.68, 0.73, 0.78), 0.72) + vec3(0.07, 0.09, 0.12);
+            float barkFrostAmt = treeColdFrost * mix(0.18, 0.68, barkRidgeCatch);
+            baseAlbedo = mix(baseAlbedo, barkFrostCol, barkFrostAmt);
+            pbrRoughness = mix(pbrRoughness, 0.90, barkFrostAmt * 0.65);
+        }
+    } else if (isTreeLeaf && treeColdFrost > 0.001) {
+        float leafLuma = dot(baseAlbedo, vec3(0.299, 0.587, 0.114));
+        vec3 leafFrostCol = mix(vec3(leafLuma), vec3(0.42, 0.48, 0.52), 0.55) + vec3(0.06, 0.08, 0.11);
+        baseAlbedo = mix(baseAlbedo, leafFrostCol, 0.72 * treeColdFrost);
+        pbrRoughness = mix(pbrRoughness, 0.88, treeColdFrost * 0.65);
+    }
+
+    // Upward-facing ambient snow (vehicle, props, intact terrain clods, trees) + front plow wash
     float modelSnowMask = 0.0;
     bool isIntactDirtClod = (pc.flags.z == 5u && (pc.flags.w & 0x1u) == 0u);
     bool snowEligibleObj = (pc.flags.z != 5u) || isIntactDirtClod;
@@ -1318,6 +1346,17 @@ void main() {
             // Subtle patchiness on thin snow undersides while blending seamlessly into deeper white snowpack
             float edgePeekNoise = fbm3D(inLocalPos * 6.5 + inBaseColor.rgb * 11.0);
             upExpose = clamp(upExpose * mix(0.75 + 0.40 * edgePeekNoise, 1.0, deepClodBlanket), 0.0, 1.0);
+        } else if (isTreeLeaf) {
+            // Uniform snow whitening across top, middle, and lower canopy leaves with subtle layered variation
+            float leafLayerVar = 0.84 + 0.16 * clamp(geomNormal.y * 0.5 + 0.5, 0.0, 1.0);
+            float leafSnowNoise = 0.90 + 0.10 * noise3D(inLocalPos * 5.2);
+            upExpose = mix(0.84, 1.0, leafLayerVar) * leafSnowNoise;
+        } else if (isTreeBark) {
+            // Partial bark snow: stronger on upward-facing limbs & raised ridges while crevices stay readable
+            float limbUp = mix(0.40, 1.0, smoothstep(-0.15, 0.65, geomNormal.y));
+            float ridgeWeight = mix(0.22, 1.0, barkRidgeCatch);
+            float barkSnowCap = mix(0.56, 0.78, smoothstep(0.15, 0.70, geomNormal.y));
+            upExpose = limbUp * ridgeWeight * barkSnowCap;
         } else {
             upExpose = smoothstep(mix(0.46, 0.26, coverBoost), mix(0.78, 0.56, coverBoost), geomNormal.y);
         }

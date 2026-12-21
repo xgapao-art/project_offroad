@@ -4,6 +4,7 @@ layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec4 inTangent;
 layout(location = 3) in vec2 inTexCoord0;
+layout(location = 4) in vec4 inColor0;
 
 layout(set = 0, binding = 1) uniform SceneUniforms {
     mat4 viewProj;
@@ -29,6 +30,7 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 damageImpactPosRad[8]; // xyz=chassis-local pos, w=radius_m
     vec4 damageImpactDirStr[8]; // xyz=chassis-local inward dir, w=strength [0..1]
     vec4 damageWheelDeflation;  // xyzw=per-wheel tire_deflation [0..1]
+    vec4 treeWindParams;        // xy=dir_xz, z=eff_speed_mps, w=time_sec
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
@@ -340,9 +342,39 @@ void main() {
         }
     }
 
+    // Global wind sway on procedural deciduous trees (flags.z == 6 bark, 7 canopy leaves).
+    // scene.treeWindParams.w carries a CPU-integrated continuous phase (never raw time * speed)
+    // so gusts ramp frequency smoothly with zero phase whipping.
+    if (pc.flags.z == 6u || pc.flags.z == 7u) {
+        float wSpeed = max(0.0, scene.treeWindParams.z);
+        if (wSpeed > 0.01) {
+            float dirLen = length(scene.treeWindParams.xy);
+            vec2 wDir = (dirLen > 1.0e-4) ? (scene.treeWindParams.xy / dirLen) : vec2(1.0, 0.0);
+            vec2 wPerp = vec2(-wDir.y, wDir.x);
+            float wPhase = scene.treeWindParams.w;
+            // Anchor trunk root rigidly at y = 0; bend gently toward the upper crown
+            float heightMask = smoothstep(0.5, 8.0, inPosition.y);
+            float treePhase = dot(pc.model[3].xz, vec2(0.37, 0.61));
+            float swayWave = sin(wPhase * 1.0 + treePhase);
+            float swaySpeed = min(wSpeed, 6.0);
+            float swayAmp = swaySpeed * 0.026 * heightMask * heightMask;
+            worldPos.xz += wDir * (swayWave * swayAmp + swaySpeed * 0.015 * heightMask);
+            if (pc.flags.z == 7u) {
+                // Restrained per-leaf flutter driven solely by continuous phase (constant frequency multipliers)
+                float leafPhase = dot(inPosition, vec3(11.3, 7.9, 13.7)) + treePhase * 2.1;
+                float flutterAmp = min(0.042, 0.006 + wSpeed * 0.006) * heightMask;
+                float fAlong = sin(wPhase * 2.30 + leafPhase);
+                float fPerp  = cos(wPhase * 2.92 + leafPhase * 1.31);
+                float fVert  = sin(wPhase * 2.05 + leafPhase * 0.77);
+                worldPos.xz += wDir * (fAlong * flutterAmp) + wPerp * (fPerp * flutterAmp * 0.80);
+                worldPos.y  += fVert * flutterAmp * 0.42;
+            }
+        }
+    }
+
     gl_Position = scene.viewProj * worldPos;
     outNormal = worldNormal;
-    outBaseColor = pc.baseColor;
+    outBaseColor = pc.baseColor * inColor0;
     outShadowCoord = scene.lightViewProj * worldPos;
     outWorldPos = worldPos.xyz;
     outLocalPos = inPosition;

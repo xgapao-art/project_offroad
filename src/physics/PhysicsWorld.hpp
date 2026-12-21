@@ -348,11 +348,13 @@ struct DestructibleTreePose {
     DestructibleTreeState state = DestructibleTreeState::Standing;
     float root_integrity = 1.0f;
     float bend_angle_rad = 0.0f;
+    float bend_angular_vel_rad_s = 0.0f;
     float permanent_lean_rad = 0.0f;
     float fade_alpha = 1.0f;
     float sink_offset_m = 0.0f;
     bool has_collision_body = true;
     bool collision_enabled = true;
+    std::array<float, 3> last_push_dir_xz{0.0f, 0.0f, -1.0f};
     std::array<float, 3> world_position{0.0f, 0.0f, 0.0f};
     std::array<float, 16> model_matrix{
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -375,6 +377,13 @@ struct TreeUprootEvent {
     float impact_height_local_m = 0.65f;
     float impact_speed_mps = 0.0f;
     bool instant_impact = false;
+};
+
+struct TreeImpactLeafBurstEvent {
+    std::size_t tree_index = 0;
+    std::array<float, 3> push_dir_xz{0.0f, 0.0f, -1.0f};
+    float impact_speed_mps = 0.0f;
+    float horiz_impulse_ns = 0.0f;
 };
 
 /// Computes approximate longitudinal and lateral terrain slope from per-wheel contact normals.
@@ -456,6 +465,9 @@ public:
 
     [[nodiscard]]
     std::vector<TreeUprootEvent> consumeTreeUprootEvents();
+
+    [[nodiscard]]
+    std::vector<TreeImpactLeafBurstEvent> consumeTreeImpactLeafBurstEvents();
 
     [[nodiscard]]
     std::array<float, 3> lastWheelDriveForceXZ() const noexcept;
