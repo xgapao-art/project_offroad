@@ -232,9 +232,91 @@ void runGpuVerificationOnDevice(
             auto stats4 = mask->debugReadbackStats(physDev, queue, cmdPool, err);
             check(stats4.has_value() && stats4->non_zero_texels == 0,
                   "requestClear resets entire mask to 0");
-            std::cout << "  After clear: non_zero=" << (stats4 ? stats4->non_zero_texels : 0) << '\n';
-
+            std::cout << "  After clear: non_zero=" << (stats4 ? stats4->non_zero_texels : 0) << std::endl;
             vkFreeCommandBuffers(device, cmdPool, 1, &cmd);
+        }
+
+        // Fast Pass 5 (256x256): Verify GPU snowfall decay (VK_BLEND_OP_REVERSE_SUBTRACT) + shelter exclusion box
+        offroad::renderer::TrackMaskConfig decayCfg{};
+        decayCfg.resolution = 256;
+        decayCfg.frames_in_flight = 2;
+        auto decayMask = offroad::renderer::VulkanTrackMask::create(
+            physDev, device, vertSpirv, fragSpirv, decayCfg, err);
+        check(decayMask.has_value(), "VulkanTrackMask::create (256x256 decay) succeeds");
+        if (decayMask.has_value()) {
+            VkCommandBufferAllocateInfo dAlloc{};
+            dAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            dAlloc.commandPool = cmdPool;
+            dAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            dAlloc.commandBufferCount = 1;
+            VkCommandBuffer dCmd = VK_NULL_HANDLE;
+            check(vkAllocateCommandBuffers(device, &dAlloc, &dCmd) == VK_SUCCESS, "alloc decay cmd");
+            auto submitDecay = [&](std::uint32_t frameIdx) {
+                vkResetCommandBuffer(dCmd, 0);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkBeginCommandBuffer(dCmd, &bi);
+                check(decayMask->recordUpdate(dCmd, frameIdx, err), "decay recordUpdate succeeds");
+                vkEndCommandBuffer(dCmd);
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &dCmd;
+                check(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS, "decay vkQueueSubmit");
+                check(vkQueueWaitIdle(queue) == VK_SUCCESS, "decay vkQueueWaitIdle");
+            };
+
+            submitDecay(0); // Initial clear
+
+            offroad::world::TireTrackSegment shelteredSeg{};
+            shelteredSeg.start_pos = {-1.0f, 0.0f, 0.0f};
+            shelteredSeg.end_pos = {1.0f, 0.0f, -2.0f};
+            shelteredSeg.start_lateral = {1.0f, 0.0f, 0.0f};
+            shelteredSeg.end_lateral = {1.0f, 0.0f, 0.0f};
+            shelteredSeg.width_m = 2.0f;
+            shelteredSeg.compaction_intensity = 0.85f;
+            shelteredSeg.slip_intensity = 0.45f;
+
+            offroad::world::TireTrackSegment exposedSeg{};
+            exposedSeg.start_pos = {20.0f, 0.0f, 20.0f};
+            exposedSeg.end_pos = {30.0f, 0.0f, 20.0f};
+            exposedSeg.start_lateral = {0.0f, 0.0f, 1.0f};
+            exposedSeg.end_lateral = {0.0f, 0.0f, 1.0f};
+            exposedSeg.width_m = 2.0f;
+            exposedSeg.compaction_intensity = 0.85f;
+            exposedSeg.slip_intensity = 0.45f;
+
+            std::array<offroad::world::TireTrackSegment, 2> bothSegs{shelteredSeg, exposedSeg};
+            decayMask->enqueueSegments(bothSegs);
+            submitDecay(1);
+            auto statsBefore = decayMask->debugReadbackStats(physDev, queue, cmdPool, err);
+            check(statsBefore.has_value() && statsBefore->non_zero_texels > 0, "decay mask stamps tracks");
+
+            offroad::renderer::TrackDecayExcludeBox shelterBox{};
+            shelterBox.valid = true;
+            shelterBox.center_xz = {0.0f, -1.0f};
+            shelterBox.forward_xz = {0.0f, -1.0f};
+            shelterBox.right_xz = {1.0f, 0.0f};
+            shelterBox.half_width_m = 3.0f;
+            shelterBox.half_length_m = 3.0f;
+            decayMask->enqueueSnowDecay(0.20f, &shelterBox);
+            submitDecay(0);
+            auto statsShelter = decayMask->debugReadbackStats(physDev, queue, cmdPool, err);
+            check(statsShelter.has_value() && statsShelter->non_zero_texels > 0 &&
+                  statsShelter->non_zero_texels < statsBefore->non_zero_texels,
+                  "sheltered snowfall decay preserves parked box while burying exposed tracks");
+
+            decayMask->enqueueSnowDecay(0.20f, nullptr);
+            submitDecay(1);
+            auto statsBuried = decayMask->debugReadbackStats(physDev, queue, cmdPool, err);
+            check(statsBuried.has_value() && statsBuried->non_zero_texels == 0,
+                  "exposed snowfall completely buries GPU track mask");
+            std::cout << "  Decay test (256x256): before=" << (statsBefore ? statsBefore->non_zero_texels : 0)
+                      << " sheltered=" << (statsShelter ? statsShelter->non_zero_texels : 0)
+                      << " buried=" << (statsBuried ? statsBuried->non_zero_texels : 0) << std::endl;
+
+            vkFreeCommandBuffers(device, cmdPool, 1, &dCmd);
         }
     }
 

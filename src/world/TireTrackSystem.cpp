@@ -90,6 +90,7 @@ void TireTrackSystem::stampRutSegment(
             std::uint16_t& cell = rut_depth_grid_[rowOff + static_cast<std::size_t>(ix)];
             if (qDepth > cell) {
                 cell = qDepth;
+                has_rut_depth_ = true;
             }
         }
     }
@@ -350,12 +351,37 @@ void TireTrackSystem::stampDirectSegment(const TireTrackSegment& segment, float 
     }
 }
 
+void TireTrackSystem::applySnowfallDecay(float freshSnowMeters) noexcept {
+    if (!has_rut_depth_ || rut_depth_grid_.empty() ||
+        !std::isfinite(freshSnowMeters) || freshSnowMeters <= 0.0f) {
+        return;
+    }
+    // ~15-20 cm of fresh snowfall fills & buries existing tire ruts completely.
+    const float decayScale = std::exp(-freshSnowMeters / 0.075f);
+    const float linearDropUnits = (freshSnowMeters / 0.18f) * (0.12f / kRutGridMaxDepthM) * 65535.0f;
+    bool anyNonZero = false;
+    for (std::uint16_t& cell : rut_depth_grid_) {
+        if (cell == 0u) {
+            continue;
+        }
+        const float nextVal = static_cast<float>(cell) * decayScale - linearDropUnits;
+        if (nextVal <= 0.5f) {
+            cell = 0u;
+        } else {
+            cell = static_cast<std::uint16_t>(std::lround(nextVal));
+            anyNonZero = true;
+        }
+    }
+    has_rut_depth_ = anyNonZero;
+}
+
 void TireTrackSystem::reset() {
     for (auto& state : wheel_states_) {
         state = WheelTrackState{};
     }
     pending_segments_.clear();
     std::fill(rut_depth_grid_.begin(), rut_depth_grid_.end(), static_cast<std::uint16_t>(0u));
+    has_rut_depth_ = false;
     total_segments_generated_ = 0;
 }
 

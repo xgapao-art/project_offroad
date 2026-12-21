@@ -5922,6 +5922,25 @@ int main(int argc, char** argv) {
                 deltaSeconds,
                 snowFootprint.valid ? &snowFootprint : nullptr
             );
+            const float appliedSnowDeltaM = snowAccumulationSystem.lastStepAppliedSnowDeltaMeters();
+            if (appliedSnowDeltaM > 0.0f) {
+                tireTrackSystem.applySnowfallDecay(appliedSnowDeltaM);
+                if (trackMask) {
+                    offroad::renderer::TrackDecayExcludeBox shelterBox{};
+                    if (snowFootprint.valid) {
+                        shelterBox.valid = true;
+                        shelterBox.center_xz = snowFootprint.center_xz;
+                        shelterBox.forward_xz = snowFootprint.forward_xz;
+                        shelterBox.right_xz = snowFootprint.right_xz;
+                        shelterBox.half_width_m = std::max(0.25f, snowFootprint.half_width_m * 1.02f);
+                        shelterBox.half_length_m = std::max(0.45f, snowFootprint.half_length_m * 0.96f);
+                    }
+                    trackMask->enqueueSnowDecay(
+                        appliedSnowDeltaM,
+                        shelterBox.valid ? &shelterBox : nullptr
+                    );
+                }
+            }
 
             const float snowDt = std::clamp(deltaSeconds, 0.0f, 0.10f);
             const float airTempC = windSystem.state().air_temperature_c;

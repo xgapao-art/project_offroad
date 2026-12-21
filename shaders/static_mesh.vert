@@ -32,6 +32,7 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
+layout(set = 0, binding = 12) uniform sampler2D iceStateMap;
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
@@ -90,6 +91,48 @@ float evaluateRutDisplacement(vec2 worldXZ, float sandF) {
     return -trough * maxTroughDepth + berm * maxBermHeight;
 }
 
+float smaxC1(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / k;
+    return max(a, b) + h * h * k * 0.25;
+}
+
+float evaluateFrozenLagoonSupportVert(vec2 worldXZ, float baseWorldY) {
+    float waterY = scene.snowParams.w;
+    vec2 lagoonSpan = scene.lagoonBounds.zw - scene.lagoonBounds.xy;
+    if (waterY <= -50.0 || lagoonSpan.x <= 0.01 || lagoonSpan.y <= 0.01) {
+        return 0.0;
+    }
+    float inLagoonX = smoothstep(scene.lagoonBounds.x, scene.lagoonBounds.x + 1.0, worldXZ.x)
+                    * (1.0 - smoothstep(scene.lagoonBounds.z - 1.0, scene.lagoonBounds.z, worldXZ.x));
+    float inLagoonZ = smoothstep(scene.lagoonBounds.y, scene.lagoonBounds.y + 1.0, worldXZ.y)
+                    * (1.0 - smoothstep(scene.lagoonBounds.w - 1.0, scene.lagoonBounds.w, worldXZ.y));
+    float inLagoon = inLagoonX * inLagoonZ;
+    if (inLagoon <= 0.001) {
+        return 0.0;
+    }
+    vec2 iceUV = clamp((worldXZ - scene.lagoonBounds.xy) / lagoonSpan, 0.0, 1.0);
+    vec2 iceC = textureLod(iceStateMap, iceUV, 0.0).rg;
+    float centerFrozen = smoothstep(0.003, 0.032, iceC.r * 0.90) * smoothstep(0.28, 0.75, iceC.g);
+
+    // On dry/shallow shoreline banks (within the C1 smax rounding band above waterline),
+    // extend frozen support smoothly from adjacent ice cells while keeping broken interior wake holes open.
+    float bankZone = smoothstep(waterY - 0.18, waterY + 0.02, baseWorldY);
+    if (bankZone > 0.001) {
+        vec2 stepUV = vec2(1.40) / lagoonSpan;
+        vec2 sL = textureLod(iceStateMap, clamp(iceUV - vec2(stepUV.x, 0.0), 0.0, 1.0), 0.0).rg;
+        vec2 sR = textureLod(iceStateMap, clamp(iceUV + vec2(stepUV.x, 0.0), 0.0, 1.0), 0.0).rg;
+        vec2 sT = textureLod(iceStateMap, clamp(iceUV - vec2(0.0, stepUV.y), 0.0, 1.0), 0.0).rg;
+        vec2 sB = textureLod(iceStateMap, clamp(iceUV + vec2(0.0, stepUV.y), 0.0, 1.0), 0.0).rg;
+        float fL = smoothstep(0.003, 0.032, sL.r * 0.90) * smoothstep(0.28, 0.75, sL.g);
+        float fR = smoothstep(0.003, 0.032, sR.r * 0.90) * smoothstep(0.28, 0.75, sR.g);
+        float fT = smoothstep(0.003, 0.032, sT.r * 0.90) * smoothstep(0.28, 0.75, sT.g);
+        float fB = smoothstep(0.003, 0.032, sB.r * 0.90) * smoothstep(0.28, 0.75, sB.g);
+        float nearFrozen = max(max(fL, fR), max(fT, fB));
+        centerFrozen = mix(centerFrozen, max(centerFrozen, nearFrozen), bankZone);
+    }
+    return centerFrozen * inLagoon;
+}
+
 float evaluateSnowAboveWaterVert(vec2 worldXZ, float baseWorldY) {
     if (scene.lagoonBounds.z <= scene.lagoonBounds.x || scene.lagoonBounds.w <= scene.lagoonBounds.y) {
         return 1.0;
@@ -99,7 +142,7 @@ float evaluateSnowAboveWaterVert(vec2 worldXZ, float baseWorldY) {
     float inLagoonZ = smoothstep(scene.lagoonBounds.y, scene.lagoonBounds.y + 1.0, worldXZ.y)
                     * (1.0 - smoothstep(scene.lagoonBounds.w - 1.0, scene.lagoonBounds.w, worldXZ.y));
     float inLagoon = inLagoonX * inLagoonZ;
-    float underWater = 1.0 - smoothstep(scene.snowParams.w - 0.06, scene.snowParams.w + 0.04, baseWorldY);
+    float underWater = 1.0 - smoothstep(scene.snowParams.w - 0.08, scene.snowParams.w + 0.04, baseWorldY);
     return 1.0 - inLagoon * underWater;
 }
 
@@ -150,21 +193,52 @@ void main() {
     if (pc.flags.y != 0u) {
         float sandF = evaluateSandFactorVert(worldPos.xz);
         float snowDepth = scene.snowParams.x;
-        float aboveWater = evaluateSnowAboveWaterVert(worldPos.xz, worldPos.y);
+        float origBaseY = worldPos.y;
+        float frozenSupport = (snowDepth > 0.005) ? evaluateFrozenLagoonSupportVert(worldPos.xz, origBaseY) : 0.0;
+        float unifiedSnowBlend = smoothstep(0.025, 0.065, snowDepth) * frozenSupport;
+        if (unifiedSnowBlend > 0.001) {
+            // C1 smooth-maximum lifts terrain snow seamlessly across frozen lagoons with zero shoreline crease
+            // and an exact analytical blended base normal (gPrime = d/dy smax(y, waterY, k)).
+            float waterY = scene.snowParams.w;
+            const float kShoreRound = 0.55;
+            float smoothBaseY = smaxC1(origBaseY, waterY, kShoreRound);
+            float gPrime = clamp(0.5 + (origBaseY - waterY) / (2.0 * kShoreRound), 0.0, 1.0);
+            float slopeScale = mix(1.0, gPrime, unifiedSnowBlend);
+            worldNormal = normalize(vec3(worldNormal.x * slopeScale, worldNormal.y, worldNormal.z * slopeScale));
+            baseNormalY = worldNormal.y;
+            worldPos.y = mix(origBaseY, smoothBaseY, unifiedSnowBlend);
+        }
+
+        float aboveWater = mix(evaluateSnowAboveWaterVert(worldPos.xz, origBaseY), 1.0, unifiedSnowBlend);
         float slopeSnow = smoothstep(0.42, 0.72, baseNormalY);
 
-        float disp = evaluateRutDisplacement(worldPos.xz, sandF)
-                   + evaluateSnowDisplacement(worldPos.xz, snowDepth, slopeSnow, aboveWater);
+        // If snow was completely melted/cleared over frozen ice (e.g. broken & refrozen wake with snow=0),
+        // recess smoothly below water_level_y so water.frag reveals bare refrozen ice; once ~4.5 cm of
+        // fresh snow accumulates inside the furrow, lift seamlessly into the unified snow blanket.
+        float bareIceExpose = 0.0;
+        if (unifiedSnowBlend > 0.001 && snowDepth > 0.002) {
+            vec2 snowUVC = clamp((worldPos.xz - vec2(-100.0)) / 200.0, 0.0, 1.0);
+            float clearRaw = textureLod(snowMaskMap, snowUVC, 0.0).r;
+            float furrowSnowM = snowDepth * (1.0 - clearRaw);
+            float edgeWarpM = (sin(worldPos.x * 2.7 + worldPos.z * 1.9) * 0.004 + cos(worldPos.x * 5.3 - worldPos.z * 4.1) * 0.0025) * smoothstep(0.20, 0.65, clearRaw);
+            bareIceExpose = (1.0 - smoothstep(0.004, 0.045, max(0.0, furrowSnowM + edgeWarpM))) * smoothstep(0.50, 0.85, clearRaw) * unifiedSnowBlend;
+        }
+
+        float landSnowHide = smoothstep(0.015, 0.085, snowDepth);
+        float rutWeight = (1.0 - unifiedSnowBlend) * (1.0 - landSnowHide);
+        float disp = evaluateRutDisplacement(worldPos.xz, sandF) * rutWeight
+                   + evaluateSnowDisplacement(worldPos.xz, snowDepth, slopeSnow, aboveWater) * (1.0 - bareIceExpose)
+                   - bareIceExpose * 0.045;
         if (abs(disp) > 1.0e-4) {
             worldPos.y += disp;
             float eps = 0.25 + clamp(snowDepth * 0.20, 0.0, 0.30);
-            float dX0 = evaluateRutDisplacement(worldPos.xz + vec2(-eps, 0.0), sandF)
+            float dX0 = evaluateRutDisplacement(worldPos.xz + vec2(-eps, 0.0), sandF) * rutWeight
                       + evaluateSnowDisplacement(worldPos.xz + vec2(-eps, 0.0), snowDepth, slopeSnow, aboveWater);
-            float dX1 = evaluateRutDisplacement(worldPos.xz + vec2( eps, 0.0), sandF)
+            float dX1 = evaluateRutDisplacement(worldPos.xz + vec2( eps, 0.0), sandF) * rutWeight
                       + evaluateSnowDisplacement(worldPos.xz + vec2( eps, 0.0), snowDepth, slopeSnow, aboveWater);
-            float dZ0 = evaluateRutDisplacement(worldPos.xz + vec2(0.0, -eps), sandF)
+            float dZ0 = evaluateRutDisplacement(worldPos.xz + vec2(0.0, -eps), sandF) * rutWeight
                       + evaluateSnowDisplacement(worldPos.xz + vec2(0.0, -eps), snowDepth, slopeSnow, aboveWater);
-            float dZ1 = evaluateRutDisplacement(worldPos.xz + vec2(0.0,  eps), sandF)
+            float dZ1 = evaluateRutDisplacement(worldPos.xz + vec2(0.0,  eps), sandF) * rutWeight
                       + evaluateSnowDisplacement(worldPos.xz + vec2(0.0,  eps), snowDepth, slopeSnow, aboveWater);
             vec3 gradWorld = vec3((dX1 - dX0) / (2.0 * eps), 0.0, (dZ1 - dZ0) / (2.0 * eps));
             vec3 tangentGrad = gradWorld - worldNormal * dot(worldNormal, gradWorld);

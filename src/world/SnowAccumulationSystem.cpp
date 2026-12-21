@@ -76,6 +76,9 @@ void SnowAccumulationSystem::reset() noexcept {
     equilibrium_cap_m_ = 0.0f;
     wetness_ = 0.0f;
     bury_accum_m_ = 0.0f;
+    last_fresh_snow_m_ = 0.0f;
+    last_applied_snow_delta_m_ = 0.0f;
+    open_water_sync_accum_s_ = 0.0f;
     resetPlowState();
     diagnostics_ = SnowDiagnostics{};
     std::fill(cleared_.begin(), cleared_.end(), 0.0f);
@@ -215,6 +218,8 @@ void SnowAccumulationSystem::setUniformDepthForTest(float depthM, float wetness)
         ? std::clamp(sanitizeFinite(wetness, 0.0f), 0.0f, 1.0f)
         : 0.0f;
     bury_accum_m_ = 0.0f;
+    last_fresh_snow_m_ = 0.0f;
+    last_applied_snow_delta_m_ = 0.0f;
     resetPlowState();
     std::fill(cleared_.begin(), cleared_.end(), 0.0f);
     std::fill(compaction_.begin(), compaction_.end(), 0.0f);
@@ -299,6 +304,8 @@ void SnowAccumulationSystem::update(
     const SnowVehicleFootprint* vehicleFootprint
 ) noexcept {
     const float dt = std::clamp(sanitizeFinite(deltaSeconds, 0.0f), 0.0f, config_.max_delta_seconds);
+    last_fresh_snow_m_ = 0.0f;
+    last_applied_snow_delta_m_ = 0.0f;
     if (dt <= 0.0f) {
         return;
     }
@@ -313,34 +320,50 @@ void SnowAccumulationSystem::update(
 
     if (tempC < 0.0f && snowRate > 1.0e-4f) {
         // Below 0 C snow accumulates smoothly up toward the temperature + intensity equilibrium cap.
-        // If depth_m_ already exceeds accum_cap_m, simply stop accumulating without an instant drop.
+        // Only actual positive net snow depth growth (appliedDh > 0) buries tracks and furrows;
+        // when depth_m_ is flat at equilibrium_cap_m_ (dh == 0), carved furrows persist.
+        const float freshSnowM = config_.accumulate_rate_m_per_sec * snowRate * dt;
+        last_fresh_snow_m_ = freshSnowM;
         const float prevDepth = depth_m_;
         float dh = 0.0f;
         if (depth_m_ < equilibrium_cap_m_) {
-            dh = std::min(config_.accumulate_rate_m_per_sec * snowRate * dt, equilibrium_cap_m_ - depth_m_);
+            dh = std::min(freshSnowM, equilibrium_cap_m_ - depth_m_);
             depth_m_ = std::min(config_.max_depth_m, depth_m_ + dh);
         }
+        const float appliedDh = std::max(0.0f, depth_m_ - prevDepth);
+        last_applied_snow_delta_m_ = appliedDh;
 
-        // Sheltered vehicle footprint shadow: cells under the chassis/roof accumulate minimal new snow
-        // using a tiny footprint AABB scan (updating cleared_ so driving away reveals the shallower patch).
+        // Sheltered vehicle footprint shadow: use a smooth rounded-squircle (p=4) metric within
+        // 0.98 x 0.96 of half-extents so empty rectangular corners round naturally while all 4
+        // parked wheel/track contact patches remain sheltered beneath the vehicle fenders/sills.
         int fpMinX = 0;
         int fpMaxX = -1;
         int fpMinZ = 0;
         int fpMaxZ = -1;
-        if (dh > 1.0e-6f && depth_m_ > 1.0e-5f && vehicleFootprint != nullptr && vehicleFootprint->valid) {
+        if (appliedDh > 1.0e-6f && depth_m_ > 1.0e-5f && vehicleFootprint != nullptr && vehicleFootprint->valid) {
             const float rx = vehicleFootprint->right_xz[0];
             const float rz = vehicleFootprint->right_xz[1];
             const float fx = vehicleFootprint->forward_xz[0];
             const float fz = vehicleFootprint->forward_xz[1];
             const float hw = std::max(0.25f, vehicleFootprint->half_width_m);
             const float hl = std::max(0.50f, vehicleFootprint->half_length_m);
-            const float extX = hw * std::abs(rx) + hl * std::abs(fx) + 0.35f;
-            const float extZ = hw * std::abs(rz) + hl * std::abs(fz) + 0.35f;
+            const float effHalfW = hw * 1.02f;
+            const float effHalfL = hl * 0.96f;
+            const float extX = effHalfW * std::abs(rx) + effHalfL * std::abs(fx) + 0.35f;
+            const float extZ = effHalfW * std::abs(rz) + effHalfL * std::abs(fz) + 0.35f;
             const float cellSize = config_.world_size_x / static_cast<float>(res);
             fpMinX = std::max(0, static_cast<int>(std::floor((vehicleFootprint->center_xz[0] - extX - config_.world_min_x) / cellSize)));
             fpMaxX = std::min(res - 1, static_cast<int>(std::ceil((vehicleFootprint->center_xz[0] + extX - config_.world_min_x) / cellSize)));
             fpMinZ = std::max(0, static_cast<int>(std::floor((vehicleFootprint->center_xz[1] - extZ - config_.world_min_z) / cellSize)));
             fpMaxZ = std::min(res - 1, static_cast<int>(std::ceil((vehicleFootprint->center_xz[1] + extZ - config_.world_min_z) / cellSize)));
+
+            auto cellHashNoise = [](int ix, int iz) noexcept -> float {
+                std::uint32_t h = static_cast<std::uint32_t>(ix) * 374761393u +
+                                  static_cast<std::uint32_t>(iz) * 668265263u;
+                h = (h ^ (h >> 13u)) * 1274126177u;
+                h = h ^ (h >> 16u);
+                return static_cast<float>(h & 0xFFFFu) / 65535.0f;
+            };
 
             for (int gz = fpMinZ; gz <= fpMaxZ; ++gz) {
                 const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
@@ -350,9 +373,11 @@ void SnowAccumulationSystem::update(
                     const float dx = cellX - vehicleFootprint->center_xz[0];
                     const float u = std::abs(dx * rx + dz * rz);
                     const float v = std::abs(dx * fx + dz * fz);
-                    const float maskW = 1.0f - smoothstepf(hw - 0.14f, hw + 0.16f, u);
-                    const float maskL = 1.0f - smoothstepf(hl - 0.14f, hl + 0.16f, v);
-                    const float shelter = maskW * maskL;
+                    const float nu = u / effHalfW;
+                    const float nv = v / effHalfL;
+                    const float squircleDist = std::sqrt(std::sqrt(nu * nu * nu * nu + nv * nv * nv * nv));
+                    const float driftNoise = (cellHashNoise(gx, gz) - 0.5f) * 0.10f * smoothstepf(0.72f, 1.05f, squircleDist);
+                    const float shelter = 1.0f - smoothstepf(0.70f, 1.14f, squircleDist + driftNoise);
                     if (shelter <= 0.01f) {
                         continue;
                     }
@@ -360,9 +385,9 @@ void SnowAccumulationSystem::update(
                         static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
                         static_cast<std::size_t>(gx);
                     const float prevLocal = prevDepth * (1.0f - cleared_[idx]);
-                    const float localDh = dh * (1.0f - shelter * 0.94f);
+                    const float localDh = appliedDh * (1.0f - shelter * 0.84f);
                     const float nextLocal = prevLocal + localDh;
-                    const float nextCleared = std::clamp(1.0f - (nextLocal / depth_m_), 0.0f, 0.96f);
+                    const float nextCleared = std::clamp(1.0f - (nextLocal / depth_m_), 0.0f, 0.90f);
                     if (std::abs(nextCleared - cleared_[idx]) > 1.0e-4f ||
                         std::abs(shelter - shelter_[idx]) > 1.0e-4f) {
                         cleared_[idx] = nextCleared;
@@ -375,118 +400,129 @@ void SnowAccumulationSystem::update(
             }
         }
 
-        // Fresh snowfall gradually buries only active rutted/mounded bounding box outside the sheltered footprint (batched on ~4 mm threshold)
-        if (dh > 1.0e-6f && depth_m_ > 1.0e-4f && active_max_x_ >= active_min_x_) {
-            bury_accum_m_ += dh;
-            if (bury_accum_m_ >= 0.004f) {
-                const float buryAccum = bury_accum_m_;
-                const float buryFraction = std::clamp(buryAccum / std::max(depth_m_, 0.04f), 0.0f, 0.35f);
-                // Fine tread marks / compaction are buried rapidly by ~4.5 cm of absolute fresh snowfall,
-                // while macro cleared depressions fill in more gradually and soften at their edges.
-                const float treadBuryStep = buryAccum / 0.045f;
-                const float smoothBlend = std::clamp(buryAccum / 0.030f, 0.0f, 0.28f);
-                bury_accum_m_ = 0.0f;
+        // Smooth per-frame burial strictly proportional to actual snow height increase (appliedDh > 0),
+        // levelling out both wheel ruts and refrozen lagoon furrows over ~15-20 cm of real depth growth.
+        if (appliedDh > 1.0e-6f && depth_m_ > 1.0e-4f && active_max_x_ >= active_min_x_) {
+            const float cellSize = config_.world_size_x / static_cast<float>(res);
+            const float treadBuryStep = appliedDh / 0.045f;
+            const float clearExpDecay = std::exp(-appliedDh / 0.065f);
+            const float clearFloorDrop = appliedDh * 0.65f;
+            const float bermExpDecay = std::exp(-appliedDh / 0.075f);
+            const float bermFloorDrop = appliedDh * 0.50f;
+            const float smoothBlend = std::clamp(appliedDh / 0.030f, 0.0f, 0.25f);
 
-                const auto isSheltered = [&](int gx, int gz, std::size_t idx) noexcept -> bool {
-                    return gx >= fpMinX && gx <= fpMaxX && gz >= fpMinZ && gz <= fpMaxZ && shelter_[idx] > 0.20f;
-                };
+            const auto isSheltered = [&](int gx, int gz, std::size_t idx) noexcept -> bool {
+                return gx >= fpMinX && gx <= fpMaxX && gz >= fpMinZ && gz <= fpMaxZ && shelter_[idx] > 0.15f;
+            };
 
-                for (int gz = active_min_z_; gz <= active_max_z_; ++gz) {
-                    for (int gx = active_min_x_; gx <= active_max_x_; ++gx) {
-                        const std::size_t idx =
-                            static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
-                            static_cast<std::size_t>(gx);
-                        if (isSheltered(gx, gz, idx)) {
-                            continue;
-                        }
-                        if (cleared_[idx] > 0.0f || compaction_[idx] > 0.0f || berm_[idx] > 0.0f || shelter_[idx] > 0.0f) {
-                            cleared_[idx] = std::max(0.0f, cleared_[idx] * (1.0f - buryFraction));
-                            compaction_[idx] = std::max(0.0f, compaction_[idx] - treadBuryStep);
-                            berm_[idx] = std::max(0.0f, berm_[idx] * (1.0f - buryFraction * 0.70f));
-                            shelter_[idx] = std::max(0.0f, shelter_[idx] * (1.0f - buryFraction * 0.85f));
-                            updateCellBytes(idx);
-                            markDirtyCell(gx, gz);
-                        }
+            for (int gz = active_min_z_; gz <= active_max_z_; ++gz) {
+                const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+                for (int gx = active_min_x_; gx <= active_max_x_; ++gx) {
+                    const std::size_t idx =
+                        static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                        static_cast<std::size_t>(gx);
+                    if (isSheltered(gx, gz, idx)) {
+                        continue;
+                    }
+                    const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+                    bool cellOnIce = false;
+                    if (isOpenWaterCell(cellX, cellZ, ice_system_, cellOnIce)) {
+                        continue;
+                    }
+                    if (cleared_[idx] > 0.0f || compaction_[idx] > 0.0f || berm_[idx] > 0.0f || shelter_[idx] > 0.0f) {
+                        cleared_[idx] = std::max(0.0f, cleared_[idx] * clearExpDecay - clearFloorDrop);
+                        compaction_[idx] = std::max(0.0f, compaction_[idx] - treadBuryStep);
+                        berm_[idx] = std::max(0.0f, berm_[idx] * bermExpDecay - bermFloorDrop);
+                        shelter_[idx] = std::max(0.0f, shelter_[idx] * clearExpDecay);
+                        updateCellBytes(idx);
+                        markDirtyCell(gx, gz);
                     }
                 }
+            }
 
-                // Soften sharp furrow walls and berm edges as fresh powder settles across the active region.
-                if (smoothBlend > 1.0e-4f) {
-                    const int sMinX = std::max(1, active_min_x_);
-                    const int sMaxX = std::min(res - 2, active_max_x_);
-                    const int sMinZ = std::max(1, active_min_z_);
-                    const int sMaxZ = std::min(res - 2, active_max_z_);
-                    if (sMaxX >= sMinX && sMaxZ >= sMinZ) {
-                        const std::size_t rw = static_cast<std::size_t>(sMaxX - sMinX + 1);
-                        const std::size_t rh = static_cast<std::size_t>(sMaxZ - sMinZ + 1);
-                        const std::size_t resU = static_cast<std::size_t>(res);
-                        berm_relax_scratch_.resize(rw * rh);
+            // Soften sharp furrow walls and berm edges as fresh powder settles across the active region.
+            if (smoothBlend > 1.0e-5f) {
+                const int sMinX = std::max(1, active_min_x_);
+                const int sMaxX = std::min(res - 2, active_max_x_);
+                const int sMinZ = std::max(1, active_min_z_);
+                const int sMaxZ = std::min(res - 2, active_max_z_);
+                if (sMaxX >= sMinX && sMaxZ >= sMinZ) {
+                    const std::size_t rw = static_cast<std::size_t>(sMaxX - sMinX + 1);
+                    const std::size_t rh = static_cast<std::size_t>(sMaxZ - sMinZ + 1);
+                    const std::size_t resU = static_cast<std::size_t>(res);
+                    berm_relax_scratch_.resize(rw * rh);
 
-                        for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
-                            const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
-                            for (int gx = sMinX; gx <= sMaxX; ++gx) {
-                                const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
-                                const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
-                                const float c = cleared_[idx];
-                                if (isSheltered(gx, gz, idx)) {
-                                    berm_relax_scratch_[lz * rw + lx] = c;
-                                    continue;
-                                }
-                                const float avgC = 0.25f * (
-                                    cleared_[idx - 1u] + cleared_[idx + 1u] +
-                                    cleared_[idx - resU] + cleared_[idx + resU]);
-                                float nextC = c + (avgC - c) * smoothBlend;
-                                if (nextC < 0.0015f) {
-                                    nextC = 0.0f;
-                                }
-                                berm_relax_scratch_[lz * rw + lx] = nextC;
+                    for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
+                        const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
+                        const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+                        for (int gx = sMinX; gx <= sMaxX; ++gx) {
+                            const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
+                            const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
+                            const float c = cleared_[idx];
+                            if (isSheltered(gx, gz, idx)) {
+                                berm_relax_scratch_[lz * rw + lx] = c;
+                                continue;
+                            }
+                            const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+                            bool cellOnIce = false;
+                            if (isOpenWaterCell(cellX, cellZ, ice_system_, cellOnIce)) {
+                                berm_relax_scratch_[lz * rw + lx] = c;
+                                continue;
+                            }
+                            const float avgC = 0.25f * (
+                                cleared_[idx - 1u] + cleared_[idx + 1u] +
+                                cleared_[idx - resU] + cleared_[idx + resU]);
+                            float nextC = c + (avgC - c) * smoothBlend;
+                            if (nextC < 0.0015f) {
+                                nextC = 0.0f;
+                            }
+                            berm_relax_scratch_[lz * rw + lx] = nextC;
+                        }
+                    }
+                    for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
+                        const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
+                        for (int gx = sMinX; gx <= sMaxX; ++gx) {
+                            const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
+                            const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
+                            const float nextC = berm_relax_scratch_[lz * rw + lx];
+                            if (std::abs(nextC - cleared_[idx]) > 1.0e-5f) {
+                                cleared_[idx] = nextC;
+                                updateCellBytes(idx);
+                                markDirtyCell(gx, gz);
                             }
                         }
-                        for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
-                            const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
-                            for (int gx = sMinX; gx <= sMaxX; ++gx) {
-                                const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
-                                const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
-                                const float nextC = berm_relax_scratch_[lz * rw + lx];
-                                if (std::abs(nextC - cleared_[idx]) > 1.0e-4f) {
-                                    cleared_[idx] = nextC;
-                                    updateCellBytes(idx);
-                                    markDirtyCell(gx, gz);
-                                }
-                            }
-                        }
+                    }
 
-                        for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
-                            const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
-                            for (int gx = sMinX; gx <= sMaxX; ++gx) {
-                                const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
-                                const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
-                                const float b = berm_[idx];
-                                if (isSheltered(gx, gz, idx)) {
-                                    berm_relax_scratch_[lz * rw + lx] = b;
-                                    continue;
-                                }
-                                const float avgB = 0.25f * (
-                                    berm_[idx - 1u] + berm_[idx + 1u] +
-                                    berm_[idx - resU] + berm_[idx + resU]);
-                                float nextB = b + (avgB - b) * smoothBlend;
-                                if (nextB < 0.0015f) {
-                                    nextB = 0.0f;
-                                }
-                                berm_relax_scratch_[lz * rw + lx] = nextB;
+                    for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
+                        const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
+                        for (int gx = sMinX; gx <= sMaxX; ++gx) {
+                            const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
+                            const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
+                            const float b = berm_[idx];
+                            if (isSheltered(gx, gz, idx)) {
+                                berm_relax_scratch_[lz * rw + lx] = b;
+                                continue;
                             }
+                            const float avgB = 0.25f * (
+                                berm_[idx - 1u] + berm_[idx + 1u] +
+                                berm_[idx - resU] + berm_[idx + resU]);
+                            float nextB = b + (avgB - b) * smoothBlend;
+                            if (nextB < 0.0015f) {
+                                nextB = 0.0f;
+                            }
+                            berm_relax_scratch_[lz * rw + lx] = nextB;
                         }
-                        for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
-                            const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
-                            for (int gx = sMinX; gx <= sMaxX; ++gx) {
-                                const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
-                                const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
-                                const float nextB = berm_relax_scratch_[lz * rw + lx];
-                                if (std::abs(nextB - berm_[idx]) > 1.0e-4f) {
-                                    berm_[idx] = nextB;
-                                    updateCellBytes(idx);
-                                    markDirtyCell(gx, gz);
-                                }
+                    }
+                    for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
+                        const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
+                        for (int gx = sMinX; gx <= sMaxX; ++gx) {
+                            const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
+                            const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
+                            const float nextB = berm_relax_scratch_[lz * rw + lx];
+                            if (std::abs(nextB - berm_[idx]) > 1.0e-5f) {
+                                berm_[idx] = nextB;
+                                updateCellBytes(idx);
+                                markDirtyCell(gx, gz);
                             }
                         }
                     }
@@ -565,6 +601,44 @@ void SnowAccumulationSystem::update(
             active_min_z_ = 0;
             active_max_x_ = -1;
             active_max_z_ = -1;
+        }
+    }
+
+    // Permanently melt/clear snow on fractured open-water lagoon cells while the lagoon is frozen
+    // so refreezing with snow=0.0 leaves a bare-ice furrow instead of popping snow back up.
+    if (depth_m_ > 0.004f && ice_system_ != nullptr &&
+        ice_system_->diagnostics().max_thickness_m > 0.004f &&
+        terrain_ != nullptr && terrain_->config.lagoon.enabled) {
+        open_water_sync_accum_s_ += dt;
+        if (open_water_sync_accum_s_ >= 0.025f) {
+            open_water_sync_accum_s_ = 0.0f;
+            const auto& lag = terrain_->config.lagoon;
+            const float cellSize = config_.world_size_x / static_cast<float>(res);
+            const int minX = std::max(0, static_cast<int>(std::floor((lag.world_min_x - config_.world_min_x) / cellSize)));
+            const int maxX = std::min(res - 1, static_cast<int>(std::ceil((lag.world_min_x + lag.world_size_x - config_.world_min_x) / cellSize)));
+            const int minZ = std::max(0, static_cast<int>(std::floor((lag.world_min_z - config_.world_min_z) / cellSize)));
+            const int maxZ = std::min(res - 1, static_cast<int>(std::ceil((lag.world_min_z + lag.world_size_z - config_.world_min_z) / cellSize)));
+            for (int gz = minZ; gz <= maxZ; ++gz) {
+                const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+                for (int gx = minX; gx <= maxX; ++gx) {
+                    const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+                    bool onIce = false;
+                    if (isOpenWaterCell(cellX, cellZ, ice_system_, onIce)) {
+                        const std::size_t idx =
+                            static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                            static_cast<std::size_t>(gx);
+                        if (cleared_[idx] < 0.995f || compaction_[idx] > 0.001f || berm_[idx] > 0.001f) {
+                            cleared_[idx] = 1.0f;
+                            compaction_[idx] = 0.0f;
+                            berm_[idx] = 0.0f;
+                            shelter_[idx] = 0.0f;
+                            updateCellBytes(idx);
+                            markActiveCell(gx, gz);
+                            markDirtyCell(gx, gz);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -666,6 +740,55 @@ SnowSample SnowAccumulationSystem::sampleAt(
 
     out.effective_depth_m = depth_m_ * (1.0f - out.cleared_factor) + out.berm_height_m;
     return out;
+}
+
+void SnowAccumulationSystem::clearSnowDisc(
+    float worldX,
+    float worldZ,
+    float radiusM
+) noexcept {
+    if (depth_m_ <= 0.004f || !std::isfinite(worldX) || !std::isfinite(worldZ) ||
+        !std::isfinite(radiusM) || radiusM <= 0.01f) {
+        return;
+    }
+    const int res = static_cast<int>(config_.resolution);
+    const float cellSize = config_.world_size_x / static_cast<float>(res);
+    const float outerR = radiusM + cellSize * 0.5f;
+    const int minX = std::max(0, static_cast<int>(std::floor((worldX - outerR - config_.world_min_x) / cellSize)));
+    const int maxX = std::min(res - 1, static_cast<int>(std::ceil((worldX + outerR - config_.world_min_x) / cellSize)));
+    const int minZ = std::max(0, static_cast<int>(std::floor((worldZ - outerR - config_.world_min_z) / cellSize)));
+    const int maxZ = std::min(res - 1, static_cast<int>(std::ceil((worldZ + outerR - config_.world_min_z) / cellSize)));
+    for (int gz = minZ; gz <= maxZ; ++gz) {
+        const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+        const float dz = cellZ - worldZ;
+        for (int gx = minX; gx <= maxX; ++gx) {
+            const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+            const float dx = cellX - worldX;
+            const float dist = std::hypot(dx, dz);
+            if (dist > outerR) {
+                continue;
+            }
+            const float clearW = 1.0f - smoothstepf(radiusM * 0.72f, outerR, dist);
+            const std::size_t idx =
+                static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                static_cast<std::size_t>(gx);
+            bool changed = false;
+            if (clearW > cleared_[idx] + 0.002f) {
+                cleared_[idx] = clearW;
+                changed = true;
+            }
+            if (clearW > 0.5f && (compaction_[idx] > 0.001f || berm_[idx] > 0.001f)) {
+                compaction_[idx] *= (1.0f - clearW);
+                berm_[idx] *= (1.0f - clearW);
+                changed = true;
+            }
+            if (changed) {
+                updateCellBytes(idx);
+                markActiveCell(gx, gz);
+                markDirtyCell(gx, gz);
+            }
+        }
+    }
 }
 
 void SnowAccumulationSystem::carveWheelRut(
@@ -1483,6 +1606,14 @@ float SnowAccumulationSystem::bumperPileCubicMeters() const noexcept {
 
 float SnowAccumulationSystem::wetness() const noexcept {
     return wetness_;
+}
+
+float SnowAccumulationSystem::lastStepFreshSnowMeters() const noexcept {
+    return last_fresh_snow_m_;
+}
+
+float SnowAccumulationSystem::lastStepAppliedSnowDeltaMeters() const noexcept {
+    return last_applied_snow_delta_m_;
 }
 
 const std::vector<std::uint8_t>& SnowAccumulationSystem::gpuBytes() const noexcept {

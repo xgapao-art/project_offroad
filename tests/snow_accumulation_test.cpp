@@ -787,24 +787,31 @@ int main() {
         assert(buried.compacted_ratio < 0.05f); // Fine tread marks buried after ~4.5 cm fresh snow
         assert(buried.cleared_factor > 0.10f && buried.cleared_factor < freshRut.cleared_factor); // Shallower smooth furrow remains
 
-        // Shelter keeps tracks directly under a parked vehicle from being buried
+        // Shelter keeps tracks directly under a parked vehicle AND at all 4 parked wheel contact patches from being buried
         SnowAccumulationSystem sheltered;
         sheltered.configure(&(*terrain), nullptr);
         sheltered.setUniformDepthForTest(0.18f, 0.05f);
-        sheltered.carveWheelRut(dryX, dryZ, 0.389f, 0.28f, 520.0f);
-        sheltered.carveWheelRut(dryX, dryZ + 6.0f, 0.389f, 0.28f, 520.0f);
+        sheltered.carveWheelRutSegment(dryX - 0.76f, dryZ - 1.45f, dryX - 0.76f, dryZ - 0.90f, 0.389f, 0.28f, 520.0f);
+        sheltered.carveWheelRutSegment(dryX + 0.76f, dryZ + 0.90f, dryX + 0.76f, dryZ + 1.45f, 0.389f, 0.28f, 520.0f);
+        sheltered.carveWheelRutSegment(dryX, dryZ + 5.70f, dryX, dryZ + 6.30f, 0.389f, 0.28f, 520.0f);
+        const auto beforeFL = sheltered.sampleAt(dryX - 0.76f, dryZ - 1.18f);
+        const auto beforeRR = sheltered.sampleAt(dryX + 0.76f, dryZ + 1.18f);
         SnowVehicleFootprint fp{};
         fp.valid = true;
         fp.center_xz = {dryX, dryZ};
         fp.forward_xz = {0.0f, -1.0f};
         fp.right_xz = {1.0f, 0.0f};
-        fp.half_width_m = 0.95f;
-        fp.half_length_m = 2.0f;
+        fp.half_width_m = 0.935f;
+        fp.half_length_m = 2.020f;
         const float shStart = sheltered.depthMeters();
         while (sheltered.depthMeters() < shStart + 0.055f) {
             sheltered.update(-8.0f, 1.0f, 0.0f, 0.05f, &fp);
         }
-        assert(sheltered.sampleAt(dryX, dryZ).compacted_ratio > 0.50f);
+        const auto afterFL = sheltered.sampleAt(dryX - 0.76f, dryZ - 1.18f);
+        const auto afterRR = sheltered.sampleAt(dryX + 0.76f, dryZ + 1.18f);
+        assert(afterFL.compacted_ratio > beforeFL.compacted_ratio * 0.70f);
+        assert(afterRR.compacted_ratio > beforeRR.compacted_ratio * 0.70f);
+        assert(afterFL.effective_depth_m - beforeFL.effective_depth_m < 0.03f);
         assert(sheltered.sampleAt(dryX, dryZ + 6.0f).compacted_ratio < 0.05f);
     }
 
@@ -870,6 +877,88 @@ int main() {
         assert(tel.force_budget.belly_drag_n > 2000.0f);
         assert(tel.force_budget.plow_drag_n > 2000.0f);
         assert(underEnd >= underAfterSettle - 0.05f); // No continuous wheelspin erosion while stalled
+    }
+
+    // 19. Broken ice channel clears snow permanently; refreezing with snow=0.0 leaves a bare-ice furrow
+    {
+        LagoonIceSystem ice;
+        ice.configure(lagoon, &(*terrain));
+        ice.setUniformThickness(0.14f);
+
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), &ice);
+        snow.setUniformDepthForTest(0.55f, 0.0f);
+
+        // Before fracture, frozen lagoon has full snow depth
+        const auto beforeBreak = snow.sampleAt(waterX, waterZ);
+        assert(!beforeBreak.on_open_water && beforeBreak.on_ice && beforeBreak.effective_depth_m > 0.50f);
+
+        // Break ice into an open-water channel and let SnowAccumulationSystem sync
+        const bool fractured = ice.fractureDisc(waterX, waterZ, 1.4f, 0.0f, -1.0f, 3.0f, 1900.0f);
+        assert(fractured);
+        snow.clearSnowDisc(waterX, waterZ, 1.4f);
+        snow.update(-12.0f, 0.0f, 0.0f, 0.10f);
+        snow.update(-12.0f, 0.0f, 0.0f, 0.10f);
+
+        // Refreeze broken wake completely with snow = 0.0
+        for (int i = 0; i < 400; ++i) {
+            ice.update(-15.0f, 0.10f);
+            snow.update(-15.0f, 0.0f, 0.0f, 0.10f);
+        }
+        const auto refrozenIce = ice.sampleAt(waterX, waterZ);
+        assert(refrozenIce.intact_mask > 0.70f);
+        const auto afterRefreeze = snow.sampleAt(waterX, waterZ);
+        assert(!afterRefreeze.on_open_water && afterRefreeze.on_ice);
+        assert(afterRefreeze.effective_depth_m < 0.02f); // Snow does NOT pop back up without new snowfall
+        assert(afterRefreeze.cleared_factor > 0.95f);
+
+        // Sustained fresh snowfall (~22 cm) fills in the refrozen furrow cleanly toward surrounding level snow
+        for (int i = 0; i < 380; ++i) { // ~19s at 0.012 m/s -> ~22.8 cm fresh snow
+            snow.update(-15.0f, 1.0f, 0.0f, 0.05f);
+        }
+        const auto afterResnow = snow.sampleAt(waterX, waterZ);
+        const auto surrounding = snow.sampleAt(dryX, dryZ);
+        assert(afterResnow.cleared_factor < 0.02f);
+        assert(afterResnow.compacted_ratio == 0.0f);
+        assert(std::abs(afterResnow.effective_depth_m - surrounding.effective_depth_m) < 0.02f);
+    }
+
+    // 20. Flat equilibrium-cap snowfall (dh == 0) preserves carved furrows; real depth growth (dh > 0) buries them
+    {
+        SnowAccumulationSystem snow;
+        snow.configure(&(*terrain), nullptr);
+        const float capAtMinus5 = SnowAccumulationSystem::computeSnowEquilibriumCapMeters(-5.0f, 1.0f);
+        snow.setUniformDepthForTest(capAtMinus5, 0.05f);
+        snow.pushSnowBumper(dryX, dryZ, 0.0f, -1.0f, 0.90f, 0.30f, 1.5f, false, 0.10f);
+        for (int s = 0; s < 10; ++s) {
+            snow.carveWheelRut(dryX, dryZ + static_cast<float>(s) * 0.16f, 0.389f, 0.28f, 520.0f);
+        }
+        const auto beforeCapHold = snow.sampleAt(dryX, dryZ + 0.64f);
+        const auto beforeBerm = snow.sampleAt(dryX + 1.25f, dryZ - 0.20f);
+        assert(beforeCapHold.cleared_factor > 0.55f && beforeCapHold.compacted_ratio > 0.60f);
+        assert(beforeBerm.berm_height_m > 0.01f);
+
+        // Even with snow == 1.0, while depth_m_ stays capped at equilibrium_cap_m_ (dh == 0), furrows stay intact
+        for (int i = 0; i < 360; ++i) {
+            snow.update(-5.0f, 1.0f, 0.0f, 0.05f);
+            assert(snow.lastStepAppliedSnowDeltaMeters() == 0.0f);
+        }
+        const auto afterCapHold = snow.sampleAt(dryX, dryZ + 0.64f);
+        const auto afterBerm = snow.sampleAt(dryX + 1.25f, dryZ - 0.20f);
+        assert(std::abs(afterCapHold.cleared_factor - beforeCapHold.cleared_factor) < 1.0e-4f);
+        assert(std::abs(afterCapHold.compacted_ratio - beforeCapHold.compacted_ratio) < 1.0e-4f);
+        assert(std::abs(afterBerm.berm_height_m - beforeBerm.berm_height_m) < 1.0e-4f);
+
+        // Cooling to -20 C lifts equilibrium cap so depth genuinely grows (+22 cm of real dh > 0) and buries tracks cleanly
+        const float preGrowthDepth = snow.depthMeters();
+        for (int i = 0; i < 380; ++i) {
+            snow.update(-20.0f, 1.0f, 0.0f, 0.05f);
+        }
+        assert(snow.depthMeters() > preGrowthDepth + 0.20f);
+        const auto afterGrowthBury = snow.sampleAt(dryX, dryZ + 0.64f);
+        assert(afterGrowthBury.cleared_factor < 0.02f);
+        assert(afterGrowthBury.compacted_ratio == 0.0f);
+        assert(afterGrowthBury.berm_height_m < 0.01f);
     }
 
     std::cout << "SnowAccumulationSystem tests passed.\n";

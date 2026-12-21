@@ -44,6 +44,7 @@ layout(set = 0, binding = 8) uniform sampler3D vehicleWetnessSampler;
 layout(set = 0, binding = 9) uniform sampler2D snowMaskMap;
 layout(set = 0, binding = 10) uniform sampler2D trackProfileMask;
 layout(set = 0, binding = 11) uniform sampler2DArray treadHeightMaps;
+layout(set = 0, binding = 12) uniform sampler2D iceStateMap;
 layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
 layout(set = 1, binding = 1) uniform sampler2D metallicRoughnessMap;
 layout(set = 1, binding = 2) uniform sampler2D normalMap;
@@ -721,17 +722,37 @@ void main() {
         // instead of exposing bare dark brown dirt/soil.
         float slopeCover = smoothstep(0.42, 0.72, inBaseNormalY);
         float effDepth = snowDepth * (1.0 - cleared) + bermNorm * 0.90;
+        float frozenSubstrateMask = 0.0;
         if (snowDepth > 0.001) {
             float inLagoon = 0.0;
-            if (scene.lagoonBounds.z > scene.lagoonBounds.x && scene.lagoonBounds.w > scene.lagoonBounds.y) {
+            float frozenSupport = 0.0;
+            vec2 lagoonSpan = scene.lagoonBounds.zw - scene.lagoonBounds.xy;
+            if (lagoonSpan.x > 0.01 && lagoonSpan.y > 0.01) {
                 float inLagoonX = smoothstep(scene.lagoonBounds.x, scene.lagoonBounds.x + 1.0, inWorldPos.x)
                                 * (1.0 - smoothstep(scene.lagoonBounds.z - 1.0, scene.lagoonBounds.z, inWorldPos.x));
                 float inLagoonZ = smoothstep(scene.lagoonBounds.y, scene.lagoonBounds.y + 1.0, inWorldPos.z)
                                 * (1.0 - smoothstep(scene.lagoonBounds.w - 1.0, scene.lagoonBounds.w, inWorldPos.z));
                 inLagoon = inLagoonX * inLagoonZ;
+                if (inLagoon > 0.001 && scene.snowParams.w > -50.0) {
+                    vec2 iceUV = clamp((inWorldPos.xz - scene.lagoonBounds.xy) / lagoonSpan, 0.0, 1.0);
+                    vec2 iceC = texture(iceStateMap, iceUV).rg;
+                    frozenSupport = smoothstep(0.003, 0.032, iceC.r * 0.90) * smoothstep(0.28, 0.75, iceC.g) * inLagoon;
+                }
             }
-            float underWater = 1.0 - smoothstep(scene.snowParams.w - 0.06, scene.snowParams.w + 0.04, inWorldPos.y);
-            aboveWater = 1.0 - inLagoon * underWater;
+            if (inLagoon > 0.001 && scene.snowParams.w > -50.0) {
+                // Smooth channel edge breakup without abrupt 0.10/0.98 threshold cliffs
+                float clearWallEdgeW = smoothstep(0.05, 0.28, cleared)
+                                     * (1.0 - smoothstep(0.78, 0.98, cleared))
+                                     * smoothstep(0.015, 0.08, snowDepth);
+                float edgeNoise = (noise3D(vec3(inWorldPos.xz * 2.4, 1.7)) - 0.5) * 0.20
+                                + (noise3D(vec3(inWorldPos.xz * 7.2, 4.1)) - 0.5) * 0.10;
+                float effClearedWall = clamp(cleared + edgeNoise * clearWallEdgeW * inLagoon, 0.0, 1.0);
+                effDepth = max(0.0, snowDepth * (1.0 - effClearedWall) + bermNorm * 0.90);
+            }
+            float unifiedSnowBlend = smoothstep(0.025, 0.065, snowDepth) * frozenSupport;
+            float underWater = 1.0 - smoothstep(scene.snowParams.w - 0.08, scene.snowParams.w + 0.04, inWorldPos.y);
+            aboveWater = mix(1.0 - inLagoon * underWater, 1.0, unifiedSnowBlend);
+            frozenSubstrateMask = unifiedSnowBlend;
         }
         float snowGroundSuppress = (snowDepth > 0.001)
             ? (smoothstep(0.014, 0.055, effDepth) * slopeCover * aboveWater)
@@ -751,6 +772,14 @@ void main() {
             terrainTrackSmearData,
             terrainMudSlipGloss
         );
+
+        // Over frozen lagoon surfaces, replace bare soil/gravel/mud substrate with cold blue-grey ice
+        // so thinning snow during re-snowing never exposes brown mud confetti speckles.
+        if (frozenSubstrateMask > 0.001) {
+            baseAlbedo = mix(baseAlbedo, vec3(0.16, 0.28, 0.37), frozenSubstrateMask);
+            shadingNormal = normalize(mix(shadingNormal, geomNormal, frozenSubstrateMask));
+            terrainMudSlipGloss *= (1.0 - frozenSubstrateMask);
+        }
 
         if (snowDepth > 0.001) {
             float patchNoise = noise3D(vec3(inWorldPos.xz * 2.1, 0.0)) * 0.65
@@ -898,7 +927,8 @@ void main() {
                     snowCol += vec3(0.28, 0.31, 0.35) * sparkle * snowSparkleFade * (1.0 - snowWet * 0.80) * (1.0 - crispTrack * 0.55);
                 }
                 // Darken exposed ground slightly right along rut walls where moisture/snow mix meets soil
-                float dampRim = smoothstep(0.15, 0.65, cleared) * (1.0 - terrainSnowMask) * aboveWater;
+                // (suppressed over frozen lagoon ice where no brown soil exists).
+                float dampRim = smoothstep(0.15, 0.65, cleared) * (1.0 - terrainSnowMask) * aboveWater * (1.0 - frozenSubstrateMask);
                 baseAlbedo *= (1.0 - 0.22 * dampRim);
                 // Suppress pebble/cavity color bleed completely once snow cover approaches full blanket
                 baseAlbedo = mix(baseAlbedo, snowCol, terrainSnowMask);

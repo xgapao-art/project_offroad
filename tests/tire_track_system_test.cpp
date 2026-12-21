@@ -394,6 +394,32 @@ void testSlipDegradationAndOverwrite() {
     }
 }
 
+void testSnowfallDecayAndZeroSnowNoOp() {
+    offroad::world::TireTrackSystem sys;
+    for (int step = 0; step <= 20; ++step) {
+        auto s = makeCarSamples(0.0f, -0.15f * static_cast<float>(step), 0.0f, true, 4.0f, 0.25f, 0.0f);
+        for (auto& w : s) {
+            w.sand_factor = 0.8f;
+            w.wheel_sinkage_m = 0.08f;
+        }
+        sys.update(s);
+    }
+    const float initialDepth = sys.sampleRutDepth(-0.78f, -1.75f);
+    check(initialDepth > 0.05f, "rut depth carved before snowfall");
+
+    // Zero snowfall must leave ruts completely intact
+    sys.applySnowfallDecay(0.0f);
+    check(std::abs(sys.sampleRutDepth(-0.78f, -1.75f) - initialDepth) < 1.0e-5f,
+          "zero snowfall preserves existing rut depth");
+
+    // Sustained ~18 cm fresh snowfall buries old ruts down to 0
+    for (int i = 0; i < 36; ++i) {
+        sys.applySnowfallDecay(0.005f);
+    }
+    check(sys.sampleRutDepth(-0.78f, -1.75f) == 0.0f,
+          "sustained ~18 cm fresh snowfall buries CPU rut depth to 0");
+}
+
 } // namespace
 
 int main() {
@@ -407,6 +433,7 @@ int main() {
     testDeterminism();
     testPhysicsWorldIntegration();
     testSlipDegradationAndOverwrite();
+    testSnowfallDecayAndZeroSnowNoOp();
 
     if (gFailures == 0) {
         std::cout << "ALL TIRE TRACK TESTS PASSED\n";

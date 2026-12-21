@@ -5,6 +5,7 @@ layout(location = 1) in float inTerrainY;
 layout(location = 2) in vec2 inWaveUV;
 layout(location = 3) in float inWaveH;
 layout(location = 4) in vec4 inShadowCoord;
+layout(location = 5) in float inFrozenShore;
 
 layout(set = 0, binding = 0) uniform sampler2DShadow shadowMap;
 layout(set = 0, binding = 2) uniform sampler2D waterWaveMap;
@@ -212,15 +213,36 @@ float evaluateLongitudinalScrapeWater(vec2 worldXZ, vec2 T, vec2 N, out vec2 out
     return groove;
 }
 
+vec3 valueNoise2DGradWater(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    float k0 = a;
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    vec2 grad = du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return vec3(val, grad);
+}
+
 void applySnowAndTrackOnIce(
     vec2 worldXZ,
     float iceIntact,
+    float frozenShoreEdge,
     float snowDepthIce,
     float snowWetIce,
     inout vec3 iceAlbedo,
-    out vec3 outSnowGradFlat
+    out vec3 outSnowGradFlat,
+    out float outSnowCov
 ) {
     outSnowGradFlat = vec3(0.0);
+    outSnowCov = 0.0;
     if (snowDepthIce <= 0.002) {
         return;
     }
@@ -230,13 +252,54 @@ void applySnowAndTrackOnIce(
     float cleared = snowCell.r;
     float compacted = snowCell.g;
     float bermNorm = snowCell.b;
-    float effSnow = snowDepthIce * (1.0 - cleared) + bermNorm * 0.90;
-    float snowCov = smoothstep(0.003, 0.028, effSnow) * smoothstep(0.45, 0.78, iceIntact);
+    // Smooth channel edge breakup without abrupt 0.10/0.98 threshold jumps
+    float clearEdgeWeight = smoothstep(0.05, 0.28, cleared)
+                          * (1.0 - smoothstep(0.78, 0.98, cleared))
+                          * smoothstep(0.015, 0.08, snowDepthIce);
+    float edgeFrac = (fbmNoise(worldXZ * 2.4 + vec2(3.7, 1.9)) - 0.5) * 0.22
+                   + (valueNoise(worldXZ * 7.2) - 0.5) * 0.10;
+    float effClear = clamp(cleared + edgeFrac * clearEdgeWeight, 0.0, 1.0);
+    float effSnow = max(0.0, snowDepthIce * (1.0 - effClear) + bermNorm * 0.90);
+
+    // Match static_mesh.frag's patchNoise + 4.5-7.3 cm snow accumulation ramp so lagoon snow
+    // never snaps to a bright white oval ahead of the surrounding terrain.
+    float patchNoiseW = fbmNoise(worldXZ * 2.1) * 0.65 + valueNoise(worldXZ * 8.5) * 0.35;
+    float effSnowMask = smoothstep(0.004, 0.048 + (1.0 - patchNoiseW) * 0.026, effSnow);
+    float effectiveIceCov = max(smoothstep(0.18, 0.72, iceIntact), frozenShoreEdge);
+    float snowCov = effSnowMask * effectiveIceCov;
     if (snowCov <= 0.001) {
         return;
     }
+    outSnowCov = snowCov;
 
-    vec3 snowCol = mix(vec3(0.91, 0.94, 0.98), vec3(0.67, 0.72, 0.78), snowWetIce);
+    // Exact parity with static_mesh.frag procedural sastrugi drifts, pillow waves & crystalline grain
+    float snowCamDist = length(pc.cameraPos.xyz - vec3(worldXZ.x, pc.waterParams.x + snowDepthIce, worldXZ.y));
+    float snowMidFade = 1.0 - smoothstep(22.0, 80.0, snowCamDist);
+    float snowFineFade = 1.0 - smoothstep(7.0, 32.0, snowCamDist);
+    float snowPowderWeight = 1.0 - clamp(compacted * 0.85, 0.0, 1.0) * 0.72;
+    const mat2 kSnowWindRot = mat2(0.866, -0.500, 0.500, 0.866);
+    const mat2 kSnowWindRotT = mat2(0.866, 0.500, -0.500, 0.866);
+    vec2 windXZ = kSnowWindRot * worldXZ;
+    vec2 sScale1 = vec2(0.18, 0.58);
+    vec2 sScale2 = vec2(0.42, 1.35);
+    vec3 s1 = valueNoise2DGradWater(windXZ * sScale1 + vec2(3.1, 7.9));
+    vec3 s2 = valueNoise2DGradWater(windXZ * sScale2 + vec2(11.7, 2.3));
+    vec2 sastrugiGradXZ = kSnowWindRotT * (s1.yz * sScale1 * 0.095 + s2.yz * sScale2 * 0.036);
+    vec3 d2 = valueNoise2DGradWater(worldXZ * 0.85 + vec2(4.7, 11.3));
+    vec2 pillowGradXZ = d2.yz * (0.85 * 0.028 * snowMidFade);
+    vec3 g1 = valueNoise2DGradWater(worldXZ * 9.5 + vec2(1.9, 5.3));
+    vec3 g2 = valueNoise2DGradWater(worldXZ * 23.0 + vec2(8.4, 14.1));
+    vec2 grainGradXZ = (g1.yz * 9.5 * 0.0065 + g2.yz * 23.0 * 0.0030) * snowFineFade * (0.60 + 0.40 * snowPowderWeight);
+    float snowDriftHeight = clamp(s1.x * 0.55 + s2.x * 0.25 + d2.x * 0.20, 0.0, 1.0);
+    float snowGrainHeight = clamp(g1.x * 0.60 + g2.x * 0.40, 0.0, 1.0);
+    vec2 totalSnowGradXZ = (sastrugiGradXZ + pillowGradXZ) * snowPowderWeight + grainGradXZ;
+    outSnowGradFlat = vec3(totalSnowGradXZ.x, 0.0, totalSnowGradXZ.y) * snowCov;
+
+    float driftTintT = smoothstep(0.22, 0.82, snowDriftHeight) * (0.40 + 0.60 * snowPowderWeight);
+    float microGrainTint = (snowGrainHeight - 0.5) * 0.055 * snowFineFade * (1.0 - snowWetIce * 0.55);
+    vec3 dryPowderCol = mix(vec3(0.76, 0.83, 0.92), vec3(0.95, 0.97, 1.00), clamp(0.25 + 0.75 * driftTintT + microGrainTint, 0.0, 1.0));
+    vec3 wetSlushCol  = mix(vec3(0.56, 0.62, 0.69), vec3(0.72, 0.76, 0.82), clamp(0.25 + 0.75 * driftTintT + microGrainTint, 0.0, 1.0));
+    vec3 snowCol = mix(dryPowderCol, wetSlushCol, snowWetIce);
 
     // Macro 3D swath & berm slopes from snowMaskMap
     if (snowCov > 0.05 && (cleared > 0.01 || bermNorm > 0.005)) {
@@ -256,7 +319,7 @@ void applySnowAndTrackOnIce(
         float wStepB = max(uvStepB.x * 200.0, 1.0e-3);
         vec3 rGrad = vec3((-(cR - cL) * reliefD) / (2.0 * wStep), 0.0, (-(cB - cT) * reliefD) / (2.0 * wStep));
         vec3 bGrad = vec3(((bR - bL) * 0.90) / (2.0 * wStepB), 0.0, ((bB - bT) * 0.90) / (2.0 * wStepB));
-        outSnowGradFlat = (rGrad + bGrad * 0.72) * snowCov;
+        outSnowGradFlat += (rGrad + bGrad * 0.72) * snowCov;
     }
 
     // Crisp tire tracks & staggered mud-terrain tread imprints from high-res trackMask,
@@ -337,7 +400,7 @@ void applySnowAndTrackOnIce(
         }
     }
 
-    iceAlbedo = mix(iceAlbedo, snowCol, snowCov);
+    iceAlbedo = mix(iceAlbedo, snowCol, effSnowMask);
 }
 
 vec2 windRippleGradient(vec2 worldXZ, float depth) {
@@ -439,50 +502,43 @@ float computeShadowFactor(vec4 shadowCoord, vec3 n, vec3 lightDir) {
 }
 
 void main() {
-    float depth = max(0.0, pc.waterParams.x + inWaveH - inTerrainY);
-    if (depth <= 0.001) {
+    float rawSignedDepth = pc.waterParams.x + inWaveH - inTerrainY;
+    if (rawSignedDepth <= 0.001) {
         discard;
     }
+    float depth = rawSignedDepth;
 
     vec2 iceSample = texture(iceStateMap, inWaveUV).rg;
-    float iceThickCm = iceSample.r * 25.0;
+    float iceThickM = iceSample.r * 0.90;
+    float iceThickCm = iceThickM * 100.0;
     float iceIntact = iceSample.g;
-    float iceCover = smoothstep(0.004, 0.025, iceSample.r * 0.25) * iceIntact;
+    float iceCover = smoothstep(0.003, 0.032, iceThickM) * iceIntact;
     float waveDamp = 1.0 - iceCover;
     float shoreAlpha = smoothstep(0.0, 0.06, depth);
 
-    // Lagoon Ice mask & thickness factor evaluated up front so opaque ice skips open-water shading
-    float iceMask = smoothstep(0.004, 0.025, iceSample.r * 0.25) * smoothstep(0.18, 0.48, iceIntact);
+    // Gate fracture edge breakup strictly to spatial ice/water borders so uniformly freezing water
+    // transitions smoothly without salt-and-pepper confetti noise across the lagoon.
+    vec2 iceTexel = 1.0 / vec2(textureSize(iceStateMap, 0));
+    float iL = texture(iceStateMap, inWaveUV - vec2(iceTexel.x, 0.0)).g;
+    float iR = texture(iceStateMap, inWaveUV + vec2(iceTexel.x, 0.0)).g;
+    float iB = texture(iceStateMap, inWaveUV - vec2(0.0, iceTexel.y)).g;
+    float iT = texture(iceStateMap, inWaveUV + vec2(0.0, iceTexel.y)).g;
+    float borderGrad = smoothstep(0.04, 0.35, abs(iR - iL) + abs(iT - iB));
+    float edgeJitterNoise = (fbmNoise(inWorldPos.xz * 2.15 + vec2(4.3, 8.7)) - 0.5) * 0.22
+                          + (valueNoise(inWorldPos.xz * 6.4) - 0.5) * 0.12;
+    float edgeBand = smoothstep(0.04, 0.38, iceIntact) * (1.0 - smoothstep(0.62, 0.96, iceIntact)) * borderGrad;
+    float iceIntactOrg = clamp(iceIntact + edgeJitterNoise * edgeBand, 0.0, 1.0);
+    float iceMask = smoothstep(0.003, 0.032, iceThickM) * smoothstep(0.10, 0.62, iceIntactOrg);
     float thickT = clamp((iceThickCm - 1.5) / 14.5, 0.0, 1.0);
-    float iceAlpha = mix(0.68, 0.98, thickT) * shoreAlpha;
+    float iceAlpha = mix(0.76, 0.98, thickT) * shoreAlpha;
 
     vec3 lightDir = normalize(pc.sunDir.xyz);
     vec3 viewDir = normalize(pc.cameraPos.xyz - inWorldPos);
     vec3 halfVec = normalize(lightDir + viewDir);
 
-    if (iceMask >= 0.999 && iceAlpha >= 0.97) {
-        float frostNoise = fbmNoise(inWorldPos.xz * 1.65);
-        float crackNoise = 1.0 - abs(valueNoise(inWorldPos.xz * 4.2 + vec2(frostNoise * 1.4)) * 2.0 - 1.0);
-        float crackLine = smoothstep(0.86, 0.98, crackNoise);
-
-        vec3 thinGlazeCol = vec3(0.45, 0.57, 0.66);
-        vec3 thickIceCol = mix(vec3(0.72, 0.81, 0.88), vec3(0.89, 0.93, 0.96), frostNoise * 0.65 + 0.25);
-        vec3 iceAlbedo = mix(thinGlazeCol, thickIceCol, thickT);
-        iceAlbedo = mix(iceAlbedo, vec3(0.95, 0.97, 0.99), crackLine * (0.20 + 0.30 * thickT));
-
-        vec3 snowGradFlat = vec3(0.0);
-        applySnowAndTrackOnIce(inWorldPos.xz, iceIntact, pc.windRippleOffset.z, pc.windRippleOffset.w, iceAlbedo, snowGradFlat);
-
-        vec3 flatUp = normalize(vec3((frostNoise - 0.5) * 0.06, 1.0, (crackNoise - 0.5) * 0.06) - snowGradFlat);
-        float iceNdotL = max(dot(flatUp, lightDir), 0.0);
-        float iceShadow = (iceNdotL > 0.0) ? computeShadowFactor(inShadowCoord, flatUp, lightDir) : 1.0;
-        float iceSpec = pow(max(dot(flatUp, halfVec), 0.0), mix(96.0, 28.0, thickT)) * iceShadow * mix(0.55, 0.18, thickT);
-        vec3 litIce = iceAlbedo * (vec3(0.28, 0.33, 0.38) + vec3(0.92, 0.90, 0.86) * (0.78 * iceNdotL * iceShadow))
-                    + vec3(1.0, 0.98, 0.95) * iceSpec;
-
-        outColor = vec4(litIce, iceAlpha);
-        return;
-    }
+    // When static_mesh renders the unified snow blanket (>= 6.5 cm), water.frag sits cleanly underneath
+    // at water_level_y and only displays bare/lightly-dusted ice or exposed ice inside deep cleared ruts.
+    float snowShoreFeather = shoreAlpha;
 
     vec2 texel = 1.0 / vec2(textureSize(waterWaveMap, 0));
     float worldStepX = 1.0 / max(pc.waterParams.w * float(textureSize(waterWaveMap, 0).x), 0.01);
@@ -558,33 +614,52 @@ void main() {
     float alpha = clamp(mix(0.42, 0.90, max(absorb, fresnel * 0.6)) + foam * 0.28, 0.0, 0.96) * shoreAlpha;
 
     if (iceMask > 0.001) {
-        float frostNoise = fbmNoise(inWorldPos.xz * 1.65);
-        float crackNoise = 1.0 - abs(valueNoise(inWorldPos.xz * 4.2 + vec2(frostNoise * 1.4)) * 2.0 - 1.0);
-        float crackLine = smoothstep(0.86, 0.98, crackNoise);
+        float frostNoise = fbmNoise(inWorldPos.xz * 1.85);
+        float crackNoise1 = 1.0 - abs(valueNoise(inWorldPos.xz * 4.2 + vec2(frostNoise * 1.6)) * 2.0 - 1.0);
+        float crackNoise2 = 1.0 - abs(valueNoise(inWorldPos.xz * 11.5 + vec2(frostNoise * 2.8)) * 2.0 - 1.0);
+        float crackLine = clamp(smoothstep(0.84, 0.98, crackNoise1) * 0.85 + smoothstep(0.89, 0.99, crackNoise2) * 0.55, 0.0, 1.0);
 
-        vec3 thinGlazeCol = mix(waterBody * 1.35 + vec3(0.12, 0.18, 0.22), vec3(0.54, 0.68, 0.78), 0.55);
-        vec3 thickIceCol = mix(vec3(0.72, 0.81, 0.88), vec3(0.89, 0.93, 0.96), frostNoise * 0.65 + 0.25);
+        vec3 thinGlazeCol = mix(waterBody * 1.25 + vec3(0.05, 0.11, 0.16), vec3(0.26, 0.42, 0.52), 0.42);
+        vec3 coldDeepBase = mix(vec3(0.06, 0.14, 0.19), vec3(0.16, 0.29, 0.38), thickT * 0.72);
+        vec3 frostVeil = mix(vec3(0.28, 0.42, 0.52), vec3(0.58, 0.70, 0.79), frostNoise * 0.65 + 0.20);
+        vec3 thickIceCol = mix(coldDeepBase, frostVeil, smoothstep(0.32, 0.88, frostNoise) * (0.28 + 0.35 * thickT));
         vec3 iceAlbedo = mix(thinGlazeCol, thickIceCol, thickT);
-        iceAlbedo = mix(iceAlbedo, vec3(0.95, 0.97, 0.99), crackLine * (0.20 + 0.30 * thickT));
+        iceAlbedo = mix(iceAlbedo, vec3(0.86, 0.93, 0.98), crackLine * (0.35 + 0.35 * thickT));
 
-        // Crisp fractured edge rim around broken vehicle wakes (intact_mask 0.18..0.72)
-        float edgeRim = smoothstep(0.18, 0.36, iceIntact) * (1.0 - smoothstep(0.45, 0.72, iceIntact));
-        iceAlbedo = mix(iceAlbedo, vec3(0.92, 0.96, 0.99), edgeRim * 0.80);
+        // Crisp fractured edge rim strictly along spatial broken wake boundaries
+        float edgeRim = smoothstep(0.18, 0.36, iceIntactOrg) * (1.0 - smoothstep(0.45, 0.72, iceIntactOrg)) * borderGrad;
+        iceAlbedo = mix(iceAlbedo, vec3(0.88, 0.94, 0.99), edgeRim * 0.78);
 
         vec3 snowGradFlat = vec3(0.0);
-        applySnowAndTrackOnIce(inWorldPos.xz, iceIntact, pc.windRippleOffset.z, pc.windRippleOffset.w, iceAlbedo, snowGradFlat);
+        float snowCov = 0.0;
+        applySnowAndTrackOnIce(inWorldPos.xz, iceIntactOrg, inFrozenShore, pc.windRippleOffset.z, pc.windRippleOffset.w, iceAlbedo, snowGradFlat, snowCov);
+        iceAlpha = mix(iceAlpha, snowShoreFeather, snowCov);
 
-        vec3 flatUp = normalize(vec3((frostNoise - 0.5) * 0.06, 1.0, (crackNoise - 0.5) * 0.06) - snowGradFlat);
+        float frostAmp = 0.032 * (1.0 - snowCov);
+        vec3 flatUp = normalize(vec3((frostNoise - 0.5) * frostAmp, 1.0, (crackNoise1 - 0.5) * frostAmp) - snowGradFlat);
         float iceNdotL = max(dot(flatUp, lightDir), 0.0);
         float iceShadow = (iceNdotL > 0.0)
             ? ((ndotl > 0.0) ? shadow : computeShadowFactor(inShadowCoord, flatUp, lightDir))
             : 1.0;
-        float iceSpec = pow(max(dot(flatUp, halfVec), 0.0), mix(96.0, 28.0, thickT)) * iceShadow * mix(0.55, 0.18, thickT);
-        vec3 litIce = iceAlbedo * (vec3(0.28, 0.33, 0.38) + vec3(0.92, 0.90, 0.86) * (0.78 * iceNdotL * iceShadow))
-                    + vec3(1.0, 0.98, 0.95) * iceSpec;
+        float iceFresnel = 0.04 + 0.96 * pow(1.0 - max(dot(flatUp, viewDir), 0.0), 5.0);
+        float snowWrap = snowCov * (1.0 - pc.windRippleOffset.w * 0.45) * 0.14 * max(0.0, (dot(flatUp, lightDir) + 0.45) / 1.45);
+        vec3 iceAmb = mix(vec3(0.16, 0.22, 0.28), vec3(0.25, 0.29, 0.35), snowCov);
+        vec3 iceSunCol = mix(vec3(0.92, 0.90, 0.86), vec3(0.95, 0.92, 0.86), snowCov);
+        float iceDiffGain = mix(0.76, 0.90, snowCov);
+        float iceSpec = pow(max(dot(flatUp, halfVec), 0.0), mix(180.0, 96.0, thickT)) * iceShadow * mix(0.95, 0.55, thickT) * (1.0 - snowCov);
+        float snowSpec = pow(max(dot(flatUp, halfVec), 0.0), 16.0) * 0.055 * snowCov * iceNdotL * iceShadow;
+        vec3 litBareIce = iceAlbedo * (iceAmb + iceSunCol * (iceDiffGain * iceNdotL * iceShadow + snowWrap * mix(0.35, 1.0, iceShadow)));
+        vec3 skyIceReflect = vec3(0.34, 0.46, 0.59) * mix(0.65, 1.0, iceShadow * 0.5 + 0.5);
+        vec3 litIce = mix(litBareIce, skyIceReflect, iceFresnel * 0.68 * (1.0 - snowCov))
+                    + vec3(1.0, 0.98, 0.94) * iceSpec + iceSunCol * snowSpec;
+
+        if (!gl_FrontFacing) {
+            litIce = mix(vec3(0.18, 0.25, 0.32), iceAlbedo * 0.42, 0.45);
+            iceAlpha = max(iceAlpha, 0.96);
+        }
 
         color = mix(color, litIce, iceMask);
-        alpha = mix(alpha, iceAlpha, iceMask);
+        alpha = mix(alpha, max(iceAlpha, snowCov * snowShoreFeather), iceMask);
     }
 
     outColor = vec4(color, alpha);

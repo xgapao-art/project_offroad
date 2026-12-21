@@ -62,6 +62,15 @@ struct TrackMaskFormatSelection {
     bool supports_transfer_src = false;
 };
 
+struct TrackDecayExcludeBox {
+    bool valid = false;
+    std::array<float, 2> center_xz{0.0f, 0.0f};
+    std::array<float, 2> forward_xz{0.0f, -1.0f};
+    std::array<float, 2> right_xz{1.0f, 0.0f};
+    float half_width_m = 0.0f;
+    float half_length_m = 0.0f;
+};
+
 struct TrackMaskDebugStats {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -123,6 +132,10 @@ public:
     VulkanTrackMask& operator=(VulkanTrackMask&& other) noexcept;
 
     void enqueueSegments(std::span<const offroad::world::TireTrackSegment> segments);
+    void enqueueSnowDecay(
+        float freshSnowMeters,
+        const TrackDecayExcludeBox* shelterBox = nullptr
+    ) noexcept;
     void requestClear() noexcept;
 
     [[nodiscard]]
@@ -163,6 +176,7 @@ private:
         VkSampler sampler,
         VkPipelineLayout pipelineLayout,
         VkPipeline pipeline,
+        VkPipeline decayPipeline,
         std::vector<VulkanBuffer> frameVertexBuffers,
         VkFormat format,
         TrackMaskConfig config,
@@ -178,6 +192,7 @@ private:
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipeline decay_pipeline_ = VK_NULL_HANDLE;
     std::vector<VulkanBuffer> frame_vertex_buffers_{};
     VkFormat format_ = VK_FORMAT_UNDEFINED;
     TrackMaskConfig config_{};
@@ -186,6 +201,9 @@ private:
     VkImageLayout current_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     bool initialized_ = false;
     bool pending_clear_ = true;
+    float pending_snow_decay_m_ = 0.0f;
+    float pending_decay_norm_ = 0.0f;
+    TrackDecayExcludeBox decay_exclude_box_{};
     std::vector<offroad::world::TireTrackSegment> pending_segments_{};
     std::vector<TrackMaskVertex> scratch_vertices_{};
     std::size_t total_segments_rasterized_ = 0;

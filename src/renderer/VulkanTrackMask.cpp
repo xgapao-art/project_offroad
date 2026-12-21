@@ -241,8 +241,10 @@ std::optional<VulkanTrackMask> VulkanTrackMask::create(
     VkShaderModule fragModule = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline decayPipeline = VK_NULL_HANDLE;
 
     auto cleanup = [&]() {
+        if (decayPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, decayPipeline, nullptr);
         if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
         if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
         if (fragModule != VK_NULL_HANDLE) vkDestroyShaderModule(device, fragModule, nullptr);
@@ -473,6 +475,26 @@ std::optional<VulkanTrackMask> VulkanTrackMask::create(
         return std::nullopt;
     }
 
+    if (!config.use_overwrite_blend) {
+        VkPipelineColorBlendAttachmentState decayBlend = colorBlendAttachment;
+        decayBlend.blendEnable = VK_TRUE;
+        decayBlend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        decayBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        decayBlend.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+        decayBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        decayBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        decayBlend.alphaBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+        VkPipelineColorBlendStateCreateInfo decayBlendState = colorBlending;
+        decayBlendState.pAttachments = &decayBlend;
+        VkGraphicsPipelineCreateInfo decayInfo = pipelineInfo;
+        decayInfo.pColorBlendState = &decayBlendState;
+        if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &decayInfo, nullptr, &decayPipeline) != VK_SUCCESS) {
+            cleanup();
+            error = "vkCreateGraphicsPipelines (decay) failed for VulkanTrackMask.";
+            return std::nullopt;
+        }
+    }
+
     // Shader modules are no longer needed once pipeline is created.
     vkDestroyShaderModule(device, fragModule, nullptr);
     fragModule = VK_NULL_HANDLE;
@@ -507,6 +529,7 @@ std::optional<VulkanTrackMask> VulkanTrackMask::create(
         sampler,
         pipelineLayout,
         pipeline,
+        decayPipeline,
         std::move(frameVbs),
         formatSel->format,
         config,
@@ -547,6 +570,7 @@ VulkanTrackMask::VulkanTrackMask(
     VkSampler sampler,
     VkPipelineLayout pipelineLayout,
     VkPipeline pipeline,
+    VkPipeline decayPipeline,
     std::vector<VulkanBuffer> frameVertexBuffers,
     VkFormat format,
     TrackMaskConfig config,
@@ -559,6 +583,7 @@ VulkanTrackMask::VulkanTrackMask(
     , sampler_(sampler)
     , pipeline_layout_(pipelineLayout)
     , pipeline_(pipeline)
+    , decay_pipeline_(decayPipeline)
     , frame_vertex_buffers_(std::move(frameVertexBuffers))
     , format_(format)
     , config_(config)
@@ -576,6 +601,7 @@ VulkanTrackMask::VulkanTrackMask(VulkanTrackMask&& other) noexcept
     , sampler_(std::exchange(other.sampler_, VK_NULL_HANDLE))
     , pipeline_layout_(std::exchange(other.pipeline_layout_, VK_NULL_HANDLE))
     , pipeline_(std::exchange(other.pipeline_, VK_NULL_HANDLE))
+    , decay_pipeline_(std::exchange(other.decay_pipeline_, VK_NULL_HANDLE))
     , frame_vertex_buffers_(std::move(other.frame_vertex_buffers_))
     , format_(std::exchange(other.format_, VK_FORMAT_UNDEFINED))
     , config_(other.config_)
@@ -583,6 +609,9 @@ VulkanTrackMask::VulkanTrackMask(VulkanTrackMask&& other) noexcept
     , current_layout_(std::exchange(other.current_layout_, VK_IMAGE_LAYOUT_UNDEFINED))
     , initialized_(std::exchange(other.initialized_, false))
     , pending_clear_(std::exchange(other.pending_clear_, true))
+    , pending_snow_decay_m_(std::exchange(other.pending_snow_decay_m_, 0.0f))
+    , pending_decay_norm_(std::exchange(other.pending_decay_norm_, 0.0f))
+    , decay_exclude_box_(other.decay_exclude_box_)
     , pending_segments_(std::move(other.pending_segments_))
     , scratch_vertices_(std::move(other.scratch_vertices_))
     , total_segments_rasterized_(std::exchange(other.total_segments_rasterized_, 0))
@@ -598,6 +627,7 @@ VulkanTrackMask& VulkanTrackMask::operator=(VulkanTrackMask&& other) noexcept {
         sampler_ = std::exchange(other.sampler_, VK_NULL_HANDLE);
         pipeline_layout_ = std::exchange(other.pipeline_layout_, VK_NULL_HANDLE);
         pipeline_ = std::exchange(other.pipeline_, VK_NULL_HANDLE);
+        decay_pipeline_ = std::exchange(other.decay_pipeline_, VK_NULL_HANDLE);
         frame_vertex_buffers_ = std::move(other.frame_vertex_buffers_);
         format_ = std::exchange(other.format_, VK_FORMAT_UNDEFINED);
         config_ = other.config_;
@@ -605,6 +635,9 @@ VulkanTrackMask& VulkanTrackMask::operator=(VulkanTrackMask&& other) noexcept {
         current_layout_ = std::exchange(other.current_layout_, VK_IMAGE_LAYOUT_UNDEFINED);
         initialized_ = std::exchange(other.initialized_, false);
         pending_clear_ = std::exchange(other.pending_clear_, true);
+        pending_snow_decay_m_ = std::exchange(other.pending_snow_decay_m_, 0.0f);
+        pending_decay_norm_ = std::exchange(other.pending_decay_norm_, 0.0f);
+        decay_exclude_box_ = other.decay_exclude_box_;
         pending_segments_ = std::move(other.pending_segments_);
         scratch_vertices_ = std::move(other.scratch_vertices_);
         total_segments_rasterized_ = std::exchange(other.total_segments_rasterized_, 0);
@@ -616,6 +649,9 @@ VulkanTrackMask& VulkanTrackMask::operator=(VulkanTrackMask&& other) noexcept {
 void VulkanTrackMask::release() noexcept {
     frame_vertex_buffers_.clear();
     if (device_ != VK_NULL_HANDLE) {
+        if (decay_pipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device_, decay_pipeline_, nullptr);
+        }
         if (pipeline_ != VK_NULL_HANDLE) {
             vkDestroyPipeline(device_, pipeline_, nullptr);
         }
@@ -642,8 +678,11 @@ void VulkanTrackMask::release() noexcept {
     sampler_ = VK_NULL_HANDLE;
     pipeline_layout_ = VK_NULL_HANDLE;
     pipeline_ = VK_NULL_HANDLE;
+    decay_pipeline_ = VK_NULL_HANDLE;
     current_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     initialized_ = false;
+    pending_snow_decay_m_ = 0.0f;
+    pending_decay_norm_ = 0.0f;
 }
 
 void VulkanTrackMask::enqueueSegments(std::span<const offroad::world::TireTrackSegment> segments) {
@@ -653,8 +692,34 @@ void VulkanTrackMask::enqueueSegments(std::span<const offroad::world::TireTrackS
     pending_segments_.insert(pending_segments_.end(), segments.begin(), segments.end());
 }
 
+void VulkanTrackMask::enqueueSnowDecay(
+    float freshSnowMeters,
+    const TrackDecayExcludeBox* shelterBox
+) noexcept {
+    if (config_.use_overwrite_blend || decay_pipeline_ == VK_NULL_HANDLE ||
+        !std::isfinite(freshSnowMeters) || freshSnowMeters <= 0.0f) {
+        return;
+    }
+    constexpr float kBuryDepthM = 0.16f;
+    constexpr float kMinStepM = kBuryDepthM / 255.0f;
+    pending_snow_decay_m_ += freshSnowMeters;
+    if (shelterBox != nullptr && shelterBox->valid) {
+        decay_exclude_box_ = *shelterBox;
+    } else {
+        decay_exclude_box_.valid = false;
+    }
+    if (pending_snow_decay_m_ >= kMinStepM) {
+        const float steps = std::floor(pending_snow_decay_m_ / kMinStepM);
+        const float consumedM = steps * kMinStepM;
+        pending_snow_decay_m_ = std::max(0.0f, pending_snow_decay_m_ - consumedM);
+        pending_decay_norm_ = std::clamp(pending_decay_norm_ + (steps / 255.0f), 0.0f, 1.0f);
+    }
+}
+
 void VulkanTrackMask::requestClear() noexcept {
     pending_clear_ = true;
+    pending_snow_decay_m_ = 0.0f;
+    pending_decay_norm_ = 0.0f;
     pending_segments_.clear();
 }
 
@@ -674,8 +739,9 @@ bool VulkanTrackMask::recordUpdate(
     }
 
     const bool needClear = !initialized_ || pending_clear_;
+    const bool hasDecay = (decay_pipeline_ != VK_NULL_HANDLE && pending_decay_norm_ > 0.0f && !needClear);
     const bool hasSegments = !pending_segments_.empty();
-    if (!needClear && !hasSegments) {
+    if (!needClear && !hasDecay && !hasSegments) {
         return true;
     }
 
@@ -731,13 +797,76 @@ bool VulkanTrackMask::recordUpdate(
 
     vkCmdBeginRendering(cmd, &renderingInfo);
 
-    if (hasSegments) {
-        const std::size_t count = std::min(pending_segments_.size(), config_.max_segments_per_frame);
+    if (hasDecay || hasSegments) {
+        const std::size_t decayReserveSegs = hasDecay ? 4u : 0u;
+        const std::size_t maxSegCap = (config_.max_segments_per_frame > decayReserveSegs)
+            ? (config_.max_segments_per_frame - decayReserveSegs)
+            : 0u;
+        const std::size_t count = hasSegments ? std::min(pending_segments_.size(), maxSegCap) : 0u;
         scratch_vertices_.clear();
-        scratch_vertices_.reserve(count * 6);
+        scratch_vertices_.reserve(decayReserveSegs * 6u + count * 6u);
+
+        std::uint32_t decayVertCount = 0u;
+        if (hasDecay) {
+            const float decayVal = std::clamp(pending_decay_norm_, 0.0f, 1.0f);
+            auto pushDecayQuadXZ = [&](float x0, float z0, float x1, float z1,
+                                       float x2, float z2, float x3, float z3) {
+                const TrackMaskVertex v0{x0, z0, decayVal, decayVal, 0.0f, 0.0f, 0.5f, 0.0f};
+                const TrackMaskVertex v1{x1, z1, decayVal, decayVal, 0.0f, 0.0f, 0.5f, 0.0f};
+                const TrackMaskVertex v2{x2, z2, decayVal, decayVal, 0.0f, 0.0f, 0.5f, 0.0f};
+                const TrackMaskVertex v3{x3, z3, decayVal, decayVal, 0.0f, 0.0f, 0.5f, 0.0f};
+                scratch_vertices_.push_back(v0);
+                scratch_vertices_.push_back(v1);
+                scratch_vertices_.push_back(v2);
+                scratch_vertices_.push_back(v0);
+                scratch_vertices_.push_back(v2);
+                scratch_vertices_.push_back(v3);
+            };
+
+            if (decay_exclude_box_.valid &&
+                decay_exclude_box_.half_width_m > 0.05f &&
+                decay_exclude_box_.half_length_m > 0.05f) {
+                const float S = std::max(config_.world_size_x, config_.world_size_z) * 1.5f;
+                const float hw = decay_exclude_box_.half_width_m;
+                const float hl = decay_exclude_box_.half_length_m;
+                const float cx = decay_exclude_box_.center_xz[0];
+                const float cz = decay_exclude_box_.center_xz[1];
+                const auto rx = decay_exclude_box_.right_xz[0];
+                const auto rz = decay_exclude_box_.right_xz[1];
+                const auto fx = decay_exclude_box_.forward_xz[0];
+                const auto fz = decay_exclude_box_.forward_xz[1];
+                auto pt = [&](float u, float v, float& ox, float& oz) {
+                    ox = cx + rx * u + fx * v;
+                    oz = cz + rz * u + fz * v;
+                };
+                auto pushUVQuad = [&](float u0, float u1, float v0, float v1) {
+                    float x0, z0, x1, z1, x2, z2, x3, z3;
+                    pt(u0, v0, x0, z0);
+                    pt(u1, v0, x1, z1);
+                    pt(u1, v1, x2, z2);
+                    pt(u0, v1, x3, z3);
+                    pushDecayQuadXZ(x0, z0, x1, z1, x2, z2, x3, z3);
+                };
+                pushUVQuad(-S, -hw, -S, S);
+                pushUVQuad(hw, S, -S, S);
+                pushUVQuad(-hw, hw, hl, S);
+                pushUVQuad(-hw, hw, -S, -hl);
+            } else {
+                const float x0 = config_.world_min_x;
+                const float z0 = config_.world_min_z;
+                const float x1 = x0 + config_.world_size_x;
+                const float z1 = z0 + config_.world_size_z;
+                pushDecayQuadXZ(x0, z0, x1, z0, x1, z1, x0, z1);
+            }
+            decayVertCount = static_cast<std::uint32_t>(scratch_vertices_.size());
+            pending_decay_norm_ = 0.0f;
+        }
+
         for (std::size_t i = 0; i < count; ++i) {
             appendTrackMaskQuadVertices(pending_segments_[i], scratch_vertices_);
         }
+        const std::uint32_t segVertCount =
+            static_cast<std::uint32_t>(scratch_vertices_.size()) - decayVertCount;
 
         const std::span<const std::uint8_t> byteSpan(
             reinterpret_cast<const std::uint8_t*>(scratch_vertices_.data()),
@@ -748,7 +877,6 @@ bool VulkanTrackMask::recordUpdate(
             return false;
         }
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
         VkViewport viewport{};
         viewport.x = 0.0f;
         viewport.y = 0.0f;
@@ -779,13 +907,23 @@ bool VulkanTrackMask::recordUpdate(
         const VkBuffer vb = frame_vertex_buffers_[frameIndex].handle();
         const VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &offset);
-        vkCmdDraw(cmd, static_cast<std::uint32_t>(scratch_vertices_.size()), 1, 0, 0);
 
-        pending_segments_.erase(
-            pending_segments_.begin(),
-            pending_segments_.begin() + static_cast<std::ptrdiff_t>(count)
-        );
-        total_segments_rasterized_ += count;
+        if (decayVertCount > 0u) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decay_pipeline_);
+            vkCmdDraw(cmd, decayVertCount, 1, 0, 0);
+        }
+        if (segVertCount > 0u) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+            vkCmdDraw(cmd, segVertCount, 1, decayVertCount, 0);
+        }
+
+        if (count > 0u) {
+            pending_segments_.erase(
+                pending_segments_.begin(),
+                pending_segments_.begin() + static_cast<std::ptrdiff_t>(count)
+            );
+            total_segments_rasterized_ += count;
+        }
     }
 
     vkCmdEndRendering(cmd);
@@ -977,7 +1115,7 @@ VkExtent2D VulkanTrackMask::extent() const noexcept { return {config_.resolution
 VkImageLayout VulkanTrackMask::currentLayout() const noexcept { return current_layout_; }
 bool VulkanTrackMask::isInitialized() const noexcept { return initialized_; }
 bool VulkanTrackMask::hasPendingWork() const noexcept {
-    return !initialized_ || pending_clear_ || !pending_segments_.empty();
+    return !initialized_ || pending_clear_ || pending_decay_norm_ > 0.0f || !pending_segments_.empty();
 }
 std::size_t VulkanTrackMask::pendingSegmentCount() const noexcept { return pending_segments_.size(); }
 std::size_t VulkanTrackMask::totalSegmentsRasterized() const noexcept { return total_segments_rasterized_; }

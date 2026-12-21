@@ -120,6 +120,13 @@ public:
         const LagoonIceSystem* iceOverride = nullptr
     ) const noexcept;
 
+    /// Permanently clears snow (and berms/compaction) inside a disc where ice fractured into open water.
+    void clearSnowDisc(
+        float worldX,
+        float worldZ,
+        float radiusM
+    ) noexcept;
+
     /// Carves a tire rut and updates gpu_bytes_ and the dirty rect inline.
     void carveWheelRut(
         float worldX,
@@ -211,6 +218,10 @@ public:
     [[nodiscard]] float equilibriumCapMeters() const noexcept;
     [[nodiscard]] float bumperPileCubicMeters() const noexcept;
     [[nodiscard]] float wetness() const noexcept;
+    [[nodiscard]] float lastStepFreshSnowMeters() const noexcept;
+    /// Actual positive net snow depth increase (dh >= 0) applied during the last update() step.
+    /// Zero when depth_m_ is flat at equilibrium_cap_m_ or when snow == 0.0.
+    [[nodiscard]] float lastStepAppliedSnowDeltaMeters() const noexcept;
 
     /// Packed R8G8B8A8_UNORM bytes (resolution * resolution * 4):
     /// R = cleared_factor [0..1], G = compacted_ratio [0..1],
@@ -236,6 +247,9 @@ private:
     float equilibrium_cap_m_ = 0.0f;
     float wetness_ = 0.0f;
     float bury_accum_m_ = 0.0f;
+    float last_fresh_snow_m_ = 0.0f;
+    float last_applied_snow_delta_m_ = 0.0f;
+    float open_water_sync_accum_s_ = 0.0f;
     float front_pile_m3_ = 0.0f;
     float rear_pile_m3_ = 0.0f;
     bool has_last_front_plow_ = false;

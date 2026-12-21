@@ -26,35 +26,27 @@ layout(location = 1) out float outTerrainY;
 layout(location = 2) out vec2 outWaveUV;
 layout(location = 3) out float outWaveH;
 layout(location = 4) out vec4 outShadowCoord;
+layout(location = 5) out float outFrozenShore;
 
 void main() {
     vec2 uv = (inWorldXZ - pc.waterParams.yz) * vec2(pc.waterParams.w, pc.domainAndTime.x);
     float rawDepth = max(0.0, pc.waterParams.x - inTerrainY);
     float shoreMask = smoothstep(0.0, 0.15, rawDepth);
     vec2 iceSample = textureLod(iceStateMap, uv, 0.0).rg;
-    float iceCover = smoothstep(0.004, 0.025, iceSample.r * 0.25) * iceSample.g;
-    float waveH = textureLod(waterWaveMap, uv, 0.0).r * shoreMask * (1.0 - iceCover);
+    float iceCov = smoothstep(0.003, 0.032, iceSample.r * 0.90) * iceSample.g;
+    float waveH = textureLod(waterWaveMap, uv, 0.0).r * shoreMask * (1.0 - iceCov);
 
     float snowDispIce = 0.0;
     float snowDepth = pc.windRippleOffset.z;
-    if (snowDepth > 0.002 && iceSample.g > 0.35) {
+    // Once snow reaches >= 4-6 cm on frozen ice, static_mesh renders the unified C1 snow blanket
+    // seamlessly above water_level_y. Keep the ice plane cleanly at water_level_y underneath so
+    // it only shows bare/lightly-dusted ice, broken wake holes, or deep cleared ruts down to ice.
+    float lightDustOnly = 1.0 - smoothstep(0.025, 0.065, snowDepth);
+    float frozenShore = smoothstep(0.28, 0.72, iceSample.g);
+    if (snowDepth > 0.002 && frozenShore > 0.001 && lightDustOnly > 0.001) {
         vec2 snowUV = clamp((inWorldXZ - vec2(-100.0)) / 200.0, 0.0, 1.0);
-        float du = 0.18 / 200.0;
-        float cC = textureLod(snowMaskMap, snowUV, 0.0).r;
-        float cL = textureLod(snowMaskMap, snowUV - vec2(du, 0.0), 0.0).r;
-        float cR = textureLod(snowMaskMap, snowUV + vec2(du, 0.0), 0.0).r;
-        float cT = textureLod(snowMaskMap, snowUV - vec2(0.0, du), 0.0).r;
-        float cB = textureLod(snowMaskMap, snowUV + vec2(0.0, du), 0.0).r;
-        float cleared = cC * 0.40 + (cL + cR + cT + cB) * 0.15;
-        float dB = 0.34 / 200.0;
-        float pushedBerm = 0.25 * (
-            textureLod(snowMaskMap, snowUV + vec2(-dB, -dB), 0.0).b +
-            textureLod(snowMaskMap, snowUV + vec2( dB, -dB), 0.0).b +
-            textureLod(snowMaskMap, snowUV + vec2(-dB,  dB), 0.0).b +
-            textureLod(snowMaskMap, snowUV + vec2( dB,  dB), 0.0).b
-        );
-        float h = snowDepth * (1.0 - cleared * 0.92) + pushedBerm * 0.90;
-        snowDispIce = h * smoothstep(0.45, 0.78, iceSample.g) * shoreMask;
+        float cleared = textureLod(snowMaskMap, snowUV, 0.0).r;
+        snowDispIce = min(snowDepth, 0.030) * (1.0 - cleared * 0.92) * frozenShore * shoreMask * lightDustOnly;
     }
 
     vec3 worldPos = vec3(inWorldXZ.x, pc.waterParams.x + waveH + snowDispIce, inWorldXZ.y);
@@ -65,4 +57,5 @@ void main() {
     outWaveUV = uv;
     outWaveH = waveH;
     outShadowCoord = scene.lightViewProj * vec4(worldPos, 1.0);
+    outFrozenShore = frozenShore * lightDustOnly;
 }

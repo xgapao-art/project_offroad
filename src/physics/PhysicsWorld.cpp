@@ -3398,6 +3398,9 @@ bool PhysicsWorld::stepFixed(float dt) {
                         (wasOnIce || wy <= iceSurfaceY + 0.25f)))) {
                     if (impl_->ice_system->fractureDisc(
                             wx, wz, 0.90f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
+                        if (impl_->snow_system) {
+                            impl_->snow_system->clearSnowDisc(wx, wz, 1.05f);
+                        }
                         impl_->has_pending_ice_break = true;
                         impl_->pending_ice_break_xz = {wx, wz};
                         brokeAnyIceThisStep = true;
@@ -3439,6 +3442,9 @@ bool PhysicsWorld::stepFixed(float dt) {
                     const float bz = static_cast<float>(bumperWorld.GetZ());
                     if (impl_->ice_system->fractureDisc(
                             bx, bz, bumperDiscR, fwd.GetX() * (-endSign), fwd.GetZ() * (-endSign), groundSpeed, impl_->chassis_mass_kg)) {
+                        if (impl_->snow_system) {
+                            impl_->snow_system->clearSnowDisc(bx, bz, bumperDiscR + 0.15f);
+                        }
                         impl_->has_pending_ice_break = true;
                         impl_->pending_ice_break_xz = {bx, bz};
                         brokeAnyIceThisStep = true;
@@ -3477,6 +3483,9 @@ bool PhysicsWorld::stepFixed(float dt) {
                         static_cast<float>(rootPos.GetY()) <= iceSurfaceY + 0.20f))) {
                     if (impl_->ice_system->fractureDisc(
                             cx, cz, 1.15f, fwd.GetX(), fwd.GetZ(), groundSpeed, impl_->chassis_mass_kg)) {
+                        if (impl_->snow_system) {
+                            impl_->snow_system->clearSnowDisc(cx, cz, 1.30f);
+                        }
                         impl_->has_pending_ice_break = true;
                         impl_->pending_ice_break_xz = {cx, cz};
                         brokeAnyIceThisStep = true;

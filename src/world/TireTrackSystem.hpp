@@ -69,6 +69,8 @@ public:
     void update(const std::array<WheelContactSample, kWheelCount>& samples);
     /// Appends a pre-computed swept track segment (used by tracked vehicles with >4 road wheels).
     void stampDirectSegment(const TireTrackSegment& segment, float sandFactor = 0.0f);
+    /// Gradually fills/buries carved CPU ruts when fresh snow falls (> 0 m). No-op at 0.
+    void applySnowfallDecay(float freshSnowMeters) noexcept;
     void reset();
 
     [[nodiscard]] const std::vector<TireTrackSegment>& pendingSegments() const noexcept;
@@ -105,6 +107,7 @@ private:
     std::array<WheelTrackState, kWheelCount> wheel_states_{};
     std::vector<TireTrackSegment> pending_segments_{};
     std::vector<std::uint16_t> rut_depth_grid_;
+    bool has_rut_depth_ = false;
     std::size_t total_segments_generated_ = 0;
 };
 
