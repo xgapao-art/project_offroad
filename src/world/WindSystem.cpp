@@ -48,6 +48,7 @@ void WindSystem::reset() noexcept {
     prev_plus_down_ = false;
     prev_minus_down_ = false;
     temp_hold_timer_sec_ = 0.0f;
+    gust_override_mps_.reset();
     setAirTemperatureC(config_.default_air_temperature_c);
 }
 
@@ -56,6 +57,15 @@ void WindSystem::setAirTemperatureC(float tempC) noexcept {
     const float maxT = std::max(minT, sanitizeFinite(config_.max_air_temperature_c, 55.0f));
     const float clean = sanitizeFinite(tempC, config_.default_air_temperature_c);
     state_.air_temperature_c = std::clamp(clean, minT, maxT);
+}
+
+void WindSystem::setGustOverrideMps(std::optional<float> gustMps) noexcept {
+    if (gustMps.has_value() && std::isfinite(*gustMps)) {
+        gust_override_mps_ = std::max(0.0f, *gustMps);
+    } else {
+        gust_override_mps_.reset();
+    }
+    evaluateAtTime(state_.accumulated_time_sec);
 }
 
 void WindSystem::updateTemperatureInput(bool plusDown, bool minusDown, float deltaSeconds) noexcept {
@@ -157,7 +167,9 @@ void WindSystem::evaluateAtTime(float timeSec) noexcept {
     state_.base_speed_mps = minBase + (maxBase - minBase) * baseWave;
 
     // Naturally evolving gusts with smooth, unhurried onset and decay
-    const float gustPeak = std::max(0.0f, sanitizeFinite(config_.gust_peak_speed_mps, 0.0f));
+    const float gustPeak = gust_override_mps_.has_value()
+        ? *gust_override_mps_
+        : std::max(0.0f, sanitizeFinite(config_.gust_peak_speed_mps, 0.0f));
     const float gustRaw = 0.62f * std::sin(timeSec * 0.21f + 0.3f) +
                           0.38f * std::sin(timeSec * 0.37f + 0.8f);
     const float gustNorm = std::pow(smoothstepf(0.25f, 0.88f, gustRaw), 1.4f);

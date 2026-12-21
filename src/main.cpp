@@ -1,3 +1,4 @@
+#include "app/BenchmarkRunner.hpp"
 #include "assets/AssetModel.hpp"
 #include "assets/GlbLoader.hpp"
 #include "audio/AudioSystem.hpp"
@@ -1902,6 +1903,19 @@ int main(int argc, char** argv) {
         std::cerr << "Config warning: " << warning << '\n';
     }
 
+    if (cli.benchmark_mode) {
+        if (cli.benchmark_resolution_specified) {
+            result.config.display.fullscreen = false;
+            result.config.display.borderless = false;
+            result.config.display.width = cli.benchmark_width;
+            result.config.display.height = cli.benchmark_height;
+        } else {
+            result.config.display.fullscreen = true;
+            result.config.display.borderless = false;
+        }
+        result.config.graphics.vsync = false;
+    }
+
     printConfig(result.config);
 
     if (configOnly) {
@@ -2546,6 +2560,7 @@ int main(int argc, char** argv) {
         swapRequest.drawable_width = windowDiag.pixel_width;
         swapRequest.drawable_height = windowDiag.pixel_height;
         swapRequest.vsync = result.config.graphics.vsync;
+        swapRequest.prefer_immediate_present = cli.benchmark_mode;
 
         std::string swapError;
         std::vector<std::string> swapWarnings;
@@ -5163,6 +5178,7 @@ int main(int argc, char** argv) {
         swapRequest.drawable_width = drawableWidth;
         swapRequest.drawable_height = drawableHeight;
         swapRequest.vsync = result.config.graphics.vsync;
+        swapRequest.prefer_immediate_present = cli.benchmark_mode;
 
         std::string swapError;
         std::vector<std::string> swapWarnings;
@@ -5436,7 +5452,7 @@ int main(int argc, char** argv) {
     bool lastOverlayHasSample = false;
     bool lastOverlayPaused = true;
     constexpr bool kDefaultShowSuspensionDiagnostics = true;
-    bool showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
+    bool showSuspensionDiagnostics = cli.benchmark_mode ? false : kDefaultShowSuspensionDiagnostics;
     bool lastOverlayDiag = showSuspensionDiagnostics;
     bool lastOverlayPlacement = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
     auto lastOverlayCamMode = camera.mode();
@@ -5870,13 +5886,93 @@ int main(int argc, char** argv) {
         lastOverlayPlacement = showPlacement;
         lastOverlayCamMode = camera.mode();
     };
-    rebuildOverlayVertices(
-        false,
-        0,
-        physicsWorld ? physicsWorld->isPaused() : true,
-        showSuspensionDiagnostics,
-        lastOverlayPlacement
-    );
+    std::size_t lastBenchOverlayPhase = std::numeric_limits<std::size_t>::max();
+    auto rebuildBenchmarkOverlayVertices = [&](
+        const offroad::app::BenchmarkFrameAction* action,
+        bool hasSample,
+        std::uint32_t fpsValue
+    ) {
+        std::array<char, 16> fpsBuf{};
+        if (hasSample) {
+            std::snprintf(fpsBuf.data(), fpsBuf.size(), "%u", fpsValue);
+        } else {
+            std::snprintf(fpsBuf.data(), fpsBuf.size(), "--");
+        }
+        int written = 0;
+        if (!action) {
+            written = std::snprintf(
+                overlayTextBuf.data(),
+                overlayTextBuf.size(),
+                "BENCHMARK [INIT] | %s FPS | ESC to abort",
+                fpsBuf.data()
+            );
+        } else if (!action->is_measured) {
+            const std::uint32_t wFrame = std::min(
+                action->phase_frame + 1u,
+                offroad::app::BenchmarkRunner::kWarmupFrames
+            );
+            written = std::snprintf(
+                overlayTextBuf.data(),
+                overlayTextBuf.size(),
+                "BENCHMARK [WARMUP] %u/%u | %s FPS | ESC to abort",
+                wFrame,
+                offroad::app::BenchmarkRunner::kWarmupFrames,
+                fpsBuf.data()
+            );
+        } else {
+            const std::uint32_t mFrame = (action->global_frame >= offroad::app::BenchmarkRunner::kWarmupFrames)
+                ? std::min(
+                    action->global_frame - offroad::app::BenchmarkRunner::kWarmupFrames + 1u,
+                    offroad::app::BenchmarkRunner::kMeasuredFrames
+                )
+                : 0u;
+            written = std::snprintf(
+                overlayTextBuf.data(),
+                overlayTextBuf.size(),
+                "BENCHMARK [%zu/%zu] %s | %u/%u | %s FPS | ESC to abort",
+                action->phase_index,
+                offroad::app::BenchmarkRunner::kMeasuredPhaseCount,
+                action->phase_name,
+                mFrame,
+                offroad::app::BenchmarkRunner::kMeasuredFrames,
+                fpsBuf.data()
+            );
+        }
+        const std::size_t textLen = (written > 0)
+            ? std::min(static_cast<std::size_t>(written), overlayTextBuf.size() - 1)
+            : 0;
+        const auto hudExtent = swapchain->extent();
+        offroad::renderer::OverlayTextStyle benchStyle{};
+        benchStyle.origin_x = 14.0f;
+        benchStyle.origin_y = 14.0f;
+        benchStyle.pixel_scale = std::clamp(static_cast<float>(hudExtent.height) / 540.0f, 1.8f, 2.6f);
+        benchStyle.shadow_offset_px = 1.0f;
+        benchStyle.text_color = {0.95f, 0.97f, 1.00f, 0.94f};
+        benchStyle.shadow_color = {0.0f, 0.0f, 0.0f, 0.70f};
+        benchStyle.backdrop_color = {0.03f, 0.04f, 0.06f, 0.62f};
+        benchStyle.backdrop_padding_px = 8.0f;
+        overlayVertexCount = offroad::renderer::buildOverlayTextVertices(
+            std::string_view(overlayTextBuf.data(), textLen),
+            benchStyle,
+            overlayVertices
+        );
+        lastHudViewportW = hudExtent.width;
+        lastHudViewportH = hudExtent.height;
+        lastOverlayHasSample = hasSample;
+        lastOverlayFps = fpsValue;
+        lastBenchOverlayPhase = action ? action->phase_index : std::numeric_limits<std::size_t>::max();
+    };
+    if (cli.benchmark_mode) {
+        rebuildBenchmarkOverlayVertices(nullptr, false, 0);
+    } else {
+        rebuildOverlayVertices(
+            false,
+            0,
+            physicsWorld ? physicsWorld->isPaused() : true,
+            showSuspensionDiagnostics,
+            lastOverlayPlacement
+        );
+    }
     bool loggedInitialVehicleDraws = false;
     std::uint32_t tracedFrames = 0;
     bool framePacingDiagEnabled = cli.frame_pacing_diag;
@@ -5898,8 +5994,63 @@ int main(int argc, char** argv) {
     float brakeLightIntensity = 0.0f;
     float reverseLightIntensity = 0.0f;
 
+    std::optional<offroad::app::BenchmarkRunner> benchmarkRunner;
+    bool benchmarkAborted = false;
+    std::uint32_t lastBenchTransitionFrame = std::numeric_limits<std::uint32_t>::max();
+    if (cli.benchmark_mode) {
+        offroad::app::BenchmarkSceneGeometry benchScene{};
+        if (loadedTerrainData) {
+            benchScene.sample_terrain_height = [&loadedTerrainData](float x, float z) {
+                return loadedTerrainData->sampleHeight(x, z);
+            };
+        }
+        benchScene.trees.reserve(treePlacements.size());
+        for (const auto& tp : treePlacements) {
+            const float ty = loadedTerrainData ? loadedTerrainData->sampleHeight(tp.x, tp.z) : 0.0f;
+            benchScene.trees.push_back({tp.x, ty, tp.z});
+        }
+        benchScene.obstacles.push_back({6.0f, -15.0f, 2.5f}); // static procedural boulder
+        benchScene.lagoon_enabled = waterLagoonConfig.enabled;
+        benchScene.lagoon_center_x = waterLagoonConfig.center_x;
+        benchScene.lagoon_center_z = waterLagoonConfig.center_z;
+        benchScene.lagoon_radius_m = waterLagoonConfig.radius_m;
+        benchScene.lagoon_water_level_y = waterLagoonConfig.water_level_y;
+
+        offroad::app::BenchmarkMetadata benchMeta{};
+#ifdef OFFROAD_BUILD_TYPE
+        benchMeta.build_type = OFFROAD_BUILD_TYPE;
+#else
+        benchMeta.build_type = "Unknown";
+#endif
+        benchMeta.gpu_name = selectedGpuName;
+        benchMeta.width = static_cast<int>(swapchain->extent().width);
+        benchMeta.height = static_cast<int>(swapchain->extent().height);
+        benchMeta.present_mode = offroad::renderer::formatPresentMode(swapchain->presentMode());
+        benchMeta.vehicle = activeSlot().spec.id;
+
+        benchmarkRunner.emplace();
+        benchmarkRunner->initialize(benchScene, benchMeta);
+        if (physicsWorld) {
+            physicsWorld->setPaused(false);
+        }
+        const auto& rt = benchmarkRunner->resolvedTargets();
+        std::cout << "[Benchmark] Mode ACTIVE: " << offroad::app::BenchmarkRunner::kTotalFrames
+                  << " frames (" << offroad::app::BenchmarkRunner::kWarmupFrames << " warmup + "
+                  << offroad::app::BenchmarkRunner::kMeasuredFrames << " measured)"
+                  << " | build=" << benchMeta.build_type
+                  << " | mode=" << (cli.benchmark_resolution_specified ? "windowed" : "fullscreen")
+                  << " | res=" << benchMeta.width << "x" << benchMeta.height
+                  << " | present=" << benchMeta.present_mode
+                  << " | vehicle=" << benchMeta.vehicle << '\n'
+                  << "[Benchmark] Targets: tree1=(" << rt.tree1_pos[0] << "," << rt.tree1_pos[2]
+                  << ") tree2=(" << rt.tree2_pos[0] << "," << rt.tree2_pos[2]
+                  << ") frostTree=(" << rt.frost_tree_pos[0] << "," << rt.frost_tree_pos[2]
+                  << ") lagoonEntry=(" << rt.lagoon_entry_pos[0] << "," << rt.lagoon_entry_pos[2] << ")\n";
+    }
+
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
     while (!window->shouldClose()) {
+        const auto benchFrameStart = std::chrono::steady_clock::now();
         if (window->isMinimized()) {
             window->waitAndProcessEvents();
             continue;
@@ -5911,7 +6062,31 @@ int main(int argc, char** argv) {
             window->pollEvents();
         }
         if (window->shouldClose()) {
+            if (benchmarkRunner.has_value() && !benchmarkRunner->isFinished()) {
+                benchmarkAborted = true;
+            }
             break;
+        }
+        if (benchmarkRunner.has_value()) {
+            if (window->consumeEscapeKeyRequested()) {
+                benchmarkAborted = true;
+                break;
+            }
+            // Suppress manual gameplay toggles/inputs during benchmark runs.
+            (void)window->consumePauseToggleRequested();
+            (void)window->consumeDiagnosticOverlayToggleRequested();
+            (void)window->consumePlacementModeToggleRequested();
+            (void)window->consumeCameraModeToggleRequested();
+            (void)window->consumeFramePacingDiagToggleRequested();
+            (void)window->consumeHandbrakeToggleRequested();
+            (void)window->consumeFourWheelDriveToggleRequested();
+            (void)window->consumeDiffLockToggleRequested();
+            (void)window->consumeVehicleRecoverRequested();
+            (void)window->consumeVehicleSwitchRequested();
+            (void)window->consumeSceneResetRequested();
+            (void)window->consumePrecipitationKeyRequested();
+        } else {
+            (void)window->consumeEscapeKeyRequested();
         }
 
         if (window->consumePauseToggleRequested() && physicsWorld) {
@@ -6177,6 +6352,16 @@ int main(int argc, char** argv) {
             }
             swapchainUsable = true;
             lastObservedSize = window->drawableSize();
+            if (benchmarkRunner.has_value()) {
+                auto bm = benchmarkRunner->metadata();
+                bm.width = static_cast<int>(swapchain->extent().width);
+                bm.height = static_cast<int>(swapchain->extent().height);
+                bm.present_mode = offroad::renderer::formatPresentMode(swapchain->presentMode());
+                benchmarkRunner->setMetadata(bm);
+                std::cout << "[Benchmark] Updated swapchain metadata: res="
+                          << bm.width << "x" << bm.height
+                          << " present=" << bm.present_mode << '\n';
+            }
             if (window->shouldClose()) {
                 break;
             }
@@ -6187,8 +6372,77 @@ int main(int argc, char** argv) {
         }
 
         const auto frameNow = std::chrono::steady_clock::now();
-        const float deltaSeconds = std::chrono::duration<float>(frameNow - lastFrameTime).count();
+        const float realDeltaSeconds = std::chrono::duration<float>(frameNow - lastFrameTime).count();
         lastFrameTime = frameNow;
+        const float deltaSeconds = benchmarkRunner.has_value()
+            ? offroad::app::BenchmarkRunner::kFixedStepSeconds
+            : realDeltaSeconds;
+
+        std::optional<offroad::app::BenchmarkFrameAction> benchAction;
+        if (benchmarkRunner.has_value()) {
+            const std::array<float, 3> curVehPos = (physicsWorld && physicsWorld->hasChassisBody())
+                ? physicsWorld->chassisPosition()
+                : std::array<float, 3>{6.0f, 1.0f, 4.0f};
+            const std::array<float, 3> curVehFwd = (physicsWorld && physicsWorld->hasChassisBody())
+                ? physicsWorld->interpolatedChassisForward()
+                : std::array<float, 3>{0.0f, 0.0f, -1.0f};
+            benchAction = benchmarkRunner->prepareCurrentFrame(curVehPos, curVehFwd);
+            if (benchAction->global_frame != lastBenchTransitionFrame) {
+                lastBenchTransitionFrame = benchAction->global_frame;
+                if (benchAction->phase_frame == 0u) {
+                    std::cout << "[Benchmark] Entering phase " << benchAction->phase_index
+                              << ": " << benchAction->phase_name
+                              << " (frame " << benchAction->global_frame << ")\n";
+                }
+                if (benchAction->repair_and_teleport && physicsWorld && physicsWorld->hasChassisBody()) {
+                    auto tpPos = benchAction->teleport_pos;
+                    if (loadedTerrainData) {
+                        const float gY = loadedTerrainData->sampleHeight(tpPos[0], tpPos[2]);
+                        tpPos[1] = std::max(tpPos[1], gY - activeSlot().wheel_min_local_y + 0.45f);
+                    }
+                    physicsWorld->recoverVehicleInPlace();
+                    physicsWorld->teleportVehicleTo(tpPos, benchAction->teleport_yaw_rad);
+                }
+                if (benchAction->set_temperature_c.has_value()) {
+                    windSystem.setAirTemperatureC(*benchAction->set_temperature_c);
+                }
+                if (benchAction->set_precip_level.has_value()) {
+                    precipitationSystem.setAutoLevel(*benchAction->set_precip_level);
+                }
+                if (benchAction->set_wind_gust_override_mps.has_value()) {
+                    const float g = *benchAction->set_wind_gust_override_mps;
+                    windSystem.setGustOverrideMps((g > 0.0f) ? std::optional<float>{g} : std::nullopt);
+                }
+                if (benchAction->set_ice_thickness_m.has_value() && waterLagoonConfig.enabled) {
+                    lagoonIceSystem.reset();
+                    if (*benchAction->set_ice_thickness_m > 0.0f) {
+                        lagoonIceSystem.setUniformThickness(*benchAction->set_ice_thickness_m);
+                    }
+                    lagoonIceGpu.gpu_initialized = false;
+                }
+                if (benchAction->set_snow_depth_m.has_value()) {
+                    snowAccumulationSystem.reset();
+                    if (*benchAction->set_snow_depth_m > 0.0f) {
+                        snowAccumulationSystem.setUniformDepthForTest(*benchAction->set_snow_depth_m, 0.0f);
+                    } else {
+                        vehicleSnowCover = 0.0f;
+                        frontSnowState = {};
+                    }
+                    snowMaskGpu.gpu_initialized = false;
+                }
+                if (benchAction->clear_tracks) {
+                    tireTrackSystem.reset();
+                    if (trackMask) trackMask->requestClear();
+                    if (trackProfileMask) trackProfileMask->requestClear();
+                }
+            }
+            if (physicsWorld) {
+                physicsWorld->setFourWheelDrive(benchAction->four_wheel_drive);
+                physicsWorld->setDiffLocks(benchAction->diff_locks);
+                physicsWorld->setLowRange(benchAction->low_range);
+                physicsWorld->setHandBrakeTarget(benchAction->handbrake_target);
+            }
+        }
         if (!physicsWorld || !physicsWorld->isPaused()) {
             windSystem.update(deltaSeconds);
             if (waterLagoonConfig.enabled) {
@@ -6376,7 +6630,10 @@ int main(int argc, char** argv) {
         bool placementMoved = false;
         const auto [mouseDeltaX, mouseDeltaY] = window->consumeMouseDelta();
         const float mouseZoomDeltaY = window->consumeMouseZoomDeltaY();
-        if (window->isFocused()) {
+        if (benchAction.has_value()) {
+            steeringTarget = benchAction->steering_target;
+            driveTarget = benchAction->drive_target;
+        } else if (window->isFocused()) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             if (keys) {
                 windSystem.updateTemperatureInput(
@@ -6487,14 +6744,24 @@ int main(int argc, char** argv) {
         if (physicsWorld && !physicsWorld->isPaused()) {
             physicsWorld->setSteeringTarget(steeringTarget);
             physicsWorld->setDriveTarget(driveTarget);
-            const auto stepRes = physicsWorld->stepFrame(deltaSeconds);
-            if (!stepRes.step_succeeded) {
-                std::cerr << "Physics simulation step failed.\n";
-                return 1;
+            if (benchmarkRunner.has_value()) {
+                if (!physicsWorld->stepFixed(offroad::app::BenchmarkRunner::kFixedStepSeconds)) {
+                    std::cerr << "Physics fixed simulation step failed.\n";
+                    return 1;
+                }
+                simSteppedThisFrame = true;
+                substepsThisFrame = 1u;
+                interpAlphaThisFrame = 1.0f;
+            } else {
+                const auto stepRes = physicsWorld->stepFrame(deltaSeconds);
+                if (!stepRes.step_succeeded) {
+                    std::cerr << "Physics simulation step failed.\n";
+                    return 1;
+                }
+                simSteppedThisFrame = true;
+                substepsThisFrame = stepRes.substeps_executed;
+                interpAlphaThisFrame = physicsWorld->interpolationAlpha();
             }
-            simSteppedThisFrame = true;
-            substepsThisFrame = stepRes.substeps_executed;
-            interpAlphaThisFrame = physicsWorld->interpolationAlpha();
         }
 
         if (physicsWorld) {
@@ -6940,7 +7207,17 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            camera.update(cameraInput, vehPos, vehFwd, deltaSeconds, camMotion);
+            if (benchmarkRunner.has_value()) {
+                const auto camAct = benchmarkRunner->prepareCurrentFrame(vehPos, vehFwd);
+                if (camAct.use_custom_look_at) {
+                    camera.setFreeFlyLookAt(camAct.cam_pos, camAct.cam_target);
+                } else {
+                    camera.setMode(camAct.camera_mode);
+                    camera.update(cameraInput, vehPos, vehFwd, deltaSeconds, camMotion);
+                }
+            } else {
+                camera.update(cameraInput, vehPos, vehFwd, deltaSeconds, camMotion);
+            }
         }
         {
             offroad::world::PrecipitationUpdateInput precipIn{};
@@ -8347,66 +8624,87 @@ int main(int argc, char** argv) {
             }
         }
 
-        const bool physicsPaused = physicsWorld ? physicsWorld->isPaused() : true;
-        const bool placementModeActive = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
-        const bool diagIntervalElapsed = showSuspensionDiagnostics &&
-            ((now - lastDiagRefreshTime) >= kDiagRefreshInterval);
-        int curHudGear = 0;
-        std::uint32_t curHudSpeedKmh = 0;
-        bool curHudParkingBrake = false;
-        bool curHudLowRange = false;
-        bool curHudFourWheelDrive = false;
-        bool curHudDiffLocks = false;
-        if (physicsWorld) {
-            curHudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
-            curHudLowRange = physicsWorld->isLowRange();
-            curHudFourWheelDrive = physicsWorld->isFourWheelDrive();
-            curHudDiffLocks = physicsWorld->isDiffLocksEnabled();
-            const auto vtHud = physicsWorld->vehicleTelemetry();
-            if (vtHud.valid) {
-                curHudGear = vtHud.current_gear;
-                curHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(vtHud.chassis_speed_mps);
+        if (benchmarkRunner.has_value()) {
+            const auto curHudExtent = swapchain->extent();
+            const std::size_t curBenchPhase = benchAction
+                ? benchAction->phase_index
+                : std::numeric_limits<std::size_t>::max();
+            const bool benchIntervalElapsed = (now - lastDiagRefreshTime) >= kDiagRefreshInterval;
+            if (curBenchPhase != lastBenchOverlayPhase ||
+                fpsCounter.hasSample() != lastOverlayHasSample ||
+                (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps) ||
+                curHudExtent.width != lastHudViewportW ||
+                curHudExtent.height != lastHudViewportH ||
+                benchIntervalElapsed) {
+                rebuildBenchmarkOverlayVertices(
+                    benchAction ? &*benchAction : nullptr,
+                    fpsCounter.hasSample(),
+                    fpsCounter.fps()
+                );
+                lastDiagRefreshTime = now;
             }
-        }
-        const auto curHudExtent = swapchain->extent();
-        const long curHudTempTenths = std::lround(windSystem.state().air_temperature_c * 10.0f);
-        const auto& curHudPrecip = precipitationSystem.diagnostics();
-        const int curHudPrecipKindTag = (curHudPrecip.intensity <= 1.0e-4f) ? 0
-            : (curHudPrecip.mode == offroad::world::PrecipitationMode::Hail || curHudPrecip.hail_weight >= 0.5f) ? 4
-            : (curHudPrecip.rain_weight > 0.15f && curHudPrecip.snow_weight > 0.15f) ? 2
-            : (curHudPrecip.snow_weight >= curHudPrecip.rain_weight) ? 3
-            : 1;
-        const bool hudChanged =
-            curHudGear != lastHudGear ||
-            curHudSpeedKmh != lastHudSpeedKmh ||
-            curHudParkingBrake != lastHudParkingBrake ||
-            curHudLowRange != lastHudLowRange ||
-            curHudFourWheelDrive != lastHudFourWheelDrive ||
-            curHudDiffLocks != lastHudDiffLocks ||
-            curHudTempTenths != lastHudTempTenths ||
-            curHudPrecip.mode != lastHudPrecipMode ||
-            curHudPrecip.intensity_level != lastHudPrecipLevel ||
-            curHudPrecipKindTag != lastHudPrecipKindTag ||
-            curHudExtent.width != lastHudViewportW ||
-            curHudExtent.height != lastHudViewportH;
-        if (fpsCounter.hasSample() != lastOverlayHasSample ||
-            (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps) ||
-            physicsPaused != lastOverlayPaused ||
-            showSuspensionDiagnostics != lastOverlayDiag ||
-            placementModeActive != lastOverlayPlacement ||
-            camera.mode() != lastOverlayCamMode ||
-            placementMoved ||
-            sceneReset ||
-            hudChanged ||
-            diagIntervalElapsed) {
-            rebuildOverlayVertices(
-                fpsCounter.hasSample(),
-                fpsCounter.fps(),
-                physicsPaused,
-                showSuspensionDiagnostics,
-                placementModeActive
-            );
-            lastDiagRefreshTime = now;
+        } else {
+            const bool physicsPaused = physicsWorld ? physicsWorld->isPaused() : true;
+            const bool placementModeActive = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
+            const bool diagIntervalElapsed = showSuspensionDiagnostics &&
+                ((now - lastDiagRefreshTime) >= kDiagRefreshInterval);
+            int curHudGear = 0;
+            std::uint32_t curHudSpeedKmh = 0;
+            bool curHudParkingBrake = false;
+            bool curHudLowRange = false;
+            bool curHudFourWheelDrive = false;
+            bool curHudDiffLocks = false;
+            if (physicsWorld) {
+                curHudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
+                curHudLowRange = physicsWorld->isLowRange();
+                curHudFourWheelDrive = physicsWorld->isFourWheelDrive();
+                curHudDiffLocks = physicsWorld->isDiffLocksEnabled();
+                const auto vtHud = physicsWorld->vehicleTelemetry();
+                if (vtHud.valid) {
+                    curHudGear = vtHud.current_gear;
+                    curHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(vtHud.chassis_speed_mps);
+                }
+            }
+            const auto curHudExtent = swapchain->extent();
+            const long curHudTempTenths = std::lround(windSystem.state().air_temperature_c * 10.0f);
+            const auto& curHudPrecip = precipitationSystem.diagnostics();
+            const int curHudPrecipKindTag = (curHudPrecip.intensity <= 1.0e-4f) ? 0
+                : (curHudPrecip.mode == offroad::world::PrecipitationMode::Hail || curHudPrecip.hail_weight >= 0.5f) ? 4
+                : (curHudPrecip.rain_weight > 0.15f && curHudPrecip.snow_weight > 0.15f) ? 2
+                : (curHudPrecip.snow_weight >= curHudPrecip.rain_weight) ? 3
+                : 1;
+            const bool hudChanged =
+                curHudGear != lastHudGear ||
+                curHudSpeedKmh != lastHudSpeedKmh ||
+                curHudParkingBrake != lastHudParkingBrake ||
+                curHudLowRange != lastHudLowRange ||
+                curHudFourWheelDrive != lastHudFourWheelDrive ||
+                curHudDiffLocks != lastHudDiffLocks ||
+                curHudTempTenths != lastHudTempTenths ||
+                curHudPrecip.mode != lastHudPrecipMode ||
+                curHudPrecip.intensity_level != lastHudPrecipLevel ||
+                curHudPrecipKindTag != lastHudPrecipKindTag ||
+                curHudExtent.width != lastHudViewportW ||
+                curHudExtent.height != lastHudViewportH;
+            if (fpsCounter.hasSample() != lastOverlayHasSample ||
+                (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps) ||
+                physicsPaused != lastOverlayPaused ||
+                showSuspensionDiagnostics != lastOverlayDiag ||
+                placementModeActive != lastOverlayPlacement ||
+                camera.mode() != lastOverlayCamMode ||
+                placementMoved ||
+                sceneReset ||
+                hudChanged ||
+                diagIntervalElapsed) {
+                rebuildOverlayVertices(
+                    fpsCounter.hasSample(),
+                    fpsCounter.fps(),
+                    physicsPaused,
+                    showSuspensionDiagnostics,
+                    placementModeActive
+                );
+                lastDiagRefreshTime = now;
+            }
         }
 
         const offroad::renderer::OverlayDrawData overlayDrawData{
@@ -8921,6 +9219,12 @@ int main(int argc, char** argv) {
         switch (status) {
             case offroad::renderer::FrameStatus::Rendered:
                 fpsCounter.recordFrame(std::chrono::steady_clock::now());
+                if (benchmarkRunner.has_value()) {
+                    const double benchMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - benchFrameStart
+                    ).count();
+                    benchmarkRunner->recordFrameTimeMs(benchMs);
+                }
                 if (framePacingDiagEnabled) {
                     framePacingTracker.recordLoopSample(
                         static_cast<double>(deltaSeconds),
@@ -8934,6 +9238,12 @@ int main(int argc, char** argv) {
                 break;
             case offroad::renderer::FrameStatus::SwapchainSuboptimal:
                 fpsCounter.recordFrame(std::chrono::steady_clock::now());
+                if (benchmarkRunner.has_value()) {
+                    const double benchMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - benchFrameStart
+                    ).count();
+                    benchmarkRunner->recordFrameTimeMs(benchMs);
+                }
                 if (framePacingDiagEnabled) {
                     framePacingTracker.recordLoopSample(
                         static_cast<double>(deltaSeconds),
@@ -8960,12 +9270,35 @@ int main(int argc, char** argv) {
                 std::cerr << "Frame render error: " << frameError << '\n';
                 return 1;
         }
+
+        if (benchmarkRunner.has_value() && benchmarkRunner->isFinished()) {
+            break;
+        }
     }
 
     const VkResult shutdownIdleRes = vkDeviceWaitIdle(logicalDevice->handle());
     if (shutdownIdleRes != VK_SUCCESS) {
         std::cerr << "Warning: vkDeviceWaitIdle on shutdown failed (VkResult "
                   << static_cast<int>(shutdownIdleRes) << ").\n";
+    }
+
+    if (benchmarkRunner.has_value()) {
+        if (benchmarkAborted || !benchmarkRunner->isFinished()) {
+            std::cerr << "[Benchmark] Aborted early at frame "
+                      << benchmarkRunner->currentFrame() << "/"
+                      << offroad::app::BenchmarkRunner::kTotalFrames << ".\n";
+            return 1;
+        }
+        std::cout << benchmarkRunner->formatSummaryTable();
+        if (cli.benchmark_out_path.has_value()) {
+            std::string jsonErr;
+            if (!benchmarkRunner->writeJsonReport(*cli.benchmark_out_path, jsonErr)) {
+                std::cerr << "[Benchmark] Error: " << jsonErr << '\n';
+                return 1;
+            }
+            std::cout << "[Benchmark] JSON report written to: "
+                      << cli.benchmark_out_path->string() << '\n';
+        }
     }
 
     if (audioSystem) {

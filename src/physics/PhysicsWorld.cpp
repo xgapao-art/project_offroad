@@ -837,6 +837,7 @@ struct PhysicsWorld::Impl {
     };
     RenderPoseSnapshot prev_render_pose{};
     RenderPoseSnapshot curr_render_pose{};
+    bool in_step_frame = false;
 
     void captureRenderPose(RenderPoseSnapshot& out) const noexcept {
         out.valid = false;
@@ -2555,6 +2556,11 @@ PhysicsStepResult PhysicsWorld::stepFrame(float frameDeltaSeconds) {
     impl_->accumulator += clamped;
 
     const float fixedDt = impl_->config.fixed_timestep_seconds;
+    struct ScopedStepFrameFlag {
+        bool& flag;
+        explicit ScopedStepFrameFlag(bool& f) noexcept : flag(f) { flag = true; }
+        ~ScopedStepFrameFlag() noexcept { flag = false; }
+    } stepFrameGuard(impl_->in_step_frame);
     while (impl_->accumulator >= fixedDt &&
            result.substeps_executed < impl_->config.max_substeps_per_frame) {
         if (!impl_->curr_render_pose.valid) {
@@ -4701,6 +4707,10 @@ bool PhysicsWorld::stepFixed(float dt) {
                 }
             }
         }
+    }
+
+    if (!impl_->in_step_frame) {
+        impl_->syncRenderPosesToCurrent();
     }
 
     return true;

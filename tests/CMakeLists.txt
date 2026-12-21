@@ -824,6 +824,23 @@ add_test(
     COMMAND wheel_tread_baker_tests
 )
 
+add_executable(benchmark_runner_tests
+    benchmark_runner_test.cpp
+)
+
+target_link_libraries(benchmark_runner_tests
+    PRIVATE
+        project_offroad_app
+        project_offroad_core
+        nlohmann_json::nlohmann_json
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "App.BenchmarkRunner"
+    COMMAND benchmark_runner_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

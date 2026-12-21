@@ -99,6 +99,9 @@ public:
     [[nodiscard]]
     bool consumeVehicleSwitchRequested() noexcept;
 
+    [[nodiscard]]
+    bool consumeEscapeKeyRequested() noexcept;
+
     /// Returns 0..4 for SDL_SCANCODE_1..5 (Auto levels 0-4), 5 for SDL_SCANCODE_6 (Hail mode).
     [[nodiscard]]
     std::optional<int> consumePrecipitationKeyRequested() noexcept;
@@ -162,6 +165,7 @@ private:
     bool diff_lock_toggle_requested_ = false;
     bool frame_pacing_diag_toggle_requested_ = false;
     bool vehicle_switch_requested_ = false;
+    bool escape_key_requested_ = false;
     std::optional<int> precipitation_key_requested_{};
     bool focused_ = true;
     bool mouse_look_active_ = false;

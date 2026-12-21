@@ -121,6 +121,10 @@ public:
 
     void toggleMode() noexcept;
     void setMode(CameraMode mode) noexcept;
+    void setFreeFlyLookAt(
+        const std::array<float, 3>& position,
+        const std::array<float, 3>& target
+    ) noexcept;
     void setThirdPersonConfig(const ThirdPersonCameraConfig& config) noexcept;
     void reset() noexcept;
 

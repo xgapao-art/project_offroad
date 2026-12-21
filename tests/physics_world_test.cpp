@@ -1808,6 +1808,58 @@ void testVehicleDamageBoulderImpactAndReset() {
     }
 }
 
+void testStepFixedSyncsInterpolatedRenderPose() {
+    std::string error;
+    TerrainConfig flatCfg{};
+    flatCfg.sample_count_x = 65;
+    flatCfg.sample_count_z = 65;
+    flatCfg.cell_size = 1.0f;
+    flatCfg.origin_x = -32.0f;
+    flatCfg.origin_z = -32.0f;
+    TerrainData flatTerrain{};
+    flatTerrain.config = flatCfg;
+    flatTerrain.heights.resize(static_cast<std::size_t>(flatCfg.sample_count_x) * flatCfg.sample_count_z, 0.0f);
+
+    auto world = PhysicsWorld::create(PhysicsConfig{}, error);
+    CHECK(world.has_value());
+    CHECK(world->createTerrainCollider(flatTerrain, error));
+    VehicleSuspensionConfig vCfg{};
+    vCfg.chassis.initial_position = {0.0f, 1.5f, 4.0f};
+    CHECK(world->createSuspendedVehicle(vCfg, error));
+    world->setPaused(false);
+    world->setFourWheelDrive(true);
+    world->setDriveTarget(0.85f);
+
+    // Step directly with stepFixed (as in --benchmark mode) without calling stepFrame().
+    for (int i = 0; i < 90; ++i) {
+        CHECK(world->stepFixed(1.0f / 60.0f));
+    }
+
+    const auto livePos = world->chassisPosition();
+    const auto interpPos = world->interpolatedChassisPosition();
+    const auto liveMat = world->chassisWorldMatrix();
+    const auto interpMat = world->interpolatedChassisWorldMatrix();
+
+    // Vehicle must have fallen to terrain and driven forward (-Z), and interpolated pose must match live pose.
+    CHECK(livePos[1] < 1.0f);
+    CHECK(livePos[2] < 3.0f);
+    CHECK(std::abs(interpPos[0] - livePos[0]) < 1.0e-4f);
+    CHECK(std::abs(interpPos[1] - livePos[1]) < 1.0e-4f);
+    CHECK(std::abs(interpPos[2] - livePos[2]) < 1.0e-4f);
+    CHECK(std::abs(interpMat[12] - liveMat[12]) < 1.0e-4f);
+    CHECK(std::abs(interpMat[13] - liveMat[13]) < 1.0e-4f);
+    CHECK(std::abs(interpMat[14] - liveMat[14]) < 1.0e-4f);
+
+    // Wheel interpolated matrices must also match live wheel transforms.
+    for (std::size_t w = 0; w < 4; ++w) {
+        const auto liveW = world->wheelWorldMatrix(w);
+        const auto interpW = world->interpolatedWheelWorldMatrix(w);
+        CHECK(std::abs(interpW[12] - liveW[12]) < 1.0e-4f);
+        CHECK(std::abs(interpW[13] - liveW[13]) < 1.0e-4f);
+        CHECK(std::abs(interpW[14] - liveW[14]) < 1.0e-4f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1831,6 +1883,7 @@ int main() {
     testWaterBuoyancyAndReset();
     testDrivetrain2H4HAndDiffLocks();
     testVehicleDamageBoulderImpactAndReset();
+    testStepFixedSyncsInterpolatedRenderPose();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

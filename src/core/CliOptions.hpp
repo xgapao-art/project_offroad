@@ -21,6 +21,11 @@ struct CliParseResult {
     bool vehicle_host_visible = false;
     bool verify_buffer_readback = false;
     bool frame_pacing_diag = false;
+    bool benchmark_mode = false;
+    std::optional<std::filesystem::path> benchmark_out_path;
+    bool benchmark_resolution_specified = false;
+    int benchmark_width = 0;
+    int benchmark_height = 0;
     GpuSelectionOverride gpu_override;
     std::optional<std::filesystem::path> asset_path;
     std::optional<std::string> vehicle_id;

@@ -18,6 +18,7 @@ struct SwapchainConfigRequest {
     int drawable_width = 0;
     int drawable_height = 0;
     bool vsync = true;
+    bool prefer_immediate_present = false;
 };
 
 struct SwapchainSettings {

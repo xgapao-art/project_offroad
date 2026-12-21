@@ -439,8 +439,31 @@ target_link_libraries(project_offroad_renderer
         PNG::PNG
 )
 
+add_library(project_offroad_app STATIC
+    src/app/BenchmarkRunner.cpp
+    src/app/BenchmarkRunner.hpp
+)
+
+target_include_directories(project_offroad_app
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(project_offroad_app
+    PUBLIC
+        project_offroad_renderer
+    PRIVATE
+        nlohmann_json::nlohmann_json
+        project_offroad_warnings
+)
+
 add_executable(project_offroad
     src/main.cpp
+)
+
+target_compile_definitions(project_offroad
+    PRIVATE
+        OFFROAD_BUILD_TYPE="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Unknown>"
 )
 
 add_executable(offroad_asset_inspect
@@ -455,6 +478,7 @@ target_link_libraries(offroad_asset_inspect
 
 target_link_libraries(project_offroad
     PRIVATE
+        project_offroad_app
         project_offroad_assets
         project_offroad_audio
         project_offroad_core

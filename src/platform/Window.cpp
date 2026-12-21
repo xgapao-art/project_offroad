@@ -228,6 +228,7 @@ Window::Window(Window&& other) noexcept
     , diff_lock_toggle_requested_(std::exchange(other.diff_lock_toggle_requested_, false))
     , frame_pacing_diag_toggle_requested_(std::exchange(other.frame_pacing_diag_toggle_requested_, false))
     , vehicle_switch_requested_(std::exchange(other.vehicle_switch_requested_, false))
+    , escape_key_requested_(std::exchange(other.escape_key_requested_, false))
     , precipitation_key_requested_(std::exchange(other.precipitation_key_requested_, std::nullopt))
     , focused_(std::exchange(other.focused_, false))
     , mouse_look_active_(std::exchange(other.mouse_look_active_, false))
@@ -260,6 +261,7 @@ Window& Window::operator=(Window&& other) noexcept {
         four_wheel_drive_toggle_requested_ = std::exchange(other.four_wheel_drive_toggle_requested_, false);
         diff_lock_toggle_requested_ = std::exchange(other.diff_lock_toggle_requested_, false);
         vehicle_switch_requested_ = std::exchange(other.vehicle_switch_requested_, false);
+        escape_key_requested_ = std::exchange(other.escape_key_requested_, false);
         frame_pacing_diag_toggle_requested_ = std::exchange(other.frame_pacing_diag_toggle_requested_, false);
         precipitation_key_requested_ = std::exchange(other.precipitation_key_requested_, std::nullopt);
         focused_ = std::exchange(other.focused_, false);
@@ -393,6 +395,9 @@ void Window::processEvent(const SDL_Event& event) {
                 if (event.key.key == SDLK_F4 &&
                     (event.key.mod & SDL_KMOD_ALT) != 0) {
                     should_close_ = true;
+                } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_ESCAPE) {
+                    escape_key_requested_ = true;
                 } else if (!event.key.repeat &&
                            event.key.scancode == SDL_SCANCODE_P) {
                     pause_toggle_requested_ = true;
@@ -559,6 +564,10 @@ bool Window::consumeFramePacingDiagToggleRequested() noexcept {
 
 bool Window::consumeVehicleSwitchRequested() noexcept {
     return std::exchange(vehicle_switch_requested_, false);
+}
+
+bool Window::consumeEscapeKeyRequested() noexcept {
+    return std::exchange(escape_key_requested_, false);
 }
 
 std::optional<int> Window::consumePrecipitationKeyRequested() noexcept {

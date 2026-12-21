@@ -70,6 +70,7 @@ bool selectSurfaceFormat(
 bool selectPresentMode(
     const std::vector<VkPresentModeKHR>& modes,
     bool vsync,
+    bool preferImmediate,
     VkPresentModeKHR& outMode,
     std::string& error,
     std::vector<std::string>& warnings
@@ -98,6 +99,21 @@ bool selectPresentMode(
         }
         outMode = modes[0];
         return true;
+    }
+
+    if (preferImmediate) {
+        if (hasMode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
+            outMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            return true;
+        }
+        if (hasMode(VK_PRESENT_MODE_MAILBOX_KHR)) {
+            outMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            return true;
+        }
+        if (hasMode(VK_PRESENT_MODE_FIFO_KHR)) {
+            outMode = VK_PRESENT_MODE_FIFO_KHR;
+            return true;
+        }
     }
 
     if (hasMode(VK_PRESENT_MODE_MAILBOX_KHR)) {
@@ -294,7 +310,7 @@ bool selectSwapchainSettings(
     if (!selectSurfaceFormat(request.formats, settings.surface_format, error)) {
         return false;
     }
-    if (!selectPresentMode(request.present_modes, request.vsync, settings.present_mode, error, warnings)) {
+    if (!selectPresentMode(request.present_modes, request.vsync, request.prefer_immediate_present, settings.present_mode, error, warnings)) {
         return false;
     }
     if (!selectImageCount(request.capabilities, settings.image_count, error)) {

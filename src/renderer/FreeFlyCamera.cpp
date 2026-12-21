@@ -231,6 +231,14 @@ void SceneCameraController::setMode(CameraMode mode) noexcept {
     mode_ = mode;
 }
 
+void SceneCameraController::setFreeFlyLookAt(
+    const std::array<float, 3>& position,
+    const std::array<float, 3>& target
+) noexcept {
+    mode_ = CameraMode::FreeFly;
+    free_fly_ = FreeFlyCamera::fromLookAt(position, target, free_fly_.worldUp());
+}
+
 void SceneCameraController::reset() noexcept {
     mode_ = CameraMode::FreeFly;
     free_fly_ = initial_free_fly_;

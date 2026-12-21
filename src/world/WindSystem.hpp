@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 namespace offroad::world {
 
@@ -51,6 +52,7 @@ public:
     void reset() noexcept;
     void update(float deltaSeconds) noexcept;
     void setAirTemperatureC(float tempC) noexcept;
+    void setGustOverrideMps(std::optional<float> gustMps) noexcept;
     void updateTemperatureInput(bool plusDown, bool minusDown, float deltaSeconds) noexcept;
 
     [[nodiscard]] const WindState& state() const noexcept;
@@ -64,6 +66,7 @@ private:
     bool prev_plus_down_ = false;
     bool prev_minus_down_ = false;
     float temp_hold_timer_sec_ = 0.0f;
+    std::optional<float> gust_override_mps_;
 };
 
 } // namespace offroad::world
