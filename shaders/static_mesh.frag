@@ -801,44 +801,60 @@ void main() {
             ? (smoothstep(0.014, 0.055, effDepth) * slopeCover * aboveWater)
             : 0.0;
 
-        vec4 terrainTrackData = vec4(0.0);
-        vec2 terrainTrackGradXZ = vec2(0.0);
-        vec2 terrainTrackSmearData = vec2(0.0);
-        evaluateProceduralTerrainMaterial(
-            inWorldPos.xz,
-            geomNormal,
-            snowGroundSuppress,
-            baseAlbedo,
-            shadingNormal,
-            terrainTrackData,
-            terrainTrackGradXZ,
-            terrainTrackSmearData,
-            terrainMudSlipGloss
-        );
-
-        // Over frozen lagoon surfaces, replace bare soil/gravel/mud substrate with cold blue-grey ice
-        // so thinning snow during re-snowing never exposes brown mud confetti speckles.
-        if (frozenSubstrateMask > 0.001) {
-            baseAlbedo = mix(baseAlbedo, vec3(0.16, 0.28, 0.37), frozenSubstrateMask);
-            shadingNormal = normalize(mix(shadingNormal, geomNormal, frozenSubstrateMask));
-            terrainMudSlipGloss *= (1.0 - frozenSubstrateMask);
-        }
-
+        float snowBlanket = 0.0;
+        float snowTrackPresence = 0.0;
         if (snowDepth > 0.001) {
             float patchNoise = noise3D(vec3(inWorldPos.xz * 2.1, 0.0)) * 0.65
                              + noise3D(vec3(inWorldPos.xz * 8.5, 1.0)) * 0.35;
             // Full smooth coverage by ~8-10 cm while thin dusting reveals high spots & deep cleared ruts reveal ground
-            float snowBlanket = smoothstep(0.010, 0.100, effDepth) * slopeCover * aboveWater;
+            snowBlanket = smoothstep(0.010, 0.100, effDepth) * slopeCover * aboveWater;
             terrainSnowMask = smoothstep(0.004, 0.042 + (1.0 - patchNoise) * 0.024, effDepth) * slopeCover * aboveWater;
+            snowTrackPresence = smoothstep(0.06, 0.34, compacted)
+                              * (1.0 - smoothstep(0.35, 0.85, max(0.0, snowDepth * (1.0 - cleared))));
+        }
 
+        vec4 terrainTrackData = vec4(0.0);
+        vec2 terrainTrackGradXZ = vec2(0.0);
+        vec2 terrainTrackSmearData = vec2(0.0);
+        // Early-out dry ground splatting (Voronoi pebbles, moss/grass/sand FBM, trackMask)
+        // when deep opaque snow completely blankets the pixel with no compacted track imprint.
+        bool opaqueDeepSnow = (snowGroundSuppress >= 0.995 &&
+                               snowBlanket >= 0.995 &&
+                               terrainSnowMask >= 0.995 &&
+                               snowTrackPresence <= 0.005);
+        if (!opaqueDeepSnow) {
+            evaluateProceduralTerrainMaterial(
+                inWorldPos.xz,
+                geomNormal,
+                snowGroundSuppress,
+                baseAlbedo,
+                shadingNormal,
+                terrainTrackData,
+                terrainTrackGradXZ,
+                terrainTrackSmearData,
+                terrainMudSlipGloss
+            );
+
+            // Over frozen lagoon surfaces, replace bare soil/gravel/mud substrate with cold blue-grey ice
+            // so thinning snow during re-snowing never exposes brown mud confetti speckles.
+            if (frozenSubstrateMask > 0.001) {
+                baseAlbedo = mix(baseAlbedo, vec3(0.16, 0.28, 0.37), frozenSubstrateMask);
+                shadingNormal = normalize(mix(shadingNormal, geomNormal, frozenSubstrateMask));
+                terrainMudSlipGloss *= (1.0 - frozenSubstrateMask);
+            }
+        } else {
+            baseAlbedo = vec3(0.0);
+            shadingNormal = geomNormal;
+            terrainMudSlipGloss = 0.0;
+        }
+
+        if (snowDepth > 0.001) {
             // Multi-scale world-space procedural snow normal: macro wind-blown sastrugi drifts,
             // medium pillowy waves, and distance-faded fine crystalline grain (flattened inside compacted ruts).
             float snowCamDist = length(scene.cameraPos.xyz - inWorldPos);
             float snowMidFade = 1.0 - smoothstep(22.0, 80.0, snowCamDist);
             float snowFineFade = 1.0 - smoothstep(7.0, 32.0, snowCamDist);
             float snowSparkleFade = 1.0 - smoothstep(3.0, 26.0, snowCamDist);
-            float snowTrackPresence = smoothstep(0.06, 0.34, compacted)
-                                    * (1.0 - smoothstep(0.35, 0.85, max(0.0, snowDepth * (1.0 - cleared))));
             float snowRutFlatten = clamp(max(smoothstep(0.05, 0.45, terrainTrackData.x) * snowTrackPresence, compacted * 0.85), 0.0, 1.0);
             float snowPowderWeight = 1.0 - snowRutFlatten * 0.72;
             float snowDriftHeight = 0.5;
@@ -854,15 +870,23 @@ void main() {
                 vec3 s2 = valueNoise2DGrad(windXZ * sScale2 + vec2(11.7, 2.3));
                 vec2 sastrugiGradXZ = kSnowWindRotT * (s1.yz * sScale1 * 0.095 + s2.yz * sScale2 * 0.036);
 
-                vec3 d2 = valueNoise2DGrad(inWorldPos.xz * 0.85 + vec2(4.7, 11.3));
-                vec2 pillowGradXZ = d2.yz * (0.85 * 0.028 * snowMidFade);
+                float d2Val = 0.5;
+                vec2 pillowGradXZ = vec2(0.0);
+                if (snowMidFade > 0.005) {
+                    vec3 d2 = valueNoise2DGrad(inWorldPos.xz * 0.85 + vec2(4.7, 11.3));
+                    d2Val = d2.x;
+                    pillowGradXZ = d2.yz * (0.85 * 0.028 * snowMidFade);
+                }
 
-                vec3 g1 = valueNoise2DGrad(inWorldPos.xz * 9.5 + vec2(1.9, 5.3));
-                vec3 g2 = valueNoise2DGrad(inWorldPos.xz * 23.0 + vec2(8.4, 14.1));
-                vec2 grainGradXZ = (g1.yz * 9.5 * 0.0065 + g2.yz * 23.0 * 0.0030) * snowFineFade * (0.60 + 0.40 * snowPowderWeight);
+                vec2 grainGradXZ = vec2(0.0);
+                if (snowFineFade > 0.005) {
+                    vec3 g1 = valueNoise2DGrad(inWorldPos.xz * 9.5 + vec2(1.9, 5.3));
+                    vec3 g2 = valueNoise2DGrad(inWorldPos.xz * 23.0 + vec2(8.4, 14.1));
+                    grainGradXZ = (g1.yz * 9.5 * 0.0065 + g2.yz * 23.0 * 0.0030) * snowFineFade * (0.60 + 0.40 * snowPowderWeight);
+                    snowGrainHeight = clamp(g1.x * 0.60 + g2.x * 0.40, 0.0, 1.0);
+                }
 
-                snowDriftHeight = clamp(s1.x * 0.55 + s2.x * 0.25 + d2.x * 0.20, 0.0, 1.0);
-                snowGrainHeight = clamp(g1.x * 0.60 + g2.x * 0.40, 0.0, 1.0);
+                snowDriftHeight = clamp(s1.x * 0.55 + s2.x * 0.25 + d2Val * 0.20, 0.0, 1.0);
 
                 vec2 totalSnowGradXZ = (sastrugiGradXZ + pillowGradXZ) * snowPowderWeight + grainGradXZ;
                 vec3 driftGradWorld = vec3(totalSnowGradXZ.x, 0.0, totalSnowGradXZ.y);

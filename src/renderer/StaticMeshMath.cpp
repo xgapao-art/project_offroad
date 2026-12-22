@@ -147,4 +147,58 @@ std::array<float, 16> computeDirectionalShadowViewProj(
     return mulMat4(lightProj, lightView);
 }
 
+FrustumPlanes extractFrustumPlanes(const std::array<float, 16>& m) noexcept {
+    auto row = [&](int r) noexcept -> std::array<float, 4> {
+        return {
+            m[static_cast<std::size_t>(0 * 4 + r)],
+            m[static_cast<std::size_t>(1 * 4 + r)],
+            m[static_cast<std::size_t>(2 * 4 + r)],
+            m[static_cast<std::size_t>(3 * 4 + r)]
+        };
+    };
+    const auto r0 = row(0);
+    const auto r1 = row(1);
+    const auto r2 = row(2);
+    const auto r3 = row(3);
+
+    auto normalizePlane = [](const std::array<float, 4>& p) noexcept -> std::array<float, 4> {
+        const float lenSq = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+        if (lenSq <= 1.0e-12f) {
+            return {0.0f, 0.0f, 0.0f, 1.0f};
+        }
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        return {p[0] * invLen, p[1] * invLen, p[2] * invLen, p[3] * invLen};
+    };
+
+    FrustumPlanes out{};
+    // Left:   w + x >= 0
+    out.planes[0] = normalizePlane({r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]});
+    // Right:  w - x >= 0
+    out.planes[1] = normalizePlane({r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]});
+    // Bottom: w + y >= 0
+    out.planes[2] = normalizePlane({r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]});
+    // Top:    w - y >= 0
+    out.planes[3] = normalizePlane({r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]});
+    // Near (Vulkan [0, 1] depth): z >= 0
+    out.planes[4] = normalizePlane({r2[0], r2[1], r2[2], r2[3]});
+    // Far:    w - z >= 0
+    out.planes[5] = normalizePlane({r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]});
+    return out;
+}
+
+bool isSphereInFrustum(
+    const FrustumPlanes& frustum,
+    const std::array<float, 3>& center,
+    float radius
+) noexcept {
+    const float safeR = (radius > 0.0f) ? radius : 0.0f;
+    for (const auto& p : frustum.planes) {
+        const float dist = p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3];
+        if (dist < -safeR) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace offroad::renderer

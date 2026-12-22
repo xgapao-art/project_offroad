@@ -91,12 +91,53 @@ void testOrthographicVulkan() {
     CHECK(approx(topPoint[1], -1.0f)); // Vulkan Y-flip
 }
 
+void testFrustumAndShadowBoxCulling() {
+    // 1. Perspective camera frustum: eye at (0, 2, 10) looking toward (0, 2, 0), near=0.5, far=100
+    constexpr float kFov45 = 3.14159265358979323846f * 0.25f;
+    const auto view = lookAt({0.0f, 2.0f, 10.0f}, {0.0f, 2.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    const auto proj = perspectiveVulkan(kFov45, 16.0f / 9.0f, 0.5f, 100.0f);
+    const auto frustum = extractFrustumPlanes(mulMat4(proj, view));
+
+    // Inside center
+    CHECK(isSphereInFrustum(frustum, {0.0f, 2.0f, 0.0f}, 1.0f));
+    // Behind camera (z = 15, radius = 2 -> far behind near plane at z = 9.5)
+    CHECK(!isSphereInFrustum(frustum, {0.0f, 2.0f, 15.0f}, 2.0f));
+    // Beyond far plane (z = -95 -> distance 105 > 100)
+    CHECK(!isSphereInFrustum(frustum, {0.0f, 2.0f, -95.0f}, 1.0f));
+    // Far left / right outside frustum at z = 0 (distance 10 -> half-width ~7.36)
+    CHECK(!isSphereInFrustum(frustum, {-20.0f, 2.0f, 0.0f}, 1.0f));
+    CHECK(!isSphereInFrustum(frustum, {20.0f, 2.0f, 0.0f}, 1.0f));
+    // Boundary intersection: sphere outside center at x = 8.5, but radius 2.5 overlaps frustum edge
+    CHECK(isSphereInFrustum(frustum, {8.5f, 2.0f, 0.0f}, 2.5f));
+    // Above / below frustum
+    CHECK(!isSphereInFrustum(frustum, {0.0f, 18.0f, 0.0f}, 1.0f));
+    CHECK(!isSphereInFrustum(frustum, {0.0f, -14.0f, 0.0f}, 1.0f));
+
+    // 2. Directional shadow orthographic box culling (28 m half-extent around origin)
+    constexpr float kLightDirLen = 0.99644368f;
+    const std::array<float, 3> sunDir{
+        -0.75f / kLightDirLen,
+        0.40f / kLightDirLen,
+        0.52f / kLightDirLen
+    };
+    const auto shadowVp = computeDirectionalShadowViewProj({0.0f, 0.0f, 0.0f}, sunDir, 28.0f);
+    const auto shadowFrustum = extractFrustumPlanes(shadowVp);
+
+    // Inside shadow box
+    CHECK(isSphereInFrustum(shadowFrustum, {0.0f, 4.5f, 0.0f}, 8.5f));
+    // Tall caster near shadow-box edge kept by generous 11 m caster padding
+    CHECK(isSphereInFrustum(shadowFrustum, {32.0f, 4.5f, 0.0f}, 11.0f));
+    // Far outside shadow box (75 m away) cleanly culled
+    CHECK(!isSphereInFrustum(shadowFrustum, {75.0f, 4.5f, 75.0f}, 11.0f));
+}
+
 } // namespace
 
 int main() {
     testMulMat4();
     testLookAtAndPerspectiveVulkan();
     testOrthographicVulkan();
+    testFrustumAndShadowBoxCulling();
 
     {
         constexpr float kLightDirLen = 0.99644368f;

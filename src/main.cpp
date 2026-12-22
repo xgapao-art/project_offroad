@@ -5551,6 +5551,8 @@ int main(int argc, char** argv) {
     std::vector<offroad::renderer::OverlayVertex> overlayVertices(kMaxOverlayVertices);
     std::array<char, 4096> overlayTextBuf{};
     std::size_t overlayVertexCount = 0;
+    std::uint64_t overlayRevision = 1u;
+    std::array<std::uint64_t, offroad::renderer::kDefaultFramesInFlight> uploadedOverlayRevision{0u, 0u};
     std::uint32_t lastOverlayFps = std::numeric_limits<std::uint32_t>::max();
     bool lastOverlayHasSample = false;
     bool lastOverlayPaused = true;
@@ -5988,6 +5990,7 @@ int main(int argc, char** argv) {
         lastOverlayDiag = showDiag;
         lastOverlayPlacement = showPlacement;
         lastOverlayCamMode = camera.mode();
+        ++overlayRevision;
     };
     std::size_t lastBenchOverlayPhase = std::numeric_limits<std::size_t>::max();
     auto rebuildBenchmarkOverlayVertices = [&](
@@ -6064,6 +6067,7 @@ int main(int argc, char** argv) {
         lastOverlayHasSample = hasSample;
         lastOverlayFps = fpsValue;
         lastBenchOverlayPhase = action ? action->phase_index : std::numeric_limits<std::size_t>::max();
+        ++overlayRevision;
     };
     if (cli.benchmark_mode) {
         rebuildBenchmarkOverlayVertices(nullptr, false, 0);
@@ -6986,8 +6990,19 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Cache post-step physics snapshots ONCE per frame to avoid 9x vehicleTelemetry(),
+        // 4x heap-allocating destructibleTreePoses(), and 4x waterInteractionSample() queries.
+        const offroad::physics::VehicleTelemetry cachedTelemetry =
+            physicsWorld ? physicsWorld->vehicleTelemetry() : offroad::physics::VehicleTelemetry{};
+        const offroad::physics::WaterInteractionSample cachedWaterSample =
+            physicsWorld ? physicsWorld->waterInteractionSample() : offroad::physics::WaterInteractionSample{};
+        const std::vector<offroad::physics::DestructibleTreePose> cachedTreePoses =
+            (physicsWorld && physicsWorld->destructibleTreeCount() > 0)
+                ? physicsWorld->destructibleTreePoses()
+                : std::vector<offroad::physics::DestructibleTreePose>{};
+
         if (physicsWorld) {
-            const auto vt = physicsWorld->vehicleTelemetry();
+            const auto& vt = cachedTelemetry;
             const float rpmMin = activeSlot().spec.engine_min_rpm;
             const float rpmMax = std::max(rpmMin + 100.0f, activeSlot().spec.engine_max_rpm);
             const float rpmNorm = std::clamp((vt.engine_rpm - rpmMin) / (rpmMax - rpmMin), 0.0f, 1.0f);
@@ -7065,7 +7080,7 @@ int main(int argc, char** argv) {
             mudIn.paused = physicsWorld->isPaused();
             mudIn.chassis_world_matrix = smokeIn.chassis_world_matrix;
             mudIn.terrain = loadedTerrainData ? &*loadedTerrainData : nullptr;
-            const auto waterSample = physicsWorld->waterInteractionSample();
+            const auto& waterSample = cachedWaterSample;
             for (std::size_t wi = 0; wi < 4; ++wi) {
                 const auto& wt = vt.wheels[wi];
                 auto& mw = mudIn.wheels[wi];
@@ -7231,8 +7246,8 @@ int main(int argc, char** argv) {
                     );
                 }
 
-                if (physicsWorld->destructibleTreeCount() > 0 && !physicsWorld->isPaused()) {
-                    const auto poses = physicsWorld->destructibleTreePoses();
+                if (!cachedTreePoses.empty() && !physicsWorld->isPaused()) {
+                    const auto& poses = cachedTreePoses;
                     static thread_local std::vector<offroad::world::TreePoseInput> treePoseInputs;
                     treePoseInputs.resize(poses.size());
                     for (std::size_t ti = 0; ti < poses.size(); ++ti) {
@@ -7287,8 +7302,8 @@ int main(int argc, char** argv) {
             if (!proceduralTreeRenderables.empty() && !fallingLeavesVbs.empty() && fallingLeavesStaticIb.has_value()) {
                 if (!physicsWorld || !physicsWorld->isPaused()) {
                     static thread_local std::vector<std::uint8_t> treeStandingMask;
-                    if (physicsWorld && physicsWorld->destructibleTreeCount() > 0) {
-                        const auto poses = physicsWorld->destructibleTreePoses();
+                    if (!cachedTreePoses.empty()) {
+                        const auto& poses = cachedTreePoses;
                         treeStandingMask.resize(poses.size());
                         for (std::size_t ti = 0; ti < poses.size(); ++ti) {
                             treeStandingMask[ti] =
@@ -7329,7 +7344,7 @@ int main(int argc, char** argv) {
             auto* vHier = activeVehicle();
             vHier->setRootMatrix(physicsWorld->interpolatedChassisWorldMatrix());
             if (physicsWorld->hasVehicleConstraint()) {
-                const auto vtRender = physicsWorld->vehicleTelemetry();
+                const auto& vtRender = cachedTelemetry;
                 if (vtRender.is_articulated && vehicleRearFrameNodeIndex.has_value()) {
                     vHier->setNodeWorldMatrixOverride(
                         *vehicleRearFrameNodeIndex,
@@ -7417,7 +7432,7 @@ int main(int argc, char** argv) {
             if (physicsWorld && physicsWorld->hasChassisBody()) {
                 vehPos = physicsWorld->interpolatedChassisPosition();
                 vehFwd = physicsWorld->interpolatedChassisForward();
-                const auto vtCam = physicsWorld->vehicleTelemetry();
+                const auto& vtCam = cachedTelemetry;
                 if (vtCam.valid) {
                     camMotion.reverse_gear_active = (vtCam.current_gear < 0);
                     camMotion.forward_gear_active = (vtCam.current_gear > 0);
@@ -7644,8 +7659,8 @@ int main(int argc, char** argv) {
                 const float washStep = washRate * clampedDt;
                 const float splashWashStep = 0.35f * clampedDt;
 
-                const auto vtWet = physicsWorld ? physicsWorld->vehicleTelemetry() : offroad::physics::VehicleTelemetry{};
-                const auto waterIntWet = physicsWorld ? physicsWorld->waterInteractionSample() : offroad::physics::WaterInteractionSample{};
+                const auto& vtWet = cachedTelemetry;
+                const auto& waterIntWet = cachedWaterSample;
                 bool anyWheelInWater = false;
                 if (waterIntWet.valid) {
                     for (std::size_t w = 0; w < 4; ++w) {
@@ -8173,7 +8188,7 @@ int main(int argc, char** argv) {
                 }
             }
             bool anyWheelMud = false;
-            if (physicsWorld && physicsWorld->vehicleTelemetry().valid) {
+            if (physicsWorld && cachedTelemetry.valid) {
                 std::array<float, 16> rearChassisInvWorld = chassisInvWorld;
             if (activeSlot().spec.is_articulated && physicsWorld && physicsWorld->hasChassisBody()) {
                 const std::array<float, 16> rearWorld = physicsWorld->interpolatedRearChassisWorldMatrix();
@@ -8272,7 +8287,7 @@ int main(int argc, char** argv) {
             // Store active vehicle's actual wheel outer radius in tread_params[0].w for wheel-local radial wetness/mud
             sceneUniforms.tread_params[0][3] = std::max(0.10f, wheelRadiiFromAsset[0]);
             if (physicsWorld && activeSlot().spec.is_tracked) {
-                const auto vtScroll = physicsWorld->vehicleTelemetry();
+                const auto& vtScroll = cachedTelemetry;
                 const float bakedUvRep = activeSlot().tread_map.uv_repeats_per_m;
                 const float uvRep = (bakedUvRep > 0.05f) ? bakedUvRep : activeSlot().spec.track_uv_repeats_per_m;
                 sceneUniforms.track_uv_scroll[0] = vtScroll.track_scroll_dist_m[0] * uvRep;
@@ -8328,7 +8343,7 @@ int main(int argc, char** argv) {
         vehicleDrawCommands.clear();
         bool headlightsBroken = false;
         {
-            const auto vtLights = physicsWorld ? physicsWorld->vehicleTelemetry() : offroad::physics::VehicleTelemetry{};
+            const auto& vtLights = cachedTelemetry;
             headlightsBroken = vtLights.valid && vtLights.damage.zone_front >= 0.45f;
             const float targetBrake = (vtLights.valid && vtLights.brake_lights_on) ? 1.0f : 0.0f;
             const float targetReverse = (vtLights.valid && vtLights.reverse_lights_on) ? 1.0f : 0.0f;
@@ -8336,6 +8351,9 @@ int main(int argc, char** argv) {
             brakeLightIntensity += (targetBrake - brakeLightIntensity) * lightAlpha;
             reverseLightIntensity += (targetReverse - reverseLightIntensity) * lightAlpha;
         }
+
+        const auto mainFrustum = offroad::renderer::extractFrustumPlanes(viewProj);
+        const auto shadowFrustum = offroad::renderer::extractFrustumPlanes(lightViewProj);
 
         auto appendPrimitiveDraw = [&](const UploadedPrimitive& prim, const offroad::vehicle::VehicleHierarchy* vHier, bool isVehicle) {
             const auto& modelMatrix = (prim.vehicle_node_index.has_value() && vHier)
@@ -8456,6 +8474,15 @@ int main(int argc, char** argv) {
             cmd.shadow_pipeline = prim.double_sided
                 ? doubleSidedShadowPipeline->handle()
                 : shadowPipeline->handle();
+            if (!isVehicle && !prim.is_terrain) {
+                const std::array<float, 3> propCenter{
+                    modelMatrix[12],
+                    modelMatrix[13] + 1.2f,
+                    modelMatrix[14]
+                };
+                cmd.skip_main = !offroad::renderer::isSphereInFrustum(mainFrustum, propCenter, 4.5f);
+                cmd.skip_shadow = !offroad::renderer::isSphereInFrustum(shadowFrustum, propCenter, 6.0f);
+            }
             if (isVehicle) {
                 vehicleDrawCommands.push_back(cmd);
             } else {
@@ -8477,14 +8504,21 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (physicsWorld && physicsWorld->destructibleTreeCount() > 0) {
-            const auto treePoses = physicsWorld->destructibleTreePoses();
+        if (!cachedTreePoses.empty()) {
+            const auto& treePoses = cachedTreePoses;
             for (std::size_t ti = 0; ti < treePoses.size(); ++ti) {
                 const auto& pose = treePoses[ti];
                 if (pose.state == offroad::physics::DestructibleTreeState::Removed ||
                     pose.fade_alpha <= 0.001f) {
                     continue;
                 }
+                const std::array<float, 3> treeCullCenter{
+                    pose.world_position[0],
+                    pose.world_position[1] + 4.5f,
+                    pose.world_position[2]
+                };
+                const bool treeInMain = offroad::renderer::isSphereInFrustum(mainFrustum, treeCullCenter, 8.5f);
+                const bool treeInShadow = offroad::renderer::isSphereInFrustum(shadowFrustum, treeCullCenter, 11.0f);
                 std::uint32_t fadeFlags = 0u;
                 if (pose.fade_alpha < 0.999f) {
                     const std::uint32_t fadeByte = static_cast<std::uint32_t>(
@@ -8529,7 +8563,8 @@ int main(int argc, char** argv) {
                             cmd.shadow_pipeline = sd.double_sided
                                 ? doubleSidedShadowPipeline->handle()
                                 : shadowPipeline->handle();
-                            cmd.skip_shadow = skipTreeShadow;
+                            cmd.skip_shadow = skipTreeShadow || !treeInShadow;
+                            cmd.skip_main = !treeInMain;
                             drawCommands.push_back(cmd);
                         }
                     }
@@ -8557,7 +8592,8 @@ int main(int argc, char** argv) {
                     cmd.shadow_pipeline = prim.double_sided
                         ? doubleSidedShadowPipeline->handle()
                         : shadowPipeline->handle();
-                    cmd.skip_shadow = skipTreeShadow;
+                    cmd.skip_shadow = skipTreeShadow || !treeInShadow;
+                    cmd.skip_main = !treeInMain;
                     drawCommands.push_back(cmd);
                 };
                 if (ti < proceduralTreeRenderables.size()) {
@@ -8703,8 +8739,15 @@ int main(int argc, char** argv) {
                 const std::array<float, 3>& col,
                 float roughness,
                 bool skipCubemap = false,
-                std::uint32_t extraFlags = 0u
+                std::uint32_t extraFlags = 0u,
+                float shadowRadius = 0.65f
             ) {
+                const std::array<float, 3> clodPos{modelMat[12], modelMat[13], modelMat[14]};
+                const bool inMain = offroad::renderer::isSphereInFrustum(mainFrustum, clodPos, shadowRadius);
+                const bool inShadow = offroad::renderer::isSphereInFrustum(shadowFrustum, clodPos, shadowRadius + 0.5f);
+                if (!inMain && !inShadow && skipCubemap) {
+                    return;
+                }
                 const auto& meshPrim = dirtClodPrimitives[variant % offroad::world::DirtClodSystem::kMeshVariantCount];
                 const auto lightMvp = offroad::renderer::mulMat4(lightViewProj, modelMat);
                 offroad::renderer::StaticMeshDrawCommand cmd;
@@ -8714,6 +8757,8 @@ int main(int argc, char** argv) {
                 cmd.pipeline = meshVariants.prop_opaque->handle();
                 cmd.shadow_pipeline = shadowPipeline->handle();
                 cmd.skip_cubemap = skipCubemap;
+                cmd.skip_main = !inMain;
+                cmd.skip_shadow = !inShadow;
                 std::memcpy(cmd.push_constants.model, modelMat.data(), sizeof(cmd.push_constants.model));
                 cmd.push_constants.base_color[0] = col[0];
                 cmd.push_constants.base_color[1] = col[1];
@@ -8784,6 +8829,8 @@ int main(int argc, char** argv) {
                     cmd.pipeline = meshVariants.prop_opaque->handle();
                     cmd.shadow_pipeline = shadowPipeline->handle();
                     cmd.skip_cubemap = true;
+                    cmd.skip_main = !offroad::renderer::isSphereInFrustum(mainFrustum, chunk.pos, 0.75f);
+                    cmd.skip_shadow = !offroad::renderer::isSphereInFrustum(shadowFrustum, chunk.pos, 1.0f);
                     std::memcpy(cmd.push_constants.model, slabMat.data(), sizeof(cmd.push_constants.model));
                     cmd.push_constants.base_color[0] = 0.80f;
                     cmd.push_constants.base_color[1] = 0.88f;
@@ -8956,7 +9003,7 @@ int main(int argc, char** argv) {
                 curHudLowRange = physicsWorld->isLowRange();
                 curHudFourWheelDrive = physicsWorld->isFourWheelDrive();
                 curHudDiffLocks = physicsWorld->isDiffLocksEnabled();
-                const auto vtHud = physicsWorld->vehicleTelemetry();
+                const auto& vtHud = cachedTelemetry;
                 if (vtHud.valid) {
                     curHudGear = vtHud.current_gear;
                     curHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(vtHud.chassis_speed_mps);
@@ -9004,6 +9051,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        const bool skipOverlayUpload =
+            (frameIdx < uploadedOverlayRevision.size() &&
+             uploadedOverlayRevision[frameIdx] == overlayRevision);
+        if (frameIdx < uploadedOverlayRevision.size()) {
+            uploadedOverlayRevision[frameIdx] = overlayRevision;
+        }
         const offroad::renderer::OverlayDrawData overlayDrawData{
             overlayPipeline->handle(),
             overlayPipeline->layout(),
@@ -9011,7 +9064,8 @@ int main(int argc, char** argv) {
             std::span<const offroad::renderer::OverlayVertex>(
                 overlayVertices.data(),
                 overlayVertexCount
-            )
+            ),
+            skipOverlayUpload
         };
 
         if (trackMask) {
@@ -9190,7 +9244,7 @@ int main(int argc, char** argv) {
             }
             offroad::renderer::WaterSimInput waterIn{};
             if (physicsWorld) {
-                const auto wsSample = physicsWorld->waterInteractionSample();
+                const auto& wsSample = cachedWaterSample;
                 waterIn.valid = wsSample.valid;
                 if (wsSample.valid) {
                     const auto interpChassis = physicsWorld->interpolatedChassisPosition();
@@ -9519,7 +9573,8 @@ int main(int argc, char** argv) {
             &precipDrawData,
             (snowMaskGpu.image != VK_NULL_HANDLE && snowUploadNeeded) ? &snowMaskUpload : nullptr,
             trackProfileMask ? &*trackProfileMask : nullptr,
-            gpuTimestampPtr
+            gpuTimestampPtr,
+            true // main.cpp already waited on frameSync->waitForFrame(frameIdx) above
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore

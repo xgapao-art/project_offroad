@@ -151,7 +151,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const PrecipitationDrawData* precipitation,
     const VehicleWetnessUploadData* snowMask,
     VulkanTrackMask* trackProfileMask,
-    const GpuTimestampPassConfig* gpuTimestamps
+    const GpuTimestampPassConfig* gpuTimestamps,
+    bool skipFrameFenceWait
 ) {
     return renderFrame(
         swapchain.handle(),
@@ -182,7 +183,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         precipitation,
         snowMask,
         trackProfileMask,
-        gpuTimestamps
+        gpuTimestamps,
+        skipFrameFenceWait
     );
 }
 
@@ -241,7 +243,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const PrecipitationDrawData* precipitation,
     const VehicleWetnessUploadData* snowMask,
     VulkanTrackMask* trackProfileMask,
-    const GpuTimestampPassConfig* gpuTimestamps
+    const GpuTimestampPassConfig* gpuTimestamps,
+    bool skipFrameFenceWait
 ) {
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
@@ -383,20 +386,22 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const bool collectTimings = timing_enabled_;
     using Clock = std::chrono::steady_clock;
 
-    const auto tWaitStart = collectTimings ? Clock::now() : Clock::time_point{};
-    const FenceWaitStatus frameWait = frameSync.waitForFrame(frameIndex, error);
-    if (collectTimings) {
-        last_frame_timings_.wait_fence_ms = durationMs(tWaitStart, Clock::now());
-    }
-    if (frameWait != FenceWaitStatus::Signaled) {
-        if (frameWait == FenceWaitStatus::Timeout && error.empty()) {
-            error = "Timed out waiting for frame fence.";
+    if (!skipFrameFenceWait) {
+        const auto tWaitStart = collectTimings ? Clock::now() : Clock::time_point{};
+        const FenceWaitStatus frameWait = frameSync.waitForFrame(frameIndex, error);
+        if (collectTimings) {
+            last_frame_timings_.wait_fence_ms = durationMs(tWaitStart, Clock::now());
         }
-        return FrameStatus::Error;
+        if (frameWait != FenceWaitStatus::Signaled) {
+            if (frameWait == FenceWaitStatus::Timeout && error.empty()) {
+                error = "Timed out waiting for frame fence.";
+            }
+            return FrameStatus::Error;
+        }
     }
 
     const auto tHostUploadStart = collectTimings ? Clock::now() : Clock::time_point{};
-    if (hasOverlayDraw) {
+    if (hasOverlayDraw && !overlay->skip_upload) {
         const auto vertexBytes = std::as_bytes(overlay->vertices);
         const std::span<const std::uint8_t> byteSpan(
             reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
@@ -1192,7 +1197,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         VkBuffer boundMainVb = VK_NULL_HANDLE;
         VkBuffer boundMainIb = VK_NULL_HANDLE;
         for (const auto& draw : drawBatch->commands) {
-            if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
+            if (draw.skip_main ||
+                draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
                 draw.index_count == 0) {
                 continue;
             }

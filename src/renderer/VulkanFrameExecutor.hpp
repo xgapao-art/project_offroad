@@ -42,6 +42,7 @@ struct StaticMeshDrawCommand {
     VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
     bool skip_cubemap = false;
     bool skip_shadow = false;
+    bool skip_main = false;
     std::uint32_t first_index = 0;
 };
 
@@ -66,6 +67,7 @@ struct OverlayDrawData {
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     std::span<VulkanBuffer> frame_vertex_buffers;
     std::span<const OverlayVertex> vertices;
+    bool skip_upload = false;
 };
 
 struct SmokeDrawData {
@@ -409,7 +411,8 @@ public:
         const PrecipitationDrawData* precipitation = nullptr,
         const VehicleWetnessUploadData* snowMask = nullptr,
         VulkanTrackMask* trackProfileMask = nullptr,
-        const GpuTimestampPassConfig* gpuTimestamps = nullptr
+        const GpuTimestampPassConfig* gpuTimestamps = nullptr,
+        bool skipFrameFenceWait = false
     );
 
     [[nodiscard]]
@@ -454,7 +457,8 @@ public:
         const PrecipitationDrawData* precipitation = nullptr,
         const VehicleWetnessUploadData* snowMask = nullptr,
         VulkanTrackMask* trackProfileMask = nullptr,
-        const GpuTimestampPassConfig* gpuTimestamps = nullptr
+        const GpuTimestampPassConfig* gpuTimestamps = nullptr,
+        bool skipFrameFenceWait = false
     );
 
     [[nodiscard]]
