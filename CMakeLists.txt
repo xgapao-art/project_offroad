@@ -338,10 +338,14 @@ add_library(project_offroad_physics STATIC
     src/physics/PhysicsWorld.hpp
     src/physics/VehicleDamageState.cpp
     src/physics/VehicleDamageState.hpp
+    src/physics/VehicleDriveAndTelemetry.cpp
+    src/physics/VehicleDriveAndTelemetry.hpp
     src/physics/VehicleEnvironmentForces.cpp
     src/physics/VehicleEnvironmentForces.hpp
     src/physics/VehicleRigBuilder.cpp
     src/physics/VehicleRigBuilder.hpp
+    src/physics/WheelTerrainInteraction.cpp
+    src/physics/WheelTerrainInteraction.hpp
 )
 
 target_include_directories(project_offroad_physics
