@@ -330,8 +330,12 @@ target_link_libraries(project_offroad_vehicle
 )
 
 add_library(project_offroad_physics STATIC
+    src/physics/JoltLayers.cpp
+    src/physics/JoltLayers.hpp
     src/physics/PhysicsWorld.cpp
     src/physics/PhysicsWorld.hpp
+    src/physics/VehicleDamageState.cpp
+    src/physics/VehicleDamageState.hpp
 )
 
 target_include_directories(project_offroad_physics

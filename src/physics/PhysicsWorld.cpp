@@ -1,14 +1,14 @@
 #include "physics/PhysicsWorld.hpp"
+#include "physics/JoltLayers.hpp"
+#include "physics/VehicleDamageState.hpp"
 
 #include <Jolt/Jolt.h>
 
-#include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
-#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
@@ -19,9 +19,7 @@
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
-#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
-#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
@@ -31,13 +29,10 @@
 #include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
 #include <Jolt/Physics/Vehicle/VehicleConstraint.h>
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
-#include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdarg>
-#include <cstdio>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -52,278 +47,6 @@ constexpr float kBaseReverseGearRatio = -2.80f;
 constexpr float kLowRangeRatio = 4.0f;
 constexpr JPH::uint64 kUserDataChassis = 1u;
 constexpr JPH::uint64 kUserDataTreeBase = 0x10000u;
-
-namespace Layers {
-static constexpr JPH::ObjectLayer NON_MOVING = 0;
-static constexpr JPH::ObjectLayer MOVING = 1;
-static constexpr JPH::ObjectLayer NO_COLLISION = 2;
-static constexpr JPH::ObjectLayer NUM_LAYERS = 3;
-} // namespace Layers
-
-namespace BroadPhaseLayers {
-static constexpr JPH::BroadPhaseLayer NON_MOVING(0);
-static constexpr JPH::BroadPhaseLayer MOVING(1);
-static constexpr JPH::uint NUM_LAYERS = 2;
-} // namespace BroadPhaseLayers
-
-class BPLayerInterfaceImpl final : public JPH::BroadPhaseLayerInterface {
-public:
-    BPLayerInterfaceImpl() noexcept {
-        object_to_broad_phase_[Layers::NON_MOVING] = BroadPhaseLayers::NON_MOVING;
-        object_to_broad_phase_[Layers::MOVING] = BroadPhaseLayers::MOVING;
-        object_to_broad_phase_[Layers::NO_COLLISION] = BroadPhaseLayers::NON_MOVING;
-    }
-
-    JPH::uint GetNumBroadPhaseLayers() const override {
-        return BroadPhaseLayers::NUM_LAYERS;
-    }
-
-    JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer inLayer) const override {
-        JPH_ASSERT(inLayer < Layers::NUM_LAYERS);
-        return object_to_broad_phase_[inLayer];
-    }
-
-#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
-    const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer inLayer) const override {
-        switch (static_cast<JPH::BroadPhaseLayer::Type>(inLayer)) {
-            case static_cast<JPH::BroadPhaseLayer::Type>(BroadPhaseLayers::NON_MOVING):
-                return "NON_MOVING";
-            case static_cast<JPH::BroadPhaseLayer::Type>(BroadPhaseLayers::MOVING):
-                return "MOVING";
-            default:
-                return "INVALID";
-        }
-    }
-#endif
-
-private:
-    JPH::BroadPhaseLayer object_to_broad_phase_[Layers::NUM_LAYERS];
-};
-
-class ObjectVsBroadPhaseLayerFilterImpl final : public JPH::ObjectVsBroadPhaseLayerFilter {
-public:
-    bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::BroadPhaseLayer inLayer2) const override {
-        switch (inLayer1) {
-            case Layers::NON_MOVING:
-                return inLayer2 == BroadPhaseLayers::MOVING;
-            case Layers::MOVING:
-                return true;
-            case Layers::NO_COLLISION:
-            default:
-                return false;
-        }
-    }
-};
-
-class ObjectLayerPairFilterImpl final : public JPH::ObjectLayerPairFilter {
-public:
-    bool ShouldCollide(JPH::ObjectLayer inObject1, JPH::ObjectLayer inObject2) const override {
-        switch (inObject1) {
-            case Layers::NON_MOVING:
-                return inObject2 == Layers::MOVING;
-            case Layers::MOVING:
-                return inObject2 == Layers::NON_MOVING || inObject2 == Layers::MOVING;
-            case Layers::NO_COLLISION:
-            default:
-                return false;
-        }
-    }
-};
-
-void joltTraceImpl(const char* inFmt, ...) {
-    va_list list;
-    va_start(list, inFmt);
-    char buffer[1024];
-    std::vsnprintf(buffer, sizeof(buffer), inFmt, list);
-    va_end(list);
-    std::fprintf(stderr, "[Jolt] %s\n", buffer);
-}
-
-#ifdef JPH_ENABLE_ASSERTS
-bool joltAssertFailedImpl(
-    const char* inExpression,
-    const char* inMessage,
-    const char* inFile,
-    JPH::uint inLine
-) {
-    std::fprintf(
-        stderr,
-        "[Jolt Assert] %s:%u: (%s) %s\n",
-        inFile,
-        inLine,
-        inExpression,
-        inMessage ? inMessage : ""
-    );
-    return true;
-}
-#endif
-
-std::mutex g_joltLifecycleMutex;
-std::size_t g_joltRefCount = 0;
-
-void acquireJoltRuntime() {
-    std::lock_guard<std::mutex> lock(g_joltLifecycleMutex);
-    if (g_joltRefCount == 0) {
-        JPH::RegisterDefaultAllocator();
-        JPH::Trace = joltTraceImpl;
-        JPH_IF_ENABLE_ASSERTS(JPH::AssertFailed = joltAssertFailedImpl;)
-        JPH::Factory::sInstance = new JPH::Factory();
-        JPH::RegisterTypes();
-    }
-    ++g_joltRefCount;
-}
-
-void releaseJoltRuntime() noexcept {
-    std::lock_guard<std::mutex> lock(g_joltLifecycleMutex);
-    if (g_joltRefCount == 0) {
-        return;
-    }
-    --g_joltRefCount;
-    if (g_joltRefCount == 0) {
-        JPH::UnregisterTypes();
-        delete JPH::Factory::sInstance;
-        JPH::Factory::sInstance = nullptr;
-    }
-}
-
-std::array<float, 16> toColumnMajorArray(const JPH::RMat44& mat) noexcept {
-    std::array<float, 16> out{};
-    for (int col = 0; col < 4; ++col) {
-        const JPH::Vec4 c = mat.GetColumn4(col);
-        out[static_cast<std::size_t>(col) * 4 + 0] = c.GetX();
-        out[static_cast<std::size_t>(col) * 4 + 1] = c.GetY();
-        out[static_cast<std::size_t>(col) * 4 + 2] = c.GetZ();
-        out[static_cast<std::size_t>(col) * 4 + 3] = c.GetW();
-    }
-    return out;
-}
-
-bool buildJoltShapeFromColliders(
-    const std::vector<offroad::assets::AssetColliderPart>& colliders,
-    bool allowMeshShape,
-    JPH::RefConst<JPH::Shape>& outShape,
-    std::string& error
-) {
-    if (colliders.empty()) {
-        error = "Collider list is empty.";
-        return false;
-    }
-
-    std::vector<JPH::Ref<JPH::ShapeSettings>> subSettings;
-    subSettings.reserve(colliders.size());
-
-    for (const auto& part : colliders) {
-        using Kind = offroad::assets::ColliderShapeKind;
-        switch (part.kind) {
-            case Kind::ConvexHull: {
-                if (part.vertices.size() < 4) {
-                    error = "COL_CONVEX '" + part.node_name + "' requires at least 4 vertices.";
-                    return false;
-                }
-                JPH::Array<JPH::Vec3> pts;
-                pts.reserve(part.vertices.size());
-                for (const auto& v : part.vertices) {
-                    pts.push_back(JPH::Vec3(v[0], v[1], v[2]));
-                }
-                auto* hull = new JPH::ConvexHullShapeSettings(pts, 0.03f);
-                subSettings.emplace_back(hull);
-                break;
-            }
-            case Kind::Box: {
-                if (!part.bounds.valid) {
-                    error = "COL_BOX '" + part.node_name + "' has invalid bounds.";
-                    return false;
-                }
-                const JPH::Vec3 bmin(part.bounds.min[0], part.bounds.min[1], part.bounds.min[2]);
-                const JPH::Vec3 bmax(part.bounds.max[0], part.bounds.max[1], part.bounds.max[2]);
-                const JPH::Vec3 center = 0.5f * (bmin + bmax);
-                const JPH::Vec3 halfExtents(
-                    std::max(0.5f * (bmax.GetX() - bmin.GetX()), 1.0e-3f),
-                    std::max(0.5f * (bmax.GetY() - bmin.GetY()), 1.0e-3f),
-                    std::max(0.5f * (bmax.GetZ() - bmin.GetZ()), 1.0e-3f)
-                );
-                auto* box = new JPH::BoxShapeSettings(halfExtents);
-                auto* translated = new JPH::RotatedTranslatedShapeSettings(
-                    center, JPH::Quat::sIdentity(), box
-                );
-                subSettings.emplace_back(translated);
-                break;
-            }
-            case Kind::Capsule: {
-                if (!part.bounds.valid) {
-                    error = "COL_CAPSULE '" + part.node_name + "' has invalid bounds.";
-                    return false;
-                }
-                const JPH::Vec3 bmin(part.bounds.min[0], part.bounds.min[1], part.bounds.min[2]);
-                const JPH::Vec3 bmax(part.bounds.max[0], part.bounds.max[1], part.bounds.max[2]);
-                const JPH::Vec3 center = 0.5f * (bmin + bmax);
-                const float sizeX = std::max(bmax.GetX() - bmin.GetX(), 2.0e-3f);
-                const float sizeY = std::max(bmax.GetY() - bmin.GetY(), 2.0e-3f);
-                const float sizeZ = std::max(bmax.GetZ() - bmin.GetZ(), 2.0e-3f);
-                const float radius = std::max(0.25f * (sizeX + sizeZ), 1.0e-3f);
-                const float halfHeight = std::max(0.5f * sizeY - radius, 1.0e-4f);
-                auto* cap = new JPH::CapsuleShapeSettings(halfHeight, radius);
-                auto* translated = new JPH::RotatedTranslatedShapeSettings(
-                    center, JPH::Quat::sIdentity(), cap
-                );
-                subSettings.emplace_back(translated);
-                break;
-            }
-            case Kind::Mesh: {
-                if (!allowMeshShape) {
-                    error = "COL_MESH '" + part.node_name + "' is only supported for static bodies.";
-                    return false;
-                }
-                if (part.vertices.empty() || part.indices.size() < 3) {
-                    error = "COL_MESH '" + part.node_name + "' has insufficient geometry.";
-                    return false;
-                }
-                JPH::VertexList verts;
-                verts.reserve(part.vertices.size());
-                for (const auto& v : part.vertices) {
-                    verts.push_back(JPH::Float3(v[0], v[1], v[2]));
-                }
-                JPH::IndexedTriangleList tris;
-                tris.reserve(part.indices.size() / 3);
-                for (std::size_t k = 0; k + 2 < part.indices.size(); k += 3) {
-                    tris.push_back(JPH::IndexedTriangle(
-                        part.indices[k], part.indices[k + 1], part.indices[k + 2]
-                    ));
-                }
-                auto* mesh = new JPH::MeshShapeSettings(std::move(verts), std::move(tris));
-                subSettings.emplace_back(mesh);
-                break;
-            }
-            case Kind::None:
-            default:
-                error = "Unsupported collider kind for '" + part.node_name + "'.";
-                return false;
-        }
-    }
-
-    if (subSettings.size() == 1) {
-        const JPH::ShapeSettings::ShapeResult res = subSettings[0]->Create();
-        if (res.HasError()) {
-            error = std::string("Jolt collider shape creation failed: ") + res.GetError().c_str();
-            return false;
-        }
-        outShape = res.Get();
-        return true;
-    }
-
-    JPH::StaticCompoundShapeSettings compound;
-    compound.SetEmbedded();
-    for (const auto& sub : subSettings) {
-        compound.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), sub.GetPtr());
-    }
-    const JPH::ShapeSettings::ShapeResult res = compound.Create();
-    if (res.HasError()) {
-        error = std::string("Jolt StaticCompoundShape creation failed: ") + res.GetError().c_str();
-        return false;
-    }
-    outShape = res.Get();
-    return true;
-}
 
 } // namespace
 
@@ -691,122 +414,30 @@ struct PhysicsWorld::Impl {
         }
     };
     WheelBodyFilter wheel_body_filter{};
-    struct PendingVehicleImpactEvent {
-        std::array<float, 3> local_pos{0.0f, 0.0f, 0.0f};
-        std::array<float, 3> local_inward_dir{0.0f, 0.0f, 1.0f};
-        float closing_speed_mps = 0.0f;
-        float impulse_ns = 0.0f;
-    };
     std::mutex tree_contact_mutex;
     std::vector<TreeContactEvent> pending_tree_contacts;
     std::vector<PendingVehicleImpactEvent> pending_damage_impacts;
     std::vector<TreeContactEvent> scratch_tree_contacts;
     std::vector<PendingVehicleImpactEvent> scratch_damage_impacts;
     VehicleDamageState damage_state{};
-    std::uint32_t damage_next_slot = 0;
+    VehicleDamageTracker damage_tracker{};
 
     void resetDamage() noexcept {
-        damage_state = VehicleDamageState{};
-        damage_next_slot = 0;
+        damage_tracker.reset(damage_state);
         std::lock_guard<std::mutex> lock(tree_contact_mutex);
         pending_damage_impacts.clear();
     }
 
     void applyDamageImpact(const PendingVehicleImpactEvent& ev) noexcept {
-        const float speedFactor = std::clamp((ev.closing_speed_mps - 2.2f) / 10.0f, 0.08f, 1.0f);
-        const float impFactor = std::clamp(ev.impulse_ns / std::max(1.0f, chassis_mass_kg * 9.5f), 0.08f, 1.0f);
-        const float strength = std::clamp(speedFactor * 0.60f + impFactor * 0.40f, 0.08f, 1.0f);
-        const float sizeScale = std::clamp(chassis_config.half_extents[0] / 0.935f, 0.85f, 1.85f);
-        const float radius = std::clamp((0.50f + strength * 0.65f) * sizeScale, 0.45f, 1.25f);
-
-        damage_state.impact_count++;
-        int mergeIdx = -1;
-        for (std::size_t s = 0; s < kMaxDamageImpacts; ++s) {
-            const auto& slot = damage_state.impacts[s];
-            if (slot.strength <= 0.001f) {
-                continue;
-            }
-            const float dx = slot.local_pos[0] - ev.local_pos[0];
-            const float dy = slot.local_pos[1] - ev.local_pos[1];
-            const float dz = slot.local_pos[2] - ev.local_pos[2];
-            if (dx * dx + dy * dy + dz * dz < (0.55f * 0.55f)) {
-                mergeIdx = static_cast<int>(s);
-                break;
-            }
-        }
-        if (mergeIdx >= 0) {
-            auto& slot = damage_state.impacts[static_cast<std::size_t>(mergeIdx)];
-            slot.strength = std::min(1.0f, slot.strength + strength * 0.75f);
-            slot.radius_m = std::max(slot.radius_m, radius);
-        } else {
-            const std::size_t idx = damage_next_slot % kMaxDamageImpacts;
-            damage_next_slot = (damage_next_slot + 1u) % static_cast<std::uint32_t>(kMaxDamageImpacts);
-            auto& slot = damage_state.impacts[idx];
-            slot.local_pos = ev.local_pos;
-            slot.local_inward_dir = ev.local_inward_dir;
-            slot.radius_m = radius;
-            slot.strength = strength;
-        }
-
-        // Aggregate directional zones (vehicle forward = -Z, right = +X)
-        if (ev.local_pos[2] < -0.25f) {
-            damage_state.zone_front = std::min(1.0f, damage_state.zone_front + strength * 0.85f);
-        } else if (ev.local_pos[2] > 0.25f) {
-            damage_state.zone_rear = std::min(1.0f, damage_state.zone_rear + strength * 0.85f);
-        }
-        if (ev.local_pos[0] < -0.20f) {
-            damage_state.zone_left = std::min(1.0f, damage_state.zone_left + strength * 0.85f);
-        } else if (ev.local_pos[0] > 0.20f) {
-            damage_state.zone_right = std::min(1.0f, damage_state.zone_right + strength * 0.85f);
-        }
-
-        if (is_tracked) {
-            const std::size_t side = (ev.local_pos[0] < 0.0f) ? 0u : 1u;
-            damage_state.track_damage[side] = std::min(1.0f, damage_state.track_damage[side] + strength * 0.55f);
-        } else if (initial_vehicle_config.has_value()) {
-            const float wheelScale = std::clamp(wheel_radii[0] / 0.389f, 0.7f, 2.5f);
-            const float hitRadSq = (1.55f * wheelScale) * (1.55f * wheelScale);
-            for (std::size_t wi = 0; wi < 4; ++wi) {
-                const auto& wp = initial_vehicle_config->wheels[wi].attachment_position;
-                const float dx = ev.local_pos[0] - wp[0];
-                const float dy = ev.local_pos[1] - wp[1];
-                const float dz = ev.local_pos[2] - wp[2];
-                const float dSq = dx * dx + dy * dy + dz * dz;
-                if (dSq <= hitRadSq) {
-                    const float falloff = 1.0f - std::sqrt(dSq) / std::sqrt(hitRadSq);
-                    const float wheelDmg = strength * (0.35f + 0.65f * falloff);
-                    auto& wd = damage_state.wheels[wi];
-                    wd.health = std::clamp(wd.health - wheelDmg * 0.72f, 0.0f, 1.0f);
-                    if (wd.health < 0.85f) {
-                        wd.tire_deflation = std::clamp((0.85f - wd.health) / 0.55f, 0.0f, 1.0f);
-                    }
-                    const float signX = (wp[0] < 0.0f) ? -1.0f : 1.0f;
-                    const float camberDelta = (ev.local_inward_dir[0] * signX < 0.0f ? -1.0f : 1.0f) * wheelDmg * 0.16f;
-                    const float toeDelta = (ev.local_inward_dir[2] > 0.0f ? -signX : signX) * wheelDmg * 0.14f;
-                    wd.bent_camber_rad = std::clamp(wd.bent_camber_rad + camberDelta, -0.24f, 0.24f);
-                    wd.bent_toe_rad = std::clamp(wd.bent_toe_rad + toeDelta, -0.20f, 0.20f);
-                }
-            }
-        }
-
-        // Phase 2 severe frontal wreckage / engine disable (heavier armored/tractor vehicles have higher thresholds)
-        if (ev.local_pos[2] < -0.25f) {
-            const float massRatio = std::clamp(chassis_mass_kg / 1900.0f, 0.5f, 8.0f);
-            const float engineDmgScale = is_tracked ? 0.45f : ((massRatio > 2.0f) ? 0.55f : 1.0f);
-            const float engineZoneThresh = is_tracked ? 0.95f : ((massRatio > 2.0f) ? 0.90f : 0.70f);
-            const float jamZoneThresh = (massRatio > 2.0f) ? 0.95f : 0.80f;
-            damage_state.engine_health = std::clamp(
-                damage_state.engine_health - strength * 0.85f * engineDmgScale,
-                0.0f,
-                1.0f
-            );
-            if (damage_state.zone_front >= engineZoneThresh || damage_state.engine_health <= 0.10f) {
-                damage_state.engine_disabled = true;
-            }
-            if (!is_tracked && damage_state.zone_front >= jamZoneThresh) {
-                damage_state.front_wheels_jammed = true;
-            }
-        }
+        damage_tracker.applyImpact(
+            damage_state,
+            ev,
+            chassis_mass_kg,
+            chassis_config.half_extents[0],
+            is_tracked,
+            initial_vehicle_config.has_value() ? &(*initial_vehicle_config) : nullptr,
+            wheel_radii
+        );
     }
     std::vector<DestructibleTreeRecord> destructible_trees;
     std::vector<TreeUprootEvent> pending_tree_uproot_events;
@@ -5426,8 +5057,7 @@ bool PhysicsWorld::resetScene(std::string& error) {
         std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
         impl_->pending_tree_contacts.clear();
         impl_->pending_damage_impacts.clear();
-        impl_->damage_state = VehicleDamageState{};
-        impl_->damage_next_slot = 0;
+        impl_->damage_tracker.reset(impl_->damage_state);
     }
     impl_->pending_tree_uproot_events.clear();
     for (std::size_t i = 0; i < impl_->destructible_trees.size(); ++i) {
