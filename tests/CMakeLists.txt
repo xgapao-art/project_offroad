@@ -841,6 +841,21 @@ add_test(
     COMMAND benchmark_runner_tests
 )
 
+add_executable(vehicle_surface_coat_tests
+    vehicle_surface_coat_test.cpp
+)
+
+target_link_libraries(vehicle_surface_coat_tests
+    PRIVATE
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "World.VehicleSurfaceCoat"
+    COMMAND vehicle_surface_coat_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

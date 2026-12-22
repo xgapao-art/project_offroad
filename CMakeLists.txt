@@ -283,6 +283,8 @@ add_library(project_offroad_world STATIC
     src/world/TerrainMeshBuilder.hpp
     src/world/TireTrackSystem.cpp
     src/world/TireTrackSystem.hpp
+    src/world/VehicleSurfaceCoatSystem.cpp
+    src/world/VehicleSurfaceCoatSystem.hpp
     src/world/WaterMeshBuilder.cpp
     src/world/WaterMeshBuilder.hpp
     src/world/WindSystem.cpp
@@ -442,6 +444,8 @@ target_link_libraries(project_offroad_renderer
 add_library(project_offroad_app STATIC
     src/app/BenchmarkRunner.cpp
     src/app/BenchmarkRunner.hpp
+    src/app/StartupDiagnostics.cpp
+    src/app/StartupDiagnostics.hpp
 )
 
 target_include_directories(project_offroad_app
@@ -451,6 +455,7 @@ target_include_directories(project_offroad_app
 
 target_link_libraries(project_offroad_app
     PUBLIC
+        project_offroad_platform
         project_offroad_renderer
     PRIVATE
         nlohmann_json::nlohmann_json

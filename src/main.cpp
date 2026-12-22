@@ -1,4 +1,5 @@
 #include "app/BenchmarkRunner.hpp"
+#include "app/StartupDiagnostics.hpp"
 #include "assets/AssetModel.hpp"
 #include "assets/GlbLoader.hpp"
 #include "audio/AudioSystem.hpp"
@@ -53,6 +54,7 @@
 #include "world/TerrainMeshBuilder.hpp"
 #include "world/WaterMeshBuilder.hpp"
 #include "world/TireTrackSystem.hpp"
+#include "world/VehicleSurfaceCoatSystem.hpp"
 #include "world/WindSystem.hpp"
 
 #include <SDL3/SDL.h>
@@ -97,161 +99,6 @@ std::filesystem::path resolveDefaultAssetPath() {
 std::filesystem::path resolveShaderPath(const char* filename) {
     return resolveBaseRelativePath(std::filesystem::path("shaders") / filename);
 }
-
-struct FramePacingTracker {
-    static constexpr std::size_t kMaxSamples = 256;
-    static constexpr double kWindowSeconds = 1.0;
-
-    std::array<double, kMaxSamples> delta_ms_samples{};
-    std::size_t sample_count = 0;
-    double window_elapsed_sec = 0.0;
-    double delta_min_ms = 0.0;
-    double delta_max_ms = 0.0;
-    double delta_sum_ms = 0.0;
-    std::uint32_t out_of_band_frames = 0;
-
-    std::array<std::uint32_t, 4> substep_hist{}; // 0, 1, 2, >=3
-    std::uint32_t sim_frames = 0;
-    float alpha_min = 1.0f;
-    float alpha_max = 0.0f;
-    float prev_alpha = 0.0f;
-    float max_alpha_jump = 0.0f;
-    bool has_prev_alpha = false;
-
-    std::uint32_t timed_render_frames = 0;
-    double wait_fence_sum = 0.0, wait_fence_max = 0.0;
-    double acquire_sum = 0.0, acquire_max = 0.0;
-    double wait_image_sum = 0.0, wait_image_max = 0.0;
-    double record_sum = 0.0, record_max = 0.0;
-    double submit_sum = 0.0, submit_max = 0.0;
-    double present_sum = 0.0, present_max = 0.0;
-
-    void reset() noexcept {
-        sample_count = 0;
-        window_elapsed_sec = 0.0;
-        delta_min_ms = 0.0;
-        delta_max_ms = 0.0;
-        delta_sum_ms = 0.0;
-        out_of_band_frames = 0;
-        substep_hist.fill(0);
-        sim_frames = 0;
-        alpha_min = 1.0f;
-        alpha_max = 0.0f;
-        prev_alpha = 0.0f;
-        max_alpha_jump = 0.0f;
-        has_prev_alpha = false;
-        timed_render_frames = 0;
-        wait_fence_sum = 0.0; wait_fence_max = 0.0;
-        acquire_sum = 0.0; acquire_max = 0.0;
-        wait_image_sum = 0.0; wait_image_max = 0.0;
-        record_sum = 0.0; record_max = 0.0;
-        submit_sum = 0.0; submit_max = 0.0;
-        present_sum = 0.0; present_max = 0.0;
-    }
-
-    void recordLoopSample(
-        double deltaSeconds,
-        bool simActive,
-        std::uint32_t substepsExecuted,
-        float interpAlpha
-    ) noexcept {
-        const double deltaMs = deltaSeconds * 1000.0;
-        if (sample_count == 0) {
-            delta_min_ms = deltaMs;
-            delta_max_ms = deltaMs;
-        } else {
-            delta_min_ms = std::min(delta_min_ms, deltaMs);
-            delta_max_ms = std::max(delta_max_ms, deltaMs);
-        }
-        delta_sum_ms += deltaMs;
-        window_elapsed_sec += deltaSeconds;
-        if (deltaMs < 14.0 || deltaMs > 19.0) {
-            ++out_of_band_frames;
-        }
-        if (sample_count < kMaxSamples) {
-            delta_ms_samples[sample_count++] = deltaMs;
-        }
-
-        if (simActive) {
-            const std::size_t bin = std::min<std::size_t>(substepsExecuted, 3);
-            ++substep_hist[bin];
-            if (sim_frames == 0) {
-                alpha_min = interpAlpha;
-                alpha_max = interpAlpha;
-            } else {
-                alpha_min = std::min(alpha_min, interpAlpha);
-                alpha_max = std::max(alpha_max, interpAlpha);
-            }
-            if (has_prev_alpha) {
-                max_alpha_jump = std::max(max_alpha_jump, std::abs(interpAlpha - prev_alpha));
-            }
-            prev_alpha = interpAlpha;
-            has_prev_alpha = true;
-            ++sim_frames;
-        }
-    }
-
-    void recordRenderTimings(const offroad::renderer::FramePhaseTimingsMs& t) noexcept {
-        if (!t.valid) {
-            return;
-        }
-        ++timed_render_frames;
-        wait_fence_sum += t.wait_fence_ms;
-        wait_fence_max = std::max(wait_fence_max, t.wait_fence_ms);
-        acquire_sum += t.acquire_image_ms;
-        acquire_max = std::max(acquire_max, t.acquire_image_ms);
-        wait_image_sum += t.wait_image_ms;
-        wait_image_max = std::max(wait_image_max, t.wait_image_ms);
-        record_sum += t.record_commands_ms;
-        record_max = std::max(record_max, t.record_commands_ms);
-        submit_sum += t.queue_submit_ms;
-        submit_max = std::max(submit_max, t.queue_submit_ms);
-        present_sum += t.queue_present_ms;
-        present_max = std::max(present_max, t.queue_present_ms);
-    }
-
-    void maybeFlushAndPrint(std::uint32_t fpsDisplayed, const char* camLabel) {
-        if (sample_count == 0 || (window_elapsed_sec < kWindowSeconds && sample_count < kMaxSamples)) {
-            return;
-        }
-
-        std::sort(delta_ms_samples.begin(), delta_ms_samples.begin() + static_cast<std::ptrdiff_t>(sample_count));
-        const std::size_t p95Idx = std::min(
-            sample_count - 1,
-            static_cast<std::size_t>(std::ceil(0.95 * static_cast<double>(sample_count))) - 1
-        );
-        const double p95Ms = delta_ms_samples[p95Idx];
-        const double avgMs = delta_sum_ms / static_cast<double>(sample_count);
-
-        std::cout << std::fixed << std::setprecision(2)
-                  << "[FramePacing] n=" << sample_count
-                  << " fps=" << fpsDisplayed
-                  << " cam=" << (camLabel ? camLabel : "?")
-                  << " dt_ms(min/avg/p95/max)=" << delta_min_ms << "/" << avgMs << "/" << p95Ms << "/" << delta_max_ms
-                  << " out_[14,19]=" << out_of_band_frames
-                  << " substeps(0/1/2/3+)=" << substep_hist[0] << "/" << substep_hist[1] << "/" << substep_hist[2] << "/" << substep_hist[3];
-
-        if (sim_frames > 0) {
-            std::cout << std::setprecision(3)
-                      << " alpha(min/max/maxJump)=" << alpha_min << "/" << alpha_max << "/" << max_alpha_jump;
-        } else {
-            std::cout << " alpha=paused";
-        }
-
-        if (timed_render_frames > 0) {
-            const double invN = 1.0 / static_cast<double>(timed_render_frames);
-            std::cout << std::setprecision(2)
-                      << " | vk_ms(avg/max) waitFence=" << (wait_fence_sum * invN) << "/" << wait_fence_max
-                      << " acq=" << (acquire_sum * invN) << "/" << acquire_max
-                      << " waitImg=" << (wait_image_sum * invN) << "/" << wait_image_max
-                      << " rec=" << (record_sum * invN) << "/" << record_max
-                      << " sub=" << (submit_sum * invN) << "/" << submit_max
-                      << " pres=" << (present_sum * invN) << "/" << present_max;
-        }
-        std::cout << '\n';
-        reset();
-    }
-};
 
 enum class VehicleLightRole {
     None,
@@ -1602,272 +1449,6 @@ std::filesystem::path resolveUserConfigPath(std::string& error) {
     return dir / "settings.json";
 }
 
-void printConfig(const offroad::core::AppConfig& config) {
-    std::cout << "Project Offroad Configuration:\n"
-              << "  schema_version: " << config.schema_version << '\n'
-              << "  graphics.gpu_selection: " << offroad::core::toString(config.graphics.gpu_selection) << '\n'
-              << "  graphics.preferred_gpu_uuid: "
-              << (config.graphics.preferred_gpu_uuid.empty() ? "<none>" : config.graphics.preferred_gpu_uuid) << '\n'
-              << "  graphics.vsync: " << (config.graphics.vsync ? "true" : "false") << '\n'
-              << "  graphics.validation_layers: " << (config.graphics.validation_layers ? "true" : "false") << '\n'
-              << "  display.width: " << config.display.width << '\n'
-              << "  display.height: " << config.display.height << '\n'
-              << "  display.fullscreen: " << (config.display.fullscreen ? "true" : "false") << '\n'
-              << "  display.borderless: " << (config.display.borderless ? "true" : "false") << '\n'
-              << "  display.monitor: " << config.display.monitor << '\n'
-              << "  performance.max_fps: " << config.performance.max_fps << '\n'
-              << "  audio.master_volume: " << config.audio.master_volume << '\n'
-              << "  audio.music_volume: " << config.audio.music_volume << '\n'
-              << "  audio.effects_volume: " << config.audio.effects_volume << '\n';
-}
-
-void printWindowDiagnostics(const offroad::platform::WindowDiagnostics& diag) {
-    std::cout << "Window Diagnostics:\n"
-              << "  title: " << diag.title << '\n'
-              << "  video_driver: " << (diag.video_driver.empty() ? "<unknown>" : diag.video_driver) << '\n'
-              << "  mode: " << offroad::platform::toString(diag.mode) << '\n'
-              << "  requested_resolution: " << diag.requested_width << "x" << diag.requested_height << '\n'
-              << "  actual_size: " << diag.actual_width << "x" << diag.actual_height << '\n'
-              << "  pixel_size: " << diag.pixel_width << "x" << diag.pixel_height << '\n'
-              << "  requested_monitor: " << diag.requested_monitor << '\n'
-              << "  selected_display: " << diag.display_id;
-    if (!diag.display_name.empty()) {
-        std::cout << " (" << diag.display_name << ")";
-    }
-    std::cout << '\n';
-}
-
-void printVulkanDiagnostics(const offroad::renderer::VulkanInstanceDiagnostics& diag) {
-    std::cout << "Vulkan Instance Diagnostics:\n"
-              << "  loader_version: " << offroad::renderer::formatVulkanVersion(diag.loader_version) << '\n'
-              << "  requested_api_version: " << offroad::renderer::formatVulkanVersion(diag.requested_api_version) << '\n'
-              << "  selected_api_version: " << offroad::renderer::formatVulkanVersion(diag.selected_api_version) << '\n'
-              << "  validation_requested: " << (diag.validation_requested ? "true" : "false") << '\n'
-              << "  validation_enabled: " << (diag.validation_enabled ? "true" : "false") << '\n'
-              << "  sync_validation_enabled: " << (diag.sync_validation_enabled ? "true" : "false") << '\n'
-              << "  debug_messenger_created: " << (diag.debug_messenger_created ? "true" : "false") << '\n'
-              << "  enabled_extensions (" << diag.enabled_extensions.size() << "):";
-    for (const auto& ext : diag.enabled_extensions) {
-        std::cout << ' ' << ext;
-    }
-    std::cout << "\n  enabled_layers (" << diag.enabled_layers.size() << "):";
-    if (diag.enabled_layers.empty()) {
-        std::cout << " <none>";
-    } else {
-        for (const auto& layer : diag.enabled_layers) {
-            std::cout << ' ' << layer;
-        }
-    }
-    std::cout << '\n';
-}
-
-void printPhysicalDeviceDiagnostics(const offroad::renderer::VulkanPhysicalDevices& inventory) {
-    std::cout << "Vulkan Physical Devices (" << inventory.size() << "):\n";
-    if (inventory.empty()) {
-        std::cout << "  <none>\n";
-        return;
-    }
-
-    const auto& devices = inventory.devices();
-    for (std::size_t i = 0; i < devices.size(); ++i) {
-        const auto& dev = devices[i];
-        std::cout << "  [" << i << "] " << dev.device_name
-                  << " (" << offroad::renderer::toString(dev.device_type) << ")\n"
-                  << "      vendor_id: 0x" << std::hex << std::setw(4) << std::setfill('0')
-                  << dev.vendor_id
-                  << "  device_id: 0x" << std::setw(4) << std::setfill('0')
-                  << dev.device_id << std::dec << '\n'
-                  << "      api_version: " << offroad::renderer::formatVulkanVersion(dev.api_version)
-                  << "  driver_version: 0x" << std::hex << dev.driver_version << std::dec << '\n'
-                  << "      device_uuid: " << dev.device_uuid_str
-                  << (dev.has_valid_device_uuid ? "" : " (all-zero / non-unique)") << '\n'
-                  << "      driver_uuid: " << dev.driver_uuid_str << '\n'
-                  << "      queue_families (" << dev.queue_families.size() << "):\n";
-
-        for (const auto& qf : dev.queue_families) {
-            std::cout << "        [" << qf.index << "] count=" << qf.queue_count
-                      << " flags=[" << offroad::renderer::formatQueueFlags(qf.flags) << "]"
-                      << " timestamp_bits=" << qf.timestamp_valid_bits
-                      << " min_transfer=("
-                      << qf.min_image_transfer_granularity.width << ", "
-                      << qf.min_image_transfer_granularity.height << ", "
-                      << qf.min_image_transfer_granularity.depth << ")\n";
-        }
-    }
-}
-
-void printSurfaceDiagnostics(const std::vector<offroad::renderer::DeviceSurfaceDiagnostics>& surfaceDiags) {
-    std::cout << "Vulkan Surface Diagnostics:\n"
-              << "  surface_created: true\n\n"
-              << "Presentation Support:\n";
-
-    for (const auto& dev : surfaceDiags) {
-        std::cout << "  " << dev.device_name << ":\n";
-        for (const auto& qf : dev.queue_families) {
-            std::cout << "    queue_family[" << qf.queue_family_index << "]:"
-                      << " graphics=" << (qf.supports_graphics ? "true" : "false")
-                      << " compute=" << (qf.supports_compute ? "true" : "false")
-                      << " transfer=" << (qf.supports_transfer ? "true" : "false")
-                      << " present=";
-            if (!qf.query_succeeded) {
-                std::cout << "error(VkResult " << static_cast<int>(qf.query_result) << ")";
-            } else {
-                std::cout << (qf.supports_present ? "true" : "false");
-            }
-            std::cout << '\n';
-        }
-    }
-
-    std::cout << "\nSurface Capabilities:\n";
-    for (const auto& dev : surfaceDiags) {
-        std::cout << "  " << dev.device_name << ":\n";
-        if (!dev.any_queue_supports_present) {
-            if (dev.any_present_query_failed) {
-                std::cout << "    unknown (presentation support query failed)\n";
-            } else {
-                std::cout << "    not supported (no queue family supports presentation to this surface)\n";
-            }
-            continue;
-        }
-        if (!dev.capabilities_queried) {
-            std::cout << "    query failed (VkResult " << static_cast<int>(dev.capabilities_result) << ")\n";
-            continue;
-        }
-        const auto& cap = dev.capabilities;
-        std::cout << "    min_image_count: " << cap.minImageCount << '\n'
-                  << "    max_image_count: " << offroad::renderer::formatMaxImageCount(cap.maxImageCount) << '\n'
-                  << "    current_extent: " << offroad::renderer::formatCurrentExtent(cap.currentExtent) << '\n'
-                  << "    min_image_extent: " << offroad::renderer::formatExtent2D(cap.minImageExtent) << '\n'
-                  << "    max_image_extent: " << offroad::renderer::formatExtent2D(cap.maxImageExtent) << '\n'
-                  << "    current_transform: " << offroad::renderer::formatSurfaceTransform(cap.currentTransform) << '\n'
-                  << "    supported_transforms: " << offroad::renderer::formatSurfaceTransforms(cap.supportedTransforms) << '\n'
-                  << "    supported_composite_alpha: " << offroad::renderer::formatCompositeAlphaFlags(cap.supportedCompositeAlpha) << '\n'
-                  << "    supported_usage_flags: " << offroad::renderer::formatImageUsageFlags(cap.supportedUsageFlags) << '\n';
-    }
-
-    std::cout << "\nSurface Formats:\n";
-    for (const auto& dev : surfaceDiags) {
-        std::cout << "  " << dev.device_name << ":\n";
-        if (!dev.any_queue_supports_present) {
-            std::cout << (dev.any_present_query_failed
-                              ? "    unknown (presentation support query failed)\n"
-                              : "    not supported\n");
-            continue;
-        }
-        if (!dev.formats_queried) {
-            std::cout << "    query failed (VkResult " << static_cast<int>(dev.formats_result) << ")\n";
-            continue;
-        }
-        if (dev.formats.empty()) {
-            std::cout << "    <none>\n";
-            continue;
-        }
-        if (dev.formats.size() == 1 && dev.formats[0].format == VK_FORMAT_UNDEFINED) {
-            std::cout << "    any format (VK_FORMAT_UNDEFINED), color_space="
-                      << offroad::renderer::formatColorSpace(dev.formats[0].colorSpace) << '\n';
-            continue;
-        }
-        for (const auto& fmt : dev.formats) {
-            std::cout << "    " << offroad::renderer::formatVkFormat(fmt.format)
-                      << " (" << offroad::renderer::formatColorSpace(fmt.colorSpace) << ")\n";
-        }
-    }
-
-    std::cout << "\nPresent Modes:\n";
-    for (const auto& dev : surfaceDiags) {
-        std::cout << "  " << dev.device_name << ":\n";
-        if (!dev.any_queue_supports_present) {
-            std::cout << (dev.any_present_query_failed
-                              ? "    unknown (presentation support query failed)\n"
-                              : "    not supported\n");
-            continue;
-        }
-        if (!dev.present_modes_queried) {
-            std::cout << "    query failed (VkResult " << static_cast<int>(dev.present_modes_result) << ")\n";
-            continue;
-        }
-        if (dev.present_modes.empty()) {
-            std::cout << "    <none>\n";
-            continue;
-        }
-        for (VkPresentModeKHR mode : dev.present_modes) {
-            std::cout << "    " << offroad::renderer::formatPresentMode(mode) << '\n';
-        }
-    }
-}
-
-void printGpuSelectionDiagnostics(const offroad::renderer::GpuSelectionResult& sel) {
-    std::cout << "\nGPU Selection:\n"
-              << "  selection_source: " << offroad::renderer::toString(sel.selection_source) << '\n'
-              << "  requested_mode: " << offroad::core::toString(sel.requested_mode) << '\n';
-    if (!sel.requested_uuid.empty()) {
-        std::cout << "  requested_uuid: " << sel.requested_uuid << '\n';
-    }
-    std::cout << "  fallback_occurred: " << (sel.fallback_occurred ? "true" : "false") << '\n';
-    if (sel.fallback_occurred && !sel.fallback_reason.empty()) {
-        std::cout << "  fallback_reason: " << sel.fallback_reason << '\n';
-    }
-    std::cout << "  selected_gpu: " << sel.device_name
-              << " (" << offroad::renderer::toString(sel.device_type) << ")\n"
-              << "  selected_uuid: " << sel.device_uuid
-              << (sel.has_valid_device_uuid ? "" : " (all-zero / non-unique)") << '\n'
-              << "  swapchain_extension: " << (sel.supports_swapchain_extension ? "supported" : "unsupported") << '\n'
-              << "  graphics_queue_family: " << sel.graphics_queue_family << '\n'
-              << "  present_queue_family: " << sel.present_queue_family << '\n'
-              << "  reason: " << sel.selection_reason << '\n';
-}
-
-void printLogicalDeviceDiagnostics(const offroad::renderer::VulkanDevice& device) {
-    std::cout << "\nVulkan Logical Device:\n"
-              << "  device_created: true\n"
-              << "  graphics_queue_family: " << device.graphicsQueueFamily()
-              << " (valid=" << (device.graphicsQueue() != VK_NULL_HANDLE ? "true" : "false") << ")\n"
-              << "  present_queue_family: " << device.presentQueueFamily()
-              << " (valid=" << (device.presentQueue() != VK_NULL_HANDLE ? "true" : "false") << ")\n"
-              << "  graphics_and_present_shared: "
-              << (device.graphicsAndPresentShared() ? "true" : "false") << '\n';
-    if (device.computeQueueFamily().has_value()) {
-        std::cout << "  compute_queue_family: " << *device.computeQueueFamily()
-                  << " (valid=" << (device.computeQueue() != VK_NULL_HANDLE ? "true" : "false") << ")\n";
-    }
-    if (device.transferQueueFamily().has_value()) {
-        std::cout << "  transfer_queue_family: " << *device.transferQueueFamily()
-                  << " (valid=" << (device.transferQueue() != VK_NULL_HANDLE ? "true" : "false") << ")\n";
-    }
-}
-
-void printSwapchainDiagnostics(const offroad::renderer::VulkanSwapchain& swapchain) {
-    const auto& s = swapchain.settings();
-    std::cout << "\nVulkan Swapchain:\n"
-              << "  created: true\n"
-              << "  image_count: " << swapchain.images().size() << '\n'
-              << "  image_format: " << offroad::renderer::formatVkFormat(s.surface_format.format) << '\n'
-              << "  color_space: " << offroad::renderer::formatColorSpace(s.surface_format.colorSpace) << '\n'
-              << "  extent: " << offroad::renderer::formatExtent2D(s.extent) << '\n'
-              << "  present_mode: " << offroad::renderer::formatPresentMode(s.present_mode) << '\n'
-              << "  image_usage: " << offroad::renderer::formatImageUsageFlags(s.image_usage) << '\n'
-              << "  sharing_mode: " << offroad::renderer::formatSharingMode(s.sharing_mode) << '\n'
-              << "  graphics_queue_family: " << s.graphics_queue_family << '\n'
-              << "  present_queue_family: " << s.present_queue_family << '\n'
-              << "  composite_alpha: " << offroad::renderer::formatCompositeAlphaFlags(s.composite_alpha) << '\n';
-}
-
-void printSwapchainImageViewsDiagnostics(const offroad::renderer::VulkanSwapchainImageViews& imageViews) {
-    std::cout << "\nVulkan Swapchain Image Views:\n"
-              << "  created: true\n"
-              << "  count: " << imageViews.count() << '\n'
-              << "  format: " << offroad::renderer::formatVkFormat(imageViews.format()) << '\n';
-}
-
-void printFrameSyncDiagnostics(const offroad::renderer::VulkanFrameSync& frameSync) {
-    std::cout << "\nVulkan Frame Sync:\n"
-              << "  created: true\n"
-              << "  frames_in_flight: " << frameSync.framesInFlight() << '\n'
-              << "  image_available_semaphores: " << frameSync.imageAvailableSemaphores().size() << '\n'
-              << "  in_flight_fences: " << frameSync.inFlightFences().size() << '\n'
-              << "  render_finished_semaphores: " << frameSync.renderFinishedSemaphores().size() << '\n';
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1916,7 +1497,7 @@ int main(int argc, char** argv) {
         result.config.graphics.vsync = false;
     }
 
-    printConfig(result.config);
+    offroad::app::printConfig(result.config);
 
     if (configOnly) {
         return 0;
@@ -1946,7 +1527,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    printWindowDiagnostics(window->diagnostics());
+    offroad::app::printWindowDiagnostics(window->diagnostics());
 
     std::string vkError;
     std::vector<std::string> vkWarnings;
@@ -1966,7 +1547,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    printVulkanDiagnostics(vulkanInstance->diagnostics());
+    offroad::app::printVulkanDiagnostics(vulkanInstance->diagnostics());
 
     std::string pdError;
     std::vector<std::string> pdWarnings;
@@ -1985,7 +1566,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    printPhysicalDeviceDiagnostics(*physicalDevices);
+    offroad::app::printPhysicalDeviceDiagnostics(*physicalDevices);
 
     std::string surfaceError;
     std::vector<std::string> surfaceWarnings;
@@ -2188,9 +1769,9 @@ int main(int argc, char** argv) {
     bool envCubemapInitialized = false;
     std::uint64_t envCubemapFaceCounter = 0;
 
-    constexpr std::uint32_t kVehicleWetnessW = 12;
-    constexpr std::uint32_t kVehicleWetnessH = 40;
-    constexpr std::uint32_t kVehicleWetnessD = 24;
+    constexpr std::uint32_t kVehicleWetnessW = offroad::world::VehicleSurfaceCoatSystem::kWidth;
+    constexpr std::uint32_t kVehicleWetnessH = offroad::world::VehicleSurfaceCoatSystem::kHeight;
+    constexpr std::uint32_t kVehicleWetnessD = offroad::world::VehicleSurfaceCoatSystem::kDepth;
     std::array<float, 3> vehicleWetnessMin{-0.96f, -0.03f, -2.05f};
     std::array<float, 3> vehicleWetnessMax{ 0.96f,  2.02f,  2.12f};
     std::array<float, 2> chassisBodyHalfExtentsXZ{0.935f, 2.020f};
@@ -2199,6 +1780,7 @@ int main(int argc, char** argv) {
     float envProbeHeightOffset = 2.15f;
     std::array<float, 4> wheelRadiiFromAsset{0.389f, 0.389f, 0.389f, 0.389f};
     std::array<float, 4> wheelWidthsFromAsset{0.260f, 0.260f, 0.260f, 0.260f};
+    offroad::world::VehicleSurfaceCoatSystem vehicleSurfaceCoat;
     struct ScopedVehicleWetness {
         VkDevice device = VK_NULL_HANDLE;
         VkImage image = VK_NULL_HANDLE;
@@ -2206,18 +1788,6 @@ int main(int argc, char** argv) {
         VkImageView image_view = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE;
         std::vector<offroad::renderer::VulkanBuffer> staging_buffers;
-        std::vector<float> grid;
-        std::vector<float> mud_grid;
-        std::vector<std::uint8_t> upload_bytes;
-        std::array<float, 4> wheel_inner_mud{};
-        std::array<float, 4> wheel_outer_mud{};
-        std::array<float, 4> wheel_wetness{};
-        std::array<float, 4> wheel_clean_inner_r{1.0f, 1.0f, 1.0f, 1.0f};
-        std::array<float, 4> wheel_sand_dust{};
-        std::array<float, 4> wheel_snow_coat{};
-        bool has_active = false;
-        bool mud_has_active = false;
-        bool gpu_initialized = false;
 
         ScopedVehicleWetness() = default;
         ScopedVehicleWetness(const ScopedVehicleWetness&) = delete;
@@ -2502,7 +2072,7 @@ int main(int argc, char** argv) {
         for (const auto& warning : presentWarnings) {
             std::cerr << "Vulkan presentation warning: " << warning << '\n';
         }
-        printSurfaceDiagnostics(surfaceDiags);
+        offroad::app::printSurfaceDiagnostics(surfaceDiags);
 
         const auto configSource = result.user_config_created
             ? offroad::renderer::GpuSelectionSource::DefaultConfig
@@ -2542,7 +2112,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Config warning: " << warning << '\n';
             }
         }
-        printGpuSelectionDiagnostics(gpuSelection);
+        offroad::app::printGpuSelectionDiagnostics(gpuSelection);
 
         selectedGpuName = gpuSelection.device_name;
         selectedDeviceIndex = gpuSelection.selected_device_index;
@@ -2575,7 +2145,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         deviceIdleGuard.device = logicalDevice->handle();
-        printLogicalDeviceDiagnostics(*logicalDevice);
+        offroad::app::printLogicalDeviceDiagnostics(*logicalDevice);
 
         const auto windowDiag = window->diagnostics();
         offroad::renderer::SwapchainConfigRequest swapRequest;
@@ -2607,7 +2177,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << swapError << '\n';
             return 1;
         }
-        printSwapchainDiagnostics(*swapchain);
+        offroad::app::printSwapchainDiagnostics(*swapchain);
 
         std::string viewsError;
         swapchainImageViews = offroad::renderer::VulkanSwapchainImageViews::create(
@@ -2619,7 +2189,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << viewsError << '\n';
             return 1;
         }
-        printSwapchainImageViewsDiagnostics(*swapchainImageViews);
+        offroad::app::printSwapchainImageViewsDiagnostics(*swapchainImageViews);
 
         std::string syncError;
         frameSync = offroad::renderer::VulkanFrameSync::create(
@@ -2632,7 +2202,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << syncError << '\n';
             return 1;
         }
-        printFrameSyncDiagnostics(*frameSync);
+        offroad::app::printFrameSyncDiagnostics(*frameSync);
 
         std::string cmdError;
         commandPool = offroad::renderer::VulkanCommandPool::create(
@@ -3365,11 +2935,8 @@ int main(int argc, char** argv) {
 
         {
             vehicleWetness.device = logicalDevice->handle();
-            constexpr std::size_t kVoxelCount =
-                static_cast<std::size_t>(kVehicleWetnessW) * kVehicleWetnessH * kVehicleWetnessD;
-            vehicleWetness.grid.assign(kVoxelCount, 0.0f);
-            vehicleWetness.mud_grid.assign(kVoxelCount, 0.0f);
-            vehicleWetness.upload_bytes.assign(kVoxelCount * 2u, 0u);
+            constexpr std::size_t kVoxelCount = offroad::world::VehicleSurfaceCoatSystem::kVoxelCount;
+            vehicleSurfaceCoat.reset();
 
             VkImageCreateInfo wi{};
             wi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -6087,7 +5654,7 @@ int main(int argc, char** argv) {
     bool loggedInitialVehicleDraws = false;
     std::uint32_t tracedFrames = 0;
     bool framePacingDiagEnabled = cli.frame_pacing_diag;
-    FramePacingTracker framePacingTracker{};
+    offroad::app::FramePacingTracker framePacingTracker{};
     frameExecutor->setTimingEnabled(framePacingDiagEnabled);
     if (framePacingDiagEnabled) {
         std::cout << "[FramePacing] diagnostics ENABLED (press F8 to toggle)\n";
@@ -6422,18 +5989,7 @@ int main(int argc, char** argv) {
             frontSnowState = {};
             envCubemapInitialized = false;
             exhaustSmokeSystem.reset();
-            std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
-            std::fill(vehicleWetness.mud_grid.begin(), vehicleWetness.mud_grid.end(), 0.0f);
-            std::fill(vehicleWetness.upload_bytes.begin(), vehicleWetness.upload_bytes.end(), std::uint8_t{0});
-            vehicleWetness.wheel_inner_mud.fill(0.0f);
-            vehicleWetness.wheel_outer_mud.fill(0.0f);
-            vehicleWetness.wheel_wetness.fill(0.0f);
-            vehicleWetness.wheel_clean_inner_r.fill(1.0f);
-            vehicleWetness.wheel_sand_dust.fill(0.0f);
-            vehicleWetness.wheel_snow_coat.fill(0.0f);
-            vehicleWetness.has_active = false;
-            vehicleWetness.mud_has_active = false;
-            vehicleWetness.gpu_initialized = false;
+            vehicleSurfaceCoat.reset();
             if (auto* vHier = activeVehicle()) {
                 vHier->clearNodeWorldMatrixOverrides();
                 vHier->setRootMatrix(physicsWorld->chassisWorldMatrix());
@@ -6500,18 +6056,7 @@ int main(int argc, char** argv) {
             lagoonWakeWaveTimerSec = 0.0f;
             brakeLightIntensity = 0.0f;
             reverseLightIntensity = 0.0f;
-            std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
-            std::fill(vehicleWetness.mud_grid.begin(), vehicleWetness.mud_grid.end(), 0.0f);
-            std::fill(vehicleWetness.upload_bytes.begin(), vehicleWetness.upload_bytes.end(), std::uint8_t{0});
-            vehicleWetness.wheel_inner_mud.fill(0.0f);
-            vehicleWetness.wheel_outer_mud.fill(0.0f);
-            vehicleWetness.wheel_wetness.fill(0.0f);
-            vehicleWetness.wheel_clean_inner_r.fill(1.0f);
-            vehicleWetness.wheel_sand_dust.fill(0.0f);
-            vehicleWetness.wheel_snow_coat.fill(0.0f);
-            vehicleWetness.has_active = false;
-            vehicleWetness.mud_has_active = false;
-            vehicleWetness.gpu_initialized = false;
+            vehicleSurfaceCoat.reset();
             camera.reset();
             prevShiftDown = false;
             showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
@@ -7517,7 +7062,7 @@ int main(int argc, char** argv) {
         );
 
         const std::uint32_t frameIdx = frameSync->currentFrameIndex();
-        bool wetnessUploadNeeded = !vehicleWetness.gpu_initialized;
+        bool wetnessUploadNeeded = vehicleSurfaceCoat.gpuDirty();
         std::chrono::steady_clock::time_point benchUploadsStart{};
         {
             const auto tBenchWaitStart = benchmarkRunner.has_value()
@@ -7646,557 +7191,60 @@ int main(int argc, char** argv) {
             sceneUniforms.vehicle_bounds_max[2] = vehicleWetnessMax[2];
             sceneUniforms.vehicle_bounds_max[3] = (activeVehicle() && vehicleWetness.image != VK_NULL_HANDLE) ? 1.0f : 0.0f;
 
-            if (activeVehicle() && !vehicleWetness.grid.empty() &&
-                frameIdx < vehicleWetness.staging_buffers.size()) {
-                const float airTempC = windSystem.state().air_temperature_c;
-                const float tempDryScale = std::clamp(
-                    0.25f + 0.75f * ((airTempC + 10.0f) / 20.0f) + std::max(0.0f, airTempC - 10.0f) * 0.045f,
-                    0.15f,
-                    3.0f
-                );
-                const float dryRate = 0.04f * tempDryScale; // 0.04/s baseline at 10 C
-                const float washRate = 0.65f; // ~1.5 seconds submerged to wash mud off
-                const bool wetSimPaused = !physicsWorld || physicsWorld->isPaused();
-                const float clampedDt = wetSimPaused ? 0.0f : std::clamp(deltaSeconds, 0.0f, 0.10f);
+            if (activeVehicle() && frameIdx < vehicleWetness.staging_buffers.size()) {
                 const auto& precipDiagWet = precipitationSystem.diagnostics();
-                const float rainWetIntensity = (precipDiagWet.intensity > 0.0f && precipDiagWet.rain_weight > 0.0f)
-                    ? (precipDiagWet.intensity * precipDiagWet.rain_weight)
-                    : 0.0f;
-                const bool rainWettingActive = (rainWetIntensity > 0.001f) && (clampedDt > 0.0f);
-                const float dryStep = dryRate * clampedDt * std::max(0.15f, 1.0f - rainWetIntensity * 0.85f);
-                const float rainAddRate = 0.22f * rainWetIntensity;
-                const float washStep = washRate * clampedDt;
-                const float splashWashStep = 0.35f * clampedDt;
-
                 const auto& vtWet = cachedTelemetry;
                 const auto& waterIntWet = cachedWaterSample;
-                bool anyWheelInWater = false;
-                if (waterIntWet.valid) {
-                    for (std::size_t w = 0; w < 4; ++w) {
-                        if (waterIntWet.wheels[w].submersion > 0.02f) {
-                            anyWheelInWater = true;
-                            break;
-                        }
-                    }
+                offroad::world::VehicleCoatUpdateInput coatIn{};
+                coatIn.delta_seconds = deltaSeconds;
+                coatIn.paused = !physicsWorld || physicsWorld->isPaused();
+                coatIn.air_temperature_c = windSystem.state().air_temperature_c;
+                coatIn.rain_wet_intensity = (precipDiagWet.intensity > 0.0f && precipDiagWet.rain_weight > 0.0f)
+                    ? (precipDiagWet.intensity * precipDiagWet.rain_weight)
+                    : 0.0f;
+                coatIn.bounds_min = vehicleWetnessMin;
+                coatIn.bounds_max = vehicleWetnessMax;
+                coatIn.chassis_world = chassisWorld;
+                coatIn.chassis_inv_world = chassisInvWorld;
+                coatIn.telemetry_valid = vtWet.valid;
+                coatIn.chassis_speed_mps = vtWet.chassis_speed_mps;
+                coatIn.reverse_lights_on = vtWet.reverse_lights_on;
+                coatIn.current_gear = vtWet.current_gear;
+                coatIn.is_tracked = activeSlot().spec.is_tracked;
+                coatIn.water_interaction_valid = waterIntWet.valid;
+                for (std::size_t w = 0; w < 4; ++w) {
+                    coatIn.wheels[w].has_contact = vtWet.wheels[w].has_contact;
+                    coatIn.wheels[w].angular_velocity_rad_s = vtWet.wheels[w].angular_velocity_rad_s;
+                    coatIn.wheels[w].longitudinal_slip = vtWet.wheels[w].longitudinal_slip;
+                    coatIn.wheels[w].sand_factor = vtWet.wheels[w].sand_factor;
+                    coatIn.wheels[w].contact_point_world = vtWet.wheels[w].contact_point_world;
+                    coatIn.wheels[w].wheel_radius_m = wheelRadiiFromAsset[w];
+                    coatIn.wheels[w].water_submersion = waterIntWet.wheels[w].submersion;
+                    coatIn.wheels[w].water_world_pos_y = waterIntWet.wheels[w].world_pos[1];
                 }
-                const float vehSpeedMps = vtWet.valid ? std::abs(vtWet.chassis_speed_mps) : 0.0f;
-                const float waveSplashOffset = 0.02f + std::clamp(vehSpeedMps * 0.004f, 0.0f, 0.03f);
-                const float waterY = waterLagoonConfig.water_level_y + waveSplashOffset;
-                const float splashZone = 0.05f;
-                const bool waterActive = waterLagoonConfig.enabled && loadedTerrainData.has_value();
-                constexpr float kVehicleBoundRadius = 2.5f;
-                const bool vehicleNearLagoon = waterActive &&
-                    (tx + kVehicleBoundRadius >= waterLagoonConfig.world_min_x) &&
-                    (tx - kVehicleBoundRadius <= waterLagoonConfig.world_min_x + waterLagoonConfig.world_size_x) &&
-                    (tz + kVehicleBoundRadius >= waterLagoonConfig.world_min_z) &&
-                    (tz - kVehicleBoundRadius <= waterLagoonConfig.world_min_z + waterLagoonConfig.world_size_z);
+                coatIn.lagoon_enabled = waterLagoonConfig.enabled;
+                coatIn.water_level_y = waterLagoonConfig.water_level_y;
+                coatIn.lagoon_min_x = waterLagoonConfig.world_min_x;
+                coatIn.lagoon_size_x = waterLagoonConfig.world_size_x;
+                coatIn.lagoon_min_z = waterLagoonConfig.world_min_z;
+                coatIn.lagoon_size_z = waterLagoonConfig.world_size_z;
+                coatIn.water_visual_time_sec = static_cast<float>(waterVisualTimeSec);
+                coatIn.terrain = loadedTerrainData.has_value() ? &(*loadedTerrainData) : nullptr;
+                coatIn.snow_system = &snowAccumulationSystem;
+                coatIn.ice_system = waterLagoonConfig.enabled ? &lagoonIceSystem : nullptr;
+                coatIn.mud_particles = tireMudSystem.particles();
+                coatIn.dirt_clod_shatters = dirtClodSystem.lastShatterEvents();
 
-                bool mudUpdated = false;
-                if (clampedDt > 0.0f) {
-                    const float spanX = vehicleWetnessMax[0] - vehicleWetnessMin[0];
-                    const float spanY = vehicleWetnessMax[1] - vehicleWetnessMin[1];
-                    const float spanZ = vehicleWetnessMax[2] - vehicleWetnessMin[2];
-                    const float invSpanX = 1.0f / spanX;
-                    const float invSpanY = 1.0f / spanY;
-                    const float invSpanZ = 1.0f / spanZ;
-
-                    // Source 1: Mud clod particle impacts against vehicle OBB / sides (disabled while in water)
-                    if (!anyWheelInWater) {
-                        for (const auto& mp : tireMudSystem.particles()) {
-                        if (!mp.active || mp.settled) {
-                            continue;
-                        }
-                        const float lx = chassisInvWorld[0] * mp.pos[0] + chassisInvWorld[4] * mp.pos[1] + chassisInvWorld[8]  * mp.pos[2] + chassisInvWorld[12];
-                        const float ly = chassisInvWorld[1] * mp.pos[0] + chassisInvWorld[5] * mp.pos[1] + chassisInvWorld[9]  * mp.pos[2] + chassisInvWorld[13];
-                        const float lz = chassisInvWorld[2] * mp.pos[0] + chassisInvWorld[6] * mp.pos[1] + chassisInvWorld[10] * mp.pos[2] + chassisInvWorld[14];
-                        if (lx < vehicleWetnessMin[0] - 0.08f || lx > vehicleWetnessMax[0] + 0.08f ||
-                            ly < vehicleWetnessMin[1] || ly > 1.98f ||
-                            lz < vehicleWetnessMin[2] - 0.08f || lz > vehicleWetnessMax[2] + 0.08f) {
-                            continue;
-                        }
-                        if (std::abs(lx) < 0.55f && ly > 0.72f && ly < 1.82f && lz > -1.65f && lz < 1.70f) {
-                            continue;
-                        }
-                        const float lyFade = std::max(0.12f, 1.0f - std::max(0.0f, ly - 0.50f) * 0.60f);
-                        const int cx = std::clamp(static_cast<int>(((lx - vehicleWetnessMin[0]) * invSpanX) * static_cast<float>(kVehicleWetnessW)), 0, static_cast<int>(kVehicleWetnessW) - 1);
-                        const int cy = std::clamp(static_cast<int>(((ly - vehicleWetnessMin[1]) * invSpanY) * static_cast<float>(kVehicleWetnessH)), 0, static_cast<int>(kVehicleWetnessH) - 1);
-                        const int cz = std::clamp(static_cast<int>(((lz - vehicleWetnessMin[2]) * invSpanZ) * static_cast<float>(kVehicleWetnessD)), 0, static_cast<int>(kVehicleWetnessD) - 1);
-                        for (int dzOff = -1; dzOff <= 1; ++dzOff) {
-                            const int nz = cz + dzOff;
-                            if (nz < 0 || nz >= static_cast<int>(kVehicleWetnessD)) continue;
-                            for (int dyOff = -1; dyOff <= 1; ++dyOff) {
-                                const int ny = cy + dyOff;
-                                if (ny < 0 || ny >= static_cast<int>(kVehicleWetnessH)) continue;
-                                for (int dxOff = -1; dxOff <= 1; ++dxOff) {
-                                    const int nx = cx + dxOff;
-                                    if (nx < 0 || nx >= static_cast<int>(kVehicleWetnessW)) continue;
-                                    const float addMud = ((dxOff == 0 && dyOff == 0 && dzOff == 0) ? 0.012f : 0.005f) * lyFade;
-                                    const std::size_t mIdx =
-                                        (static_cast<std::size_t>(nz) * kVehicleWetnessH + static_cast<std::size_t>(ny)) * kVehicleWetnessW +
-                                        static_cast<std::size_t>(nx);
-                                    vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + addMud);
-                                }
-                            }
-                        }
-                        mudUpdated = true;
-                        vehicleWetness.mud_has_active = true;
-                        }
-                    }
-
-                    // Source 3: Shattered dirt clods add local mud to the hitting wheel & adjacent arch
-                    if (!anyWheelInWater && !dirtClodSystem.lastShatterEvents().empty()) {
-                        for (const auto& ev : dirtClodSystem.lastShatterEvents()) {
-                            const std::size_t w = ev.wheel_index;
-                            if (w >= 4) {
-                                continue;
-                            }
-                            vehicleWetness.wheel_outer_mud[w] = std::min(
-                                1.0f,
-                                vehicleWetness.wheel_outer_mud[w] + ev.clod_radius_m * 0.22f
-                            );
-                            const bool isLeft = (w == 0 || w == 2);
-                            const bool isFront = (w == 0 || w == 1);
-                            const int xMin = isLeft ? 0 : 9;
-                            const int xMax = isLeft ? 2 : 11;
-                            const int zMin = isFront ? 2 : 14;
-                            const int zMax = isFront ? 9 : 22;
-                            const float splashAdd = ev.clod_radius_m * 0.08f;
-                            for (int iz = zMin; iz <= zMax; ++iz) {
-                                for (int iy = 0; iy < 12; ++iy) {
-                                    for (int ix = xMin; ix <= xMax; ++ix) {
-                                        const std::size_t mIdx =
-                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
-                                            static_cast<std::size_t>(ix);
-                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + splashAdd);
-                                    }
-                                }
-                            }
-                            mudUpdated = true;
-                            vehicleWetness.mud_has_active = true;
-                        }
-                    }
-
-                    // Melt residual wheel/arch/bumper snow coating when air temperature > 0 C or raining
-                    const bool terrainSnowGone = (snowAccumulationSystem.depthMeters() <= 0.001f);
-                    if (airTempC > 0.0f || rainWetIntensity > 0.001f) {
-                        const float tempMelt = std::max(0.0f, airTempC) * 0.032f
-                                             + ((airTempC > 0.0f && terrainSnowGone) ? 0.045f : 0.0f);
-                        const float rainMeltMult = 1.0f + 1.8f * rainWetIntensity;
-                        const float snowCoatMeltStep = (tempMelt + 0.06f * rainWetIntensity) * rainMeltMult * clampedDt;
-                        for (std::size_t w = 0; w < 4; ++w) {
-                            const float prevCoat = vehicleWetness.wheel_snow_coat[w];
-                            if (prevCoat <= 0.0f) {
-                                continue;
-                            }
-                            const float nextCoat = std::max(0.0f, prevCoat - snowCoatMeltStep);
-                            const float meltedDelta = prevCoat - nextCoat;
-                            vehicleWetness.wheel_snow_coat[w] = nextCoat;
-                            if (meltedDelta > 0.0f) {
-                                vehicleWetness.wheel_wetness[w] = std::min(
-                                    0.45f,
-                                    vehicleWetness.wheel_wetness[w] + meltedDelta * 0.35f
-                                );
-                                const bool isLeft = (w == 0 || w == 2);
-                                const bool isFront = (w == 0 || w == 1);
-                                const int xMin = isLeft ? 0 : 9;
-                                const int xMax = isLeft ? 2 : 11;
-                                const int zMin = isFront ? 1 : 13;
-                                const int zMax = isFront ? 11 : 23;
-                                const float archDamp = meltedDelta * 0.18f;
-                                for (int iz = zMin; iz <= zMax; ++iz) {
-                                    for (int iy = 0; iy <= 10; ++iy) {
-                                        for (int ix = xMin; ix <= xMax; ++ix) {
-                                            const std::size_t wIdx =
-                                                (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
-                                                static_cast<std::size_t>(ix);
-                                            vehicleWetness.grid[wIdx] = std::min(0.35f, vehicleWetness.grid[wIdx] + archDamp);
-                                        }
-                                    }
-                                }
-                                vehicleWetness.has_active = true;
-                                mudUpdated = true;
-                            }
-                        }
-                    }
-
-                    // Source 2: Continuous wheel-arch / sill / lower-door / bumper spray + radial wheel washing
-                    if (vtWet.valid) {
-                        for (std::size_t w = 0; w < 4; ++w) {
-                            const float kWheelRadius = std::max(0.10f, wheelRadiiFromAsset[w]);
-                            const float kWheelDiameter = 2.0f * kWheelRadius;
-                            const auto& wt = vtWet.wheels[w];
-                            const bool hasWaterSub = waterIntWet.valid && (waterIntWet.wheels[w].submersion > 0.0f);
-                            const float wheelBottomY = waterIntWet.wheels[w].world_pos[1] - kWheelRadius;
-                            const float waterDepth = hasWaterSub
-                                ? std::clamp(waterLagoonConfig.water_level_y - wheelBottomY, 0.0f, kWheelDiameter)
-                                : 0.0f;
-                            const float angSpeed = std::abs(wt.angular_velocity_rad_s);
-                            if (waterDepth > 0.005f) {
-                                const float subRatio = std::clamp(waterDepth / kWheelDiameter, 0.0f, 1.0f);
-                                const float submergedInnerR = std::clamp(1.0f - (waterDepth / kWheelRadius), 0.0f, 1.0f);
-                                if (angSpeed > 0.10f || subRatio > 0.35f) {
-                                    const float speedFactor = std::clamp(
-                                        (angSpeed > 0.10f) ? (angSpeed * 0.25f) : 0.70f,
-                                        0.55f,
-                                        1.35f
-                                    );
-                                    // Smoothly expand clean outer annulus down to submergedInnerR so deep puddle
-                                    // crossings soak and wash the painted rim/hub instead of stopping at the tire bead.
-                                    if (submergedInnerR < vehicleWetness.wheel_clean_inner_r[w]) {
-                                        vehicleWetness.wheel_clean_inner_r[w] = std::max(
-                                            submergedInnerR,
-                                            vehicleWetness.wheel_clean_inner_r[w] - 1.25f * speedFactor * clampedDt
-                                        );
-                                    }
-                                    // Gradual wetting across the submerged annulus
-                                    vehicleWetness.wheel_wetness[w] = std::min(
-                                        1.0f,
-                                        vehicleWetness.wheel_wetness[w] + (0.55f + 1.90f * subRatio) * speedFactor * clampedDt
-                                    );
-                                    // Wash the submerged outer tire (wheel_outer_mud) and painted rim/hub (wheel_inner_mud)
-                                    // cleanly once water reaches past the bead/hub.
-                                    vehicleWetness.wheel_outer_mud[w] = std::max(
-                                        0.0f,
-                                        vehicleWetness.wheel_outer_mud[w] - 0.85f * speedFactor * clampedDt
-                                    );
-                                    if (submergedInnerR < 0.60f) {
-                                        const float hubSub = (0.60f - submergedInnerR) / 0.60f;
-                                        vehicleWetness.wheel_inner_mud[w] = std::max(
-                                            0.0f,
-                                            vehicleWetness.wheel_inner_mud[w] - 0.95f * hubSub * speedFactor * clampedDt
-                                        );
-                                    }
-                                    vehicleWetness.wheel_sand_dust[w] = std::max(
-                                        0.0f,
-                                        vehicleWetness.wheel_sand_dust[w] - 1.20f * speedFactor * clampedDt
-                                    );
-                                    vehicleWetness.wheel_snow_coat[w] = std::max(
-                                        0.0f,
-                                        vehicleWetness.wheel_snow_coat[w] - 1.40f * speedFactor * clampedDt
-                                    );
-                                }
-                                continue;
-                            }
-                            const float rollingDry = (!anyWheelInWater && wt.has_contact && angSpeed > 0.10f)
-                                ? (angSpeed * 0.12f * clampedDt)
-                                : 0.0f;
-                            vehicleWetness.wheel_wetness[w] = std::max(0.0f, vehicleWetness.wheel_wetness[w] - dryStep - rollingDry);
-                            if (rainWettingActive) {
-                                vehicleWetness.wheel_wetness[w] = std::min(
-                                    0.75f * rainWetIntensity,
-                                    vehicleWetness.wheel_wetness[w] + rainAddRate * 0.55f * clampedDt
-                                );
-                            }
-                            if (anyWheelInWater || !wt.has_contact) {
-                                continue;
-                            }
-                            const float rimSpeed = angSpeed * kWheelRadius;
-                            const float slip = std::abs(wt.longitudinal_slip);
-                            const float minRimSpeed = activeSlot().spec.is_tracked ? 0.25f : 0.6f;
-                            if (rimSpeed <= minRimSpeed && slip <= 0.12f) {
-                                continue;
-                            }
-                            const float surfaceGripFactor = vehicleWetness.has_active ? 1.0f : 0.70f;
-                            const float sprayAmount = std::clamp((rimSpeed * 0.010f + slip * 0.055f) * surfaceGripFactor * clampedDt, 0.0f, 0.035f);
-                            const auto snowAtWheel = snowAccumulationSystem.sampleAt(
-                                wt.contact_point_world[0],
-                                wt.contact_point_world[2],
-                                waterLagoonConfig.enabled ? &lagoonIceSystem : nullptr
-                            );
-                            const bool onSnow = !snowAtWheel.on_open_water && snowAtWheel.effective_depth_m > 0.010f;
-                            const bool onSand = !onSnow && wt.sand_factor > 0.35f;
-                            if (onSnow) {
-                                // Snow-covered ground/ice coats tire tread & sidewalls in white snow instead of brown mud.
-                                // Heavy steel-tracked belts pack snow much faster in deep snow than wheeled rubber tires.
-                                const float snowBoost = 0.75f + std::min(slip, 1.2f) * 1.15f;
-                                const bool isTrackedSnow = activeSlot().spec.is_tracked;
-                                const float snowDepthBoost = isTrackedSnow
-                                    ? std::clamp(snowAtWheel.effective_depth_m / 0.16f, 0.70f, 2.20f)
-                                    : 1.0f;
-                                const float trackedMinDelta = (isTrackedSnow && snowAtWheel.effective_depth_m > 0.04f)
-                                    ? (0.14f * snowDepthBoost * clampedDt)
-                                    : 0.0f;
-                                const float coatDelta = isTrackedSnow
-                                    ? std::max(trackedMinDelta, sprayAmount * snowBoost * 3.80f)
-                                    : (sprayAmount * snowBoost * 1.45f);
-                                const float coatCap = isTrackedSnow ? 0.96f : 0.88f;
-                                vehicleWetness.wheel_snow_coat[w] = std::min(
-                                    coatCap,
-                                    vehicleWetness.wheel_snow_coat[w] + coatDelta
-                                );
-                                vehicleWetness.wheel_sand_dust[w] = std::max(0.0f, vehicleWetness.wheel_sand_dust[w] - sprayAmount * 1.2f);
-                                vehicleWetness.wheel_outer_mud[w] = std::max(0.0f, vehicleWetness.wheel_outer_mud[w] - sprayAmount * 0.9f);
-                                vehicleWetness.wheel_inner_mud[w] = std::max(0.0f, vehicleWetness.wheel_inner_mud[w] - sprayAmount * 0.4f);
-                                mudUpdated = true;
-                                continue;
-                            }
-                            vehicleWetness.wheel_snow_coat[w] = std::max(0.0f, vehicleWetness.wheel_snow_coat[w] - sprayAmount * 1.3f);
-                            if (onSand) {
-                                // Sand dust grows faster when wheel actually spins/slips on sand (capped at 0.45)
-                                const float slipBoost = 0.35f + std::min(slip, 1.5f) * 1.40f + std::clamp((rimSpeed - 1.5f) * 0.08f, 0.0f, 0.6f);
-                                vehicleWetness.wheel_sand_dust[w] = std::min(
-                                    0.45f,
-                                    vehicleWetness.wheel_sand_dust[w] + sprayAmount * slipBoost * 0.85f
-                                );
-                                if (vehicleWetness.wheel_outer_mud[w] > 0.32f) {
-                                    vehicleWetness.wheel_outer_mud[w] = std::max(0.32f, vehicleWetness.wheel_outer_mud[w] - sprayAmount * 1.8f);
-                                } else {
-                                    vehicleWetness.wheel_outer_mud[w] = std::min(0.32f, vehicleWetness.wheel_outer_mud[w] + sprayAmount * 0.45f);
-                                }
-                                if (vehicleWetness.wheel_inner_mud[w] > 0.18f) {
-                                    vehicleWetness.wheel_inner_mud[w] = std::max(0.18f, vehicleWetness.wheel_inner_mud[w] - sprayAmount * 1.2f);
-                                } else {
-                                    vehicleWetness.wheel_inner_mud[w] = std::min(0.18f, vehicleWetness.wheel_inner_mud[w] + sprayAmount * 0.15f);
-                                }
-                            } else {
-                                // Calm driving on solid dirt gradually sheds sand dust
-                                vehicleWetness.wheel_sand_dust[w] = std::max(0.0f, vehicleWetness.wheel_sand_dust[w] - sprayAmount * 1.1f);
-                                const float outerMudAdd = sprayAmount * 1.5f;
-                                vehicleWetness.wheel_outer_mud[w] = std::min(1.0f, vehicleWetness.wheel_outer_mud[w] + outerMudAdd);
-                                if (vehicleWetness.wheel_outer_mud[w] > 0.45f) {
-                                    vehicleWetness.wheel_inner_mud[w] = std::min(
-                                        vehicleWetness.wheel_outer_mud[w],
-                                        vehicleWetness.wheel_inner_mud[w] + outerMudAdd * 0.30f
-                                    );
-                                }
-                                if (vehicleWetness.wheel_outer_mud[w] > vehicleWetness.wheel_inner_mud[w] &&
-                                    vehicleWetness.wheel_wetness[w] < 0.05f) {
-                                    vehicleWetness.wheel_clean_inner_r[w] = std::min(1.0f, vehicleWetness.wheel_clean_inner_r[w] + sprayAmount * 1.6f);
-                                }
-                            }
-                            const bool isLeft = (w == 0 || w == 2);
-                            const bool isFront = (w == 0 || w == 1);
-                            const int xMin = isLeft ? 0 : 9;
-                            const int xMax = isLeft ? 2 : 11;
-                            const int zMin = isFront ? 1 : 11;
-                            const int zMax = isFront ? 15 : 23;
-                            const int yMax = static_cast<int>(kVehicleWetnessH) - 1;
-                            const float wheelCenterZ = isFront ? 5.0f : 18.5f;
-                            for (int iz = zMin; iz <= zMax; ++iz) {
-                                const float zDist = std::abs(static_cast<float>(iz) - wheelCenterZ) / 9.5f;
-                                const float zFade = std::max(0.18f, 1.0f - zDist * 0.72f);
-                                for (int iy = 0; iy <= yMax; ++iy) {
-                                    // Smooth continuous bottom-to-top curve (no horizontal step at beltline)
-                                    const float yNorm = static_cast<float>(iy) / static_cast<float>(yMax);
-                                    const float yFade = std::pow(1.0f - yNorm, 2.2f);
-                                    const float addMud = sprayAmount * yFade * zFade;
-                                    if (addMud <= 1.0e-5f) {
-                                        continue;
-                                    }
-                                    for (int ix = xMin; ix <= xMax; ++ix) {
-                                        const std::size_t mIdx =
-                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
-                                            static_cast<std::size_t>(ix);
-                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + addMud);
-                                    }
-                                    const float dustAdd = addMud * 0.25f;
-                                    for (int ix = 3; ix <= 8; ++ix) {
-                                        const std::size_t mIdx =
-                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
-                                            static_cast<std::size_t>(ix);
-                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + dustAdd);
-                                    }
-                                }
-                            }
-                            // Front or rear bumper lower edge spatter
-                            const int bzMin = isFront ? 0 : 21;
-                            const int bzMax = isFront ? 2 : 23;
-                            for (int iz = bzMin; iz <= bzMax; ++iz) {
-                                for (int iy = 5; iy <= 11; ++iy) {
-                                    const float bAdd = sprayAmount * 0.45f * (1.0f - static_cast<float>(iy - 5) / 7.0f);
-                                    for (int ix = 1; ix <= 10; ++ix) {
-                                        const std::size_t mIdx =
-                                            (static_cast<std::size_t>(iz) * kVehicleWetnessH + static_cast<std::size_t>(iy)) * kVehicleWetnessW +
-                                            static_cast<std::size_t>(ix);
-                                        vehicleWetness.mud_grid[mIdx] = std::min(1.0f, vehicleWetness.mud_grid[mIdx] + bAdd);
-                                    }
-                                }
-                            }
-                            mudUpdated = true;
-                            vehicleWetness.mud_has_active = true;
-                        }
-                    }
-                }
-
-                if (!vehicleNearLagoon && !vehicleWetness.has_active && !mudUpdated && !rainWettingActive) {
-                    // Completely dry, outside lagoon, and no new mud/rain: skip 3D loop and GPU upload
-                    if (wetnessUploadNeeded) {
-                        std::string wetUploadErr;
-                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
-                            vehicleWetness.upload_bytes,
-                            wetUploadErr
-                        );
-                        vehicleWetness.gpu_initialized = true;
-                    }
-                } else if (!vehicleNearLagoon) {
-                    // Outside lagoon while drying, accumulating rain, or accumulating mud
-                    bool anyWet = false;
-                    bool anyMud = false;
-                    if (!rainWettingActive) {
-                        const std::size_t n = vehicleWetness.grid.size();
-                        for (std::size_t idx = 0; idx < n; ++idx) {
-                            float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
-                            const float m = vehicleWetness.mud_grid[idx];
-                            vehicleWetness.grid[idx] = w;
-                            vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
-                            vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
-                            if (w > 0.0f) anyWet = true;
-                            if (m > 0.0f) anyMud = true;
-                        }
-                    } else {
-                        std::size_t idx = 0;
-                        for (std::uint32_t iz = 0; iz < kVehicleWetnessD; ++iz) {
-                            const bool endCap = (iz == 0u || iz + 1u == kVehicleWetnessD);
-                            for (std::uint32_t iy = 0; iy < kVehicleWetnessH; ++iy) {
-                                const float yNorm = (static_cast<float>(iy) + 0.5f) / static_cast<float>(kVehicleWetnessH);
-                                const float upExpo = 0.25f + 0.75f * std::clamp((yNorm - 0.35f) / 0.65f, 0.0f, 1.0f);
-                                for (std::uint32_t ix = 0; ix < kVehicleWetnessW; ++ix) {
-                                    const bool sideShell = (ix == 0u || ix + 1u == kVehicleWetnessW);
-                                    const float exposure = (yNorm >= 0.40f) ? upExpo : ((sideShell || endCap) ? 0.14f : 0.0f);
-                                    float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
-                                    const float rainTarget = std::clamp(0.40f + 0.55f * rainWetIntensity, 0.0f, 0.95f) * upExpo;
-                                    if (exposure > 0.0f && w < rainTarget) {
-                                        w = std::min(rainTarget, w + rainAddRate * exposure * clampedDt);
-                                    }
-                                    const float m = vehicleWetness.mud_grid[idx];
-                                    vehicleWetness.grid[idx] = w;
-                                    vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
-                                    vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
-                                    if (w > 0.0f) anyWet = true;
-                                    if (m > 0.0f) anyMud = true;
-                                    ++idx;
-                                }
-                            }
-                        }
-                    }
-                    vehicleWetness.has_active = anyWet;
-                    vehicleWetness.mud_has_active = anyMud;
+                if (vehicleSurfaceCoat.update(coatIn) || wetnessUploadNeeded) {
                     wetnessUploadNeeded = true;
                     std::string wetUploadErr;
                     (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
-                        vehicleWetness.upload_bytes,
+                        vehicleSurfaceCoat.uploadBytes(),
                         wetUploadErr
                     );
-                    vehicleWetness.gpu_initialized = true;
-                } else {
-                    // Inside lagoon bounds: incremental world-space vector addition (no matrix multiplies in loop)
-                    const float forwardSpeed = (vtWet.valid && !vtWet.reverse_lights_on && vtWet.current_gear >= 0)
-                        ? std::max(0.0f, vtWet.chassis_speed_mps)
-                        : 0.0f;
-                    // Front bumper / lower grille world height (-Z is vehicle forward)
-                    const float frontRefY =
-                        chassisWorld[1] * 0.0f + chassisWorld[5] * 0.28f + chassisWorld[9] * (-1.92f) + ty;
-                    const float frontSubmersion = std::max(0.0f, waterLagoonConfig.water_level_y - frontRefY);
-                    const float bowWaveBase = (frontSubmersion > 0.02f && forwardSpeed > 0.15f)
-                        ? std::clamp(forwardSpeed * 0.14f * std::clamp(frontSubmersion * 3.0f, 0.25f, 1.2f), 0.0f, 0.55f)
-                        : 0.0f;
-
-                    const float dx = (vehicleWetnessMax[0] - vehicleWetnessMin[0]) / static_cast<float>(kVehicleWetnessW);
-                    const float dy = (vehicleWetnessMax[1] - vehicleWetnessMin[1]) / static_cast<float>(kVehicleWetnessH);
-                    const float dz = (vehicleWetnessMax[2] - vehicleWetnessMin[2]) / static_cast<float>(kVehicleWetnessD);
-
-                    const float waveTime = static_cast<float>(waterVisualTimeSec);
-                    std::array<float, kVehicleWetnessD> bowWaveZ{};
-                    std::array<float, kVehicleWetnessD> lagoonWaveZ{};
-                    for (std::uint32_t iz = 0; iz < kVehicleWetnessD; ++iz) {
-                        const float lz = vehicleWetnessMin[2] + (static_cast<float>(iz) + 0.5f) * dz;
-                        const float frontMask = std::clamp((-0.35f - lz) / (-0.35f - vehicleWetnessMin[2]), 0.0f, 1.0f);
-                        const float frontCurve = frontMask * frontMask * (3.0f - 2.0f * frontMask);
-                        bowWaveZ[iz] = bowWaveBase * frontCurve;
-                        lagoonWaveZ[iz] = 0.015f * std::sin(waveTime * 2.8f + lz * 1.6f);
-                    }
-                    std::array<float, kVehicleWetnessW> bowWaveXFactor{};
-                    for (std::uint32_t ix = 0; ix < kVehicleWetnessW; ++ix) {
-                        const float lx = vehicleWetnessMin[0] + (static_cast<float>(ix) + 0.5f) * dx;
-                        const float normX = lx / 0.96f;
-                        const float arch = 1.0f - 0.28f * normX * normX;
-                        const float asym = 1.0f + 0.14f * std::sin(waveTime * 4.2f + lx * 3.6f);
-                        bowWaveXFactor[ix] = arch * asym;
-                    }
-
-                    const float lx0 = vehicleWetnessMin[0] + 0.5f * dx;
-                    const float ly0 = vehicleWetnessMin[1] + 0.5f * dy;
-                    const float lz0 = vehicleWetnessMin[2] + 0.5f * dz;
-
-                    const float origX = chassisWorld[0] * lx0 + chassisWorld[4] * ly0 + chassisWorld[8]  * lz0 + tx;
-                    const float origY = chassisWorld[1] * lx0 + chassisWorld[5] * ly0 + chassisWorld[9]  * lz0 + ty;
-                    const float origZ = chassisWorld[2] * lx0 + chassisWorld[6] * ly0 + chassisWorld[10] * lz0 + tz;
-
-                    const float stepXx = chassisWorld[0] * dx, stepXy = chassisWorld[1] * dx, stepXz = chassisWorld[2] * dx;
-                    const float stepYx = chassisWorld[4] * dy, stepYy = chassisWorld[5] * dy, stepYz = chassisWorld[6] * dy;
-                    const float stepZx = chassisWorld[8] * dz, stepZy = chassisWorld[9] * dz, stepZz = chassisWorld[10] * dz;
-
-                    bool anyWet = false;
-                    bool anyMud = false;
-                    std::size_t idx = 0;
-                    float rowZx = origX, rowZy = origY, rowZz = origZ;
-                    for (std::uint32_t iz = 0; iz < kVehicleWetnessD; ++iz) {
-                        const float sliceBowZ = bowWaveZ[iz];
-                        const float sliceLagoonWave = lagoonWaveZ[iz];
-                        float rowYx = rowZx, rowYy = rowZy, rowYz = rowZz;
-                        for (std::uint32_t iy = 0; iy < kVehicleWetnessH; ++iy) {
-                            const float yNormRain = (static_cast<float>(iy) + 0.5f) / static_cast<float>(kVehicleWetnessH);
-                            const float upExpoRain = 0.25f + 0.75f * std::clamp((yNormRain - 0.35f) / 0.65f, 0.0f, 1.0f);
-                            const bool endCapRain = (iz == 0u || iz + 1u == kVehicleWetnessD);
-                            float wx = rowYx, wy = rowYy, wz = rowYz;
-                            for (std::uint32_t ix = 0; ix < kVehicleWetnessW; ++ix) {
-                                const float effectiveWaterY = waterY + sliceLagoonWave + sliceBowZ * bowWaveXFactor[ix];
-                                float w = std::max(0.0f, vehicleWetness.grid[idx] - dryStep);
-                                if (rainWettingActive) {
-                                    const bool sideShellRain = (ix == 0u || ix + 1u == kVehicleWetnessW);
-                                    const float exposure = (yNormRain >= 0.40f) ? upExpoRain : ((sideShellRain || endCapRain) ? 0.14f : 0.0f);
-                                    const float rainTarget = std::clamp(0.40f + 0.55f * rainWetIntensity, 0.0f, 0.95f) * upExpoRain;
-                                    if (exposure > 0.0f && w < rainTarget) {
-                                        w = std::min(rainTarget, w + rainAddRate * exposure * clampedDt);
-                                    }
-                                }
-                                float m = vehicleWetness.mud_grid[idx];
-                                if (wy <= effectiveWaterY + 0.35f &&
-                                    wx >= waterLagoonConfig.world_min_x &&
-                                    wx <= waterLagoonConfig.world_min_x + waterLagoonConfig.world_size_x &&
-                                    wz >= waterLagoonConfig.world_min_z &&
-                                    wz <= waterLagoonConfig.world_min_z + waterLagoonConfig.world_size_z &&
-                                    loadedTerrainData->sampleHeight(wx, wz) <= waterY + 0.05f) {
-                                    if (wy <= effectiveWaterY) {
-                                        w = 1.0f;
-                                        m = std::max(0.0f, m - washStep);
-                                    } else {
-                                        if (wy <= effectiveWaterY + splashZone) {
-                                            const float splash = 1.0f - (wy - effectiveWaterY) / splashZone;
-                                            w = std::max(w, splash);
-                                        }
-                                        m = std::max(0.0f, m - splashWashStep);
-                                    }
-                                }
-                                w = std::clamp(w, 0.0f, 1.0f);
-                                m = std::clamp(m, 0.0f, 1.0f);
-                                vehicleWetness.grid[idx] = w;
-                                vehicleWetness.mud_grid[idx] = m;
-                                vehicleWetness.upload_bytes[idx * 2u + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
-                                vehicleWetness.upload_bytes[idx * 2u + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
-                                if (w > 0.0f) anyWet = true;
-                                if (m > 0.0f) anyMud = true;
-                                ++idx;
-                                wx += stepXx; wy += stepXy; wz += stepXz;
-                            }
-                            rowYx += stepYx; rowYy += stepYy; rowYz += stepYz;
-                        }
-                        rowZx += stepZx; rowZy += stepZy; rowZz += stepZz;
-                    }
-                    vehicleWetness.has_active = anyWet;
-                    vehicleWetness.mud_has_active = anyMud;
-                    if (anyWet || anyMud || mudUpdated || !vehicleWetness.gpu_initialized) {
-                        wetnessUploadNeeded = true;
-                        std::string wetUploadErr;
-                        (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
-                            vehicleWetness.upload_bytes,
-                            wetUploadErr
-                        );
-                        vehicleWetness.gpu_initialized = true;
-                    }
+                    vehicleSurfaceCoat.clearGpuDirty();
                 }
             }
-            bool anyWheelMud = false;
             if (physicsWorld && cachedTelemetry.valid) {
                 std::array<float, 16> rearChassisInvWorld = chassisInvWorld;
             if (activeSlot().spec.is_articulated && physicsWorld && physicsWorld->hasChassisBody()) {
@@ -8216,19 +7264,12 @@ int main(int argc, char** argv) {
                 rearChassisInvWorld[15] = 1.0f;
             }
             for (std::size_t w = 0; w < 4; ++w) {
-                    if (vehicleWetness.wheel_inner_mud[w] > 0.001f ||
-                        vehicleWetness.wheel_outer_mud[w] > 0.001f ||
-                        vehicleWetness.wheel_wetness[w] > 0.001f ||
-                        vehicleWetness.wheel_sand_dust[w] > 0.001f ||
-                        vehicleWetness.wheel_snow_coat[w] > 0.001f) {
-                        anyWheelMud = true;
-                    }
-                    sceneUniforms.wheel_inner_mud[w] = vehicleWetness.wheel_inner_mud[w];
-                    sceneUniforms.wheel_outer_mud[w] = vehicleWetness.wheel_outer_mud[w];
-                    sceneUniforms.wheel_wetness[w] = vehicleWetness.wheel_wetness[w];
-                    sceneUniforms.wheel_clean_inner_r[w] = vehicleWetness.wheel_clean_inner_r[w];
-                    sceneUniforms.sand_dust[w] = vehicleWetness.wheel_sand_dust[w];
-                    sceneUniforms.snow_coat[w] = vehicleWetness.wheel_snow_coat[w];
+                    sceneUniforms.wheel_inner_mud[w] = vehicleSurfaceCoat.wheelInnerMud()[w];
+                    sceneUniforms.wheel_outer_mud[w] = vehicleSurfaceCoat.wheelOuterMud()[w];
+                    sceneUniforms.wheel_wetness[w] = vehicleSurfaceCoat.wheelWetness()[w];
+                    sceneUniforms.wheel_clean_inner_r[w] = vehicleSurfaceCoat.wheelCleanInnerR()[w];
+                    sceneUniforms.sand_dust[w] = vehicleSurfaceCoat.wheelSandDust()[w];
+                    sceneUniforms.snow_coat[w] = vehicleSurfaceCoat.wheelSnowCoat()[w];
                     if (auto* vHier = activeVehicle(); vHier && vehicleWheelNodeIndices[w].has_value()) {
                         const auto& wMat = vHier->nodeWorldMatrix(*vehicleWheelNodeIndices[w]);
                         const auto& lc = vehicleWheelLocalBboxCenter[w];
@@ -8260,7 +7301,8 @@ int main(int argc, char** argv) {
             sceneUniforms.vehicle_bounds_min[3] = frontSnowState.grille_snow_pack;
             sceneUniforms.vehicle_bounds_max[3] =
                 (activeVehicle() && vehicleWetness.image != VK_NULL_HANDLE &&
-                 (vehicleWetness.has_active || vehicleWetness.mud_has_active || anyWheelMud ||
+                 (vehicleSurfaceCoat.hasActiveWetness() || vehicleSurfaceCoat.hasActiveMud() ||
+                  vehicleSurfaceCoat.hasAnyWheelCoat() ||
                   frontSnowState.grille_snow_pack > 0.001f ||
                   frontSnowState.hood_snow_wave > 0.001f ||
                   frontSnowState.windshield_snow_dust > 0.001f)) ? 1.0f : 0.0f;
