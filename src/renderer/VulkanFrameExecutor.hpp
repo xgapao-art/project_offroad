@@ -347,6 +347,33 @@ struct FrameExecutorOps {
 };
 
 // Non-owning Vulkan 1.3 dynamic-rendering frame coordinator.
+struct FrameRenderInputs {
+    const VulkanDepthImage* depth_image = nullptr;
+    VkImage depth_image_handle = VK_NULL_HANDLE;
+    VkImageView depth_image_view = VK_NULL_HANDLE;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    const StaticMeshDrawBatch* draw_batch = nullptr;
+    VkClearColorValue clear_color{};
+    const OverlayDrawData* overlay = nullptr;
+    const ShadowPassData* shadow_pass = nullptr;
+    VulkanTrackMask* track_mask = nullptr;
+    const SmokeDrawData* smoke = nullptr;
+    const GrassDrawData* grass = nullptr;
+    VulkanGrassDeformMask* grass_deform_mask = nullptr;
+    const WaterDrawData* water = nullptr;
+    VulkanWaterSim* water_sim = nullptr;
+    const MudDrawData* mud = nullptr;
+    const SsrSceneCopyData* ssr = nullptr;
+    const EnvCubemapPassData* env_cubemap = nullptr;
+    const VehicleWetnessUploadData* vehicle_wetness = nullptr;
+    const VehicleWetnessUploadData* lagoon_ice = nullptr;
+    const PrecipitationDrawData* precipitation = nullptr;
+    const VehicleWetnessUploadData* snow_mask = nullptr;
+    VulkanTrackMask* track_profile_mask = nullptr;
+    const GpuTimestampPassConfig* gpu_timestamps = nullptr;
+    bool skip_frame_fence_wait = false;
+};
+
 //
 // WSI / synchronization model:
 // - `image_available_semaphores` is indexed by `frameIndex` (frames in flight).
@@ -389,30 +416,10 @@ public:
     FrameStatus renderFrame(
         const VulkanSwapchain& swapchain,
         const VulkanSwapchainImageViews& imageViews,
-        const VulkanDepthImage* depthImage,
-        const StaticMeshDrawBatch* drawBatch,
         VulkanFrameSync& frameSync,
         VulkanCommandPool& commandPool,
-        const VkClearColorValue& clearColor,
-        std::string& error,
-        const OverlayDrawData* overlay = nullptr,
-        const ShadowPassData* shadowPass = nullptr,
-        VulkanTrackMask* trackMask = nullptr,
-        const SmokeDrawData* smoke = nullptr,
-        const GrassDrawData* grass = nullptr,
-        VulkanGrassDeformMask* grassDeformMask = nullptr,
-        const WaterDrawData* water = nullptr,
-        VulkanWaterSim* waterSim = nullptr,
-        const MudDrawData* mud = nullptr,
-        const SsrSceneCopyData* ssr = nullptr,
-        const EnvCubemapPassData* envCubemap = nullptr,
-        const VehicleWetnessUploadData* vehicleWetness = nullptr,
-        const VehicleWetnessUploadData* lagoonIce = nullptr,
-        const PrecipitationDrawData* precipitation = nullptr,
-        const VehicleWetnessUploadData* snowMask = nullptr,
-        VulkanTrackMask* trackProfileMask = nullptr,
-        const GpuTimestampPassConfig* gpuTimestamps = nullptr,
-        bool skipFrameFenceWait = false
+        const FrameRenderInputs& inputs,
+        std::string& error
     );
 
     [[nodiscard]]
@@ -433,32 +440,10 @@ public:
         VkExtent2D extent,
         const std::vector<VkImage>& images,
         const std::vector<VkImageView>& imageViews,
-        VkImage depthImage,
-        VkImageView depthImageView,
-        VkFormat depthFormat,
-        const StaticMeshDrawBatch* drawBatch,
         VulkanFrameSync& frameSync,
         VulkanCommandPool& commandPool,
-        const VkClearColorValue& clearColor,
-        std::string& error,
-        const OverlayDrawData* overlay = nullptr,
-        const ShadowPassData* shadowPass = nullptr,
-        VulkanTrackMask* trackMask = nullptr,
-        const SmokeDrawData* smoke = nullptr,
-        const GrassDrawData* grass = nullptr,
-        VulkanGrassDeformMask* grassDeformMask = nullptr,
-        const WaterDrawData* water = nullptr,
-        VulkanWaterSim* waterSim = nullptr,
-        const MudDrawData* mud = nullptr,
-        const SsrSceneCopyData* ssr = nullptr,
-        const EnvCubemapPassData* envCubemap = nullptr,
-        const VehicleWetnessUploadData* vehicleWetness = nullptr,
-        const VehicleWetnessUploadData* lagoonIce = nullptr,
-        const PrecipitationDrawData* precipitation = nullptr,
-        const VehicleWetnessUploadData* snowMask = nullptr,
-        VulkanTrackMask* trackProfileMask = nullptr,
-        const GpuTimestampPassConfig* gpuTimestamps = nullptr,
-        bool skipFrameFenceWait = false
+        const FrameRenderInputs& inputs,
+        std::string& error
     );
 
     [[nodiscard]]

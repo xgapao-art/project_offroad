@@ -375,6 +375,10 @@ add_library(project_offroad_renderer STATIC
     src/renderer/MaterialTextureManager.hpp
     src/renderer/MeshGpuUploader.cpp
     src/renderer/MeshGpuUploader.hpp
+    src/renderer/RenderContext.cpp
+    src/renderer/RenderContext.hpp
+    src/renderer/SceneRenderTargets.cpp
+    src/renderer/SceneRenderTargets.hpp
     src/renderer/StaticMeshMath.cpp
     src/renderer/StaticMeshMath.hpp
     src/renderer/VulkanBuffer.cpp

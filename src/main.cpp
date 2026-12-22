@@ -13,6 +13,8 @@
 #include "renderer/FreeFlyCamera.hpp"
 #include "renderer/MaterialTextureManager.hpp"
 #include "renderer/MeshGpuUploader.hpp"
+#include "renderer/RenderContext.hpp"
+#include "renderer/SceneRenderTargets.hpp"
 #include "renderer/StaticMeshMath.hpp"
 #include "renderer/VulkanBuffer.hpp"
 #include "renderer/VulkanCommandPool.hpp"
@@ -205,64 +207,91 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    offroad::app::printWindowDiagnostics(window->diagnostics());
+    const auto initialWindowDiag = window->diagnostics();
+    offroad::app::printWindowDiagnostics(initialWindowDiag);
 
-    std::string vkError;
-    std::vector<std::string> vkWarnings;
-    auto vulkanInstance = offroad::renderer::VulkanInstance::create(
-        window->nativeHandle(),
-        result.config.graphics,
-        vkError,
-        vkWarnings
+    offroad::renderer::RenderContextCreateInfo renderCtxInfo{};
+    renderCtxInfo.window = window->nativeHandle();
+    renderCtxInfo.graphics_config = &result.config.graphics;
+    renderCtxInfo.gpu_override = cli.gpu_override;
+    renderCtxInfo.config_source = result.user_config_created
+        ? offroad::renderer::GpuSelectionSource::DefaultConfig
+        : offroad::renderer::GpuSelectionSource::UserConfig;
+    renderCtxInfo.drawable_width = initialWindowDiag.pixel_width;
+    renderCtxInfo.drawable_height = initialWindowDiag.pixel_height;
+    renderCtxInfo.prefer_immediate_present = cli.benchmark_mode;
+    renderCtxInfo.frames_in_flight = offroad::renderer::kDefaultFramesInFlight;
+
+    offroad::renderer::RenderContextInitDiagnostics renderCtxDiag{};
+    std::string renderCtxError;
+    auto renderContext = offroad::renderer::RenderContext::create(
+        renderCtxInfo,
+        renderCtxDiag,
+        renderCtxError
     );
 
-    for (const auto& warning : vkWarnings) {
+    for (const auto& warning : renderCtxDiag.instance_warnings) {
         std::cerr << "Vulkan warning: " << warning << '\n';
     }
-
-    if (!vulkanInstance) {
-        std::cerr << "Error: " << vkError << '\n';
-        return 1;
-    }
-
-    offroad::app::printVulkanDiagnostics(vulkanInstance->diagnostics());
-
-    std::string pdError;
-    std::vector<std::string> pdWarnings;
-    auto physicalDevices = offroad::renderer::VulkanPhysicalDevices::enumerate(
-        vulkanInstance->handle(),
-        pdError,
-        pdWarnings
-    );
-
-    for (const auto& warning : pdWarnings) {
+    for (const auto& warning : renderCtxDiag.physical_device_warnings) {
         std::cerr << "Vulkan physical device warning: " << warning << '\n';
     }
-
-    if (!physicalDevices) {
-        std::cerr << "Error: " << pdError << '\n';
-        return 1;
-    }
-
-    offroad::app::printPhysicalDeviceDiagnostics(*physicalDevices);
-
-    std::string surfaceError;
-    std::vector<std::string> surfaceWarnings;
-    auto surface = offroad::renderer::VulkanSurface::create(
-        *vulkanInstance,
-        window->nativeHandle(),
-        surfaceError,
-        surfaceWarnings
-    );
-
-    for (const auto& warning : surfaceWarnings) {
+    for (const auto& warning : renderCtxDiag.surface_warnings) {
         std::cerr << "Vulkan surface warning: " << warning << '\n';
     }
+    for (const auto& warning : renderCtxDiag.presentation_warnings) {
+        std::cerr << "Vulkan presentation warning: " << warning << '\n';
+    }
+    for (const auto& warning : renderCtxDiag.swapchain_warnings) {
+        std::cerr << "Vulkan swapchain warning: " << warning << '\n';
+    }
 
-    if (!surface) {
-        std::cerr << "Error: " << surfaceError << '\n';
+    if (!renderContext) {
+        std::cerr << "Error: " << renderCtxError << '\n';
         return 1;
     }
+
+    offroad::app::printVulkanDiagnostics(renderContext->instance().diagnostics());
+    offroad::app::printPhysicalDeviceDiagnostics(renderContext->physicalDevices());
+    offroad::app::printSurfaceDiagnostics(renderContext->surfaceDiagnostics());
+
+    const auto& gpuSelection = renderContext->gpuSelection();
+    if (gpuSelection.manual_recovery_triggered) {
+        const auto recovery = offroad::renderer::applyManualGpuRecovery(
+            gpuSelection,
+            result.config,
+            userConfigPath
+        );
+        std::cerr << "GPU Selection Warning:\n"
+                  << "  configured_mode: manual\n"
+                  << "  configured_uuid: "
+                  << (gpuSelection.requested_uuid.empty() ? "<none>" : gpuSelection.requested_uuid) << '\n'
+                  << "  result: " << gpuSelection.manual_recovery_reason << '\n'
+                  << "  recovery: switched to automatic\n"
+                  << "  selected_gpu: " << gpuSelection.device_name << '\n'
+                  << "  selected_uuid: " << gpuSelection.device_uuid
+                  << (gpuSelection.has_valid_device_uuid ? "" : " (all-zero / non-unique)") << '\n'
+                  << "  configuration_updated: " << (recovery.config_saved ? "true" : "false") << '\n';
+        if (!recovery.config_saved && !recovery.save_error.empty()) {
+            std::cerr << "  configuration_error: " << recovery.save_error << '\n';
+        }
+        for (const auto& warning : recovery.warnings) {
+            std::cerr << "Config warning: " << warning << '\n';
+        }
+    }
+    offroad::app::printGpuSelectionDiagnostics(gpuSelection);
+    offroad::app::printLogicalDeviceDiagnostics(renderContext->device());
+    offroad::app::printSwapchainDiagnostics(renderContext->swapchain());
+    offroad::app::printSwapchainImageViewsDiagnostics(renderContext->swapchainImageViews());
+    offroad::app::printFrameSyncDiagnostics(renderContext->frameSync());
+    std::cout << "Vulkan Command Pool:\n"
+              << "  queue_family:    " << renderContext->commandPool().queueFamilyIndex() << '\n'
+              << "  command_buffers: " << renderContext->commandPool().commandBufferCount() << '\n';
+
+    auto* logicalDevice = &renderContext->device();
+    auto* commandPool = &renderContext->commandPool();
+    auto* frameExecutor = &renderContext->frameExecutor();
+    const std::string selectedGpuName = renderContext->selectedGpuName();
 
     struct ScopedSceneDescriptors {
         VkDevice device = VK_NULL_HANDLE;
@@ -281,16 +310,9 @@ int main(int argc, char** argv) {
         }
     };
 
-    std::optional<offroad::renderer::VulkanDevice> logicalDevice;
     ScopedSceneDescriptors sceneDescriptors;
     ScopedSceneDescriptors waterDescriptors;
-    std::optional<offroad::renderer::VulkanSwapchain> swapchain;
-    std::optional<offroad::renderer::VulkanSwapchainImageViews> swapchainImageViews;
-    std::optional<offroad::renderer::VulkanFrameSync> frameSync;
-    std::optional<offroad::renderer::VulkanCommandPool> commandPool;
-    std::optional<offroad::renderer::VulkanFrameExecutor> frameExecutor;
-    std::optional<offroad::renderer::VulkanDepthImage> depthImage;
-    std::optional<offroad::renderer::VulkanShadowMap> shadowMap;
+    offroad::renderer::SceneRenderTargets sceneTargets;
     std::optional<offroad::renderer::VulkanShadowPipeline> shadowPipeline;
     std::optional<offroad::renderer::VulkanShadowPipeline> doubleSidedShadowPipeline;
     std::vector<offroad::renderer::VulkanBuffer> sceneUniformBuffers;
@@ -343,108 +365,6 @@ int main(int argc, char** argv) {
     std::vector<VkDescriptorSet> envCubemapWaterDescriptorSets;
     std::vector<offroad::renderer::VulkanBuffer> waterBubbleUniformBuffers;
 
-    struct ScopedSsrTargets {
-        VkDevice device = VK_NULL_HANDLE;
-        VkExtent2D extent{};
-        VkImage color_image = VK_NULL_HANDLE;
-        VkDeviceMemory color_memory = VK_NULL_HANDLE;
-        VkImageView color_view = VK_NULL_HANDLE;
-        VkSampler color_sampler = VK_NULL_HANDLE;
-        VkImage depth_image = VK_NULL_HANDLE;
-        VkDeviceMemory depth_memory = VK_NULL_HANDLE;
-        VkImageView depth_view = VK_NULL_HANDLE;
-        VkSampler depth_sampler = VK_NULL_HANDLE;
-
-        ScopedSsrTargets() = default;
-        ScopedSsrTargets(const ScopedSsrTargets&) = delete;
-        ScopedSsrTargets& operator=(const ScopedSsrTargets&) = delete;
-        ScopedSsrTargets(ScopedSsrTargets&&) = delete;
-        ScopedSsrTargets& operator=(ScopedSsrTargets&&) = delete;
-
-        void reset() noexcept {
-            if (device != VK_NULL_HANDLE) {
-                if (color_sampler != VK_NULL_HANDLE) vkDestroySampler(device, color_sampler, nullptr);
-                if (color_view != VK_NULL_HANDLE) vkDestroyImageView(device, color_view, nullptr);
-                if (color_image != VK_NULL_HANDLE) vkDestroyImage(device, color_image, nullptr);
-                if (color_memory != VK_NULL_HANDLE) vkFreeMemory(device, color_memory, nullptr);
-                if (depth_sampler != VK_NULL_HANDLE) vkDestroySampler(device, depth_sampler, nullptr);
-                if (depth_view != VK_NULL_HANDLE) vkDestroyImageView(device, depth_view, nullptr);
-                if (depth_image != VK_NULL_HANDLE) vkDestroyImage(device, depth_image, nullptr);
-                if (depth_memory != VK_NULL_HANDLE) vkFreeMemory(device, depth_memory, nullptr);
-            }
-            device = VK_NULL_HANDLE;
-            extent = {};
-            color_image = VK_NULL_HANDLE;
-            color_memory = VK_NULL_HANDLE;
-            color_view = VK_NULL_HANDLE;
-            color_sampler = VK_NULL_HANDLE;
-            depth_image = VK_NULL_HANDLE;
-            depth_memory = VK_NULL_HANDLE;
-            depth_view = VK_NULL_HANDLE;
-            depth_sampler = VK_NULL_HANDLE;
-        }
-        ~ScopedSsrTargets() { reset(); }
-    } ssrTargets;
-    std::function<bool()> recreateSsrTargets;
-
-    constexpr std::uint32_t kEnvCubemapSize = 128;
-    constexpr std::uint32_t kEnvCubemapMipLevels = 8; // log2(128) + 1
-    struct ScopedEnvCubemapTargets {
-        VkDevice device = VK_NULL_HANDLE;
-        VkImage color_image = VK_NULL_HANDLE;
-        VkDeviceMemory color_memory = VK_NULL_HANDLE;
-        VkImageView cube_view = VK_NULL_HANDLE;
-        std::array<VkImageView, 6> face_views{};
-        VkSampler sampler = VK_NULL_HANDLE;
-        VkImage depth_image = VK_NULL_HANDLE;
-        VkDeviceMemory depth_memory = VK_NULL_HANDLE;
-        VkImageView depth_view = VK_NULL_HANDLE;
-        VkImage dummy_cube_image = VK_NULL_HANDLE;
-        VkDeviceMemory dummy_cube_memory = VK_NULL_HANDLE;
-        VkImageView dummy_cube_view = VK_NULL_HANDLE;
-        VkSampler dummy_cube_sampler = VK_NULL_HANDLE;
-
-        ScopedEnvCubemapTargets() = default;
-        ScopedEnvCubemapTargets(const ScopedEnvCubemapTargets&) = delete;
-        ScopedEnvCubemapTargets& operator=(const ScopedEnvCubemapTargets&) = delete;
-        ScopedEnvCubemapTargets(ScopedEnvCubemapTargets&&) = delete;
-        ScopedEnvCubemapTargets& operator=(ScopedEnvCubemapTargets&&) = delete;
-
-        void reset() noexcept {
-            if (device != VK_NULL_HANDLE) {
-                if (dummy_cube_sampler != VK_NULL_HANDLE) vkDestroySampler(device, dummy_cube_sampler, nullptr);
-                if (dummy_cube_view != VK_NULL_HANDLE) vkDestroyImageView(device, dummy_cube_view, nullptr);
-                if (dummy_cube_image != VK_NULL_HANDLE) vkDestroyImage(device, dummy_cube_image, nullptr);
-                if (dummy_cube_memory != VK_NULL_HANDLE) vkFreeMemory(device, dummy_cube_memory, nullptr);
-                if (sampler != VK_NULL_HANDLE) vkDestroySampler(device, sampler, nullptr);
-                if (cube_view != VK_NULL_HANDLE) vkDestroyImageView(device, cube_view, nullptr);
-                for (auto& fv : face_views) {
-                    if (fv != VK_NULL_HANDLE) vkDestroyImageView(device, fv, nullptr);
-                    fv = VK_NULL_HANDLE;
-                }
-                if (color_image != VK_NULL_HANDLE) vkDestroyImage(device, color_image, nullptr);
-                if (color_memory != VK_NULL_HANDLE) vkFreeMemory(device, color_memory, nullptr);
-                if (depth_view != VK_NULL_HANDLE) vkDestroyImageView(device, depth_view, nullptr);
-                if (depth_image != VK_NULL_HANDLE) vkDestroyImage(device, depth_image, nullptr);
-                if (depth_memory != VK_NULL_HANDLE) vkFreeMemory(device, depth_memory, nullptr);
-            }
-            device = VK_NULL_HANDLE;
-            color_image = VK_NULL_HANDLE;
-            color_memory = VK_NULL_HANDLE;
-            cube_view = VK_NULL_HANDLE;
-            sampler = VK_NULL_HANDLE;
-            depth_image = VK_NULL_HANDLE;
-            depth_memory = VK_NULL_HANDLE;
-            depth_view = VK_NULL_HANDLE;
-            dummy_cube_image = VK_NULL_HANDLE;
-            dummy_cube_memory = VK_NULL_HANDLE;
-            dummy_cube_view = VK_NULL_HANDLE;
-            dummy_cube_sampler = VK_NULL_HANDLE;
-        }
-        ~ScopedEnvCubemapTargets() { reset(); }
-    } envCubemapTargets;
-    std::function<bool()> recreateEnvCubemapTargets;
-    bool envCubemapInitialized = false;
     std::uint64_t envCubemapFaceCounter = 0;
 
     offroad::vehicle::VehicleRoster vehicleRoster;
@@ -656,14 +576,13 @@ int main(int argc, char** argv) {
     // Declared AFTER all Vulkan resources so reverse-order destruction always waits for GPU idle
     // before any pipeline, swapchain, buffer, image, or descriptor pool is destroyed (even on early return 1).
     struct DeviceIdleGuard {
-        VkDevice device = VK_NULL_HANDLE;
+        const offroad::renderer::RenderContext* context = nullptr;
         ~DeviceIdleGuard() {
-            if (device != VK_NULL_HANDLE) {
-                vkDeviceWaitIdle(device);
+            if (context != nullptr) {
+                (void)context->waitIdle();
             }
         }
-    } deviceIdleGuard;
-    std::string selectedGpuName;
+    } deviceIdleGuard{&*renderContext};
     const auto vertShaderPath = resolveShaderPath("static_mesh.vert.spv");
     const auto fragShaderPath = resolveShaderPath("static_mesh.frag.spv");
     const auto shadowVertShaderPath = resolveShaderPath("shadow_depth.vert.spv");
@@ -688,198 +607,30 @@ int main(int argc, char** argv) {
     const auto trackMaskVertShaderPath = resolveShaderPath("track_mask.vert.spv");
     const auto trackMaskFragShaderPath = resolveShaderPath("track_mask.frag.spv");
     const auto trackProfileFragShaderPath = resolveShaderPath("track_profile.frag.spv");
-    std::size_t selectedDeviceIndex = 0;
     {
-        std::vector<std::string> presentWarnings;
-        const auto surfaceDiags = surface->queryDeviceDiagnostics(*physicalDevices, presentWarnings);
-        for (const auto& warning : presentWarnings) {
-            std::cerr << "Vulkan presentation warning: " << warning << '\n';
-        }
-        offroad::app::printSurfaceDiagnostics(surfaceDiags);
-
-        const auto configSource = result.user_config_created
-            ? offroad::renderer::GpuSelectionSource::DefaultConfig
-            : offroad::renderer::GpuSelectionSource::UserConfig;
-
-        const auto gpuSelection = offroad::renderer::selectPhysicalGpu(
-            physicalDevices->devices(),
-            surfaceDiags,
-            result.config.graphics,
-            cli.gpu_override,
-            configSource
-        );
-        if (!gpuSelection.succeeded) {
-            std::cerr << "Error: " << gpuSelection.error_message << '\n';
-            return 1;
-        }
-        if (gpuSelection.manual_recovery_triggered) {
-            const auto recovery = offroad::renderer::applyManualGpuRecovery(
-                gpuSelection,
-                result.config,
-                userConfigPath
-            );
-            std::cerr << "GPU Selection Warning:\n"
-                      << "  configured_mode: manual\n"
-                      << "  configured_uuid: "
-                      << (gpuSelection.requested_uuid.empty() ? "<none>" : gpuSelection.requested_uuid) << '\n'
-                      << "  result: " << gpuSelection.manual_recovery_reason << '\n'
-                      << "  recovery: switched to automatic\n"
-                      << "  selected_gpu: " << gpuSelection.device_name << '\n'
-                      << "  selected_uuid: " << gpuSelection.device_uuid
-                      << (gpuSelection.has_valid_device_uuid ? "" : " (all-zero / non-unique)") << '\n'
-                      << "  configuration_updated: " << (recovery.config_saved ? "true" : "false") << '\n';
-            if (!recovery.config_saved && !recovery.save_error.empty()) {
-                std::cerr << "  configuration_error: " << recovery.save_error << '\n';
-            }
-            for (const auto& warning : recovery.warnings) {
-                std::cerr << "Config warning: " << warning << '\n';
-            }
-        }
-        offroad::app::printGpuSelectionDiagnostics(gpuSelection);
-
-        selectedGpuName = gpuSelection.device_name;
-        selectedDeviceIndex = gpuSelection.selected_device_index;
-        const auto& selectedPhysicalDevice =
-            physicalDevices->devices()[selectedDeviceIndex];
-        const auto& selectedSurfaceDiag =
-            surfaceDiags[selectedDeviceIndex];
-
-        const auto queueSelection = offroad::renderer::selectQueueFamilies(selectedSurfaceDiag);
-        if (!queueSelection.succeeded) {
-            std::cerr << "Error: " << queueSelection.error_message << '\n';
-            return 1;
-        }
-
-        const auto devicePlan = offroad::renderer::buildVulkanDevicePlan(
-            gpuSelection,
-            selectedPhysicalDevice,
-            selectedSurfaceDiag,
-            queueSelection
-        );
-        if (!devicePlan.succeeded) {
-            std::cerr << "Error: " << devicePlan.error_message << '\n';
-            return 1;
-        }
-
-        std::string deviceError;
-        logicalDevice = offroad::renderer::VulkanDevice::create(devicePlan, deviceError);
-        if (!logicalDevice) {
-            std::cerr << "Error: " << deviceError << '\n';
-            return 1;
-        }
-        deviceIdleGuard.device = logicalDevice->handle();
-        offroad::app::printLogicalDeviceDiagnostics(*logicalDevice);
-
-        const auto windowDiag = window->diagnostics();
-        offroad::renderer::SwapchainConfigRequest swapRequest;
-        swapRequest.capabilities = selectedSurfaceDiag.capabilities;
-        swapRequest.formats = selectedSurfaceDiag.formats;
-        swapRequest.present_modes = selectedSurfaceDiag.present_modes;
-        swapRequest.graphics_queue_family = logicalDevice->graphicsQueueFamily();
-        swapRequest.present_queue_family = logicalDevice->presentQueueFamily();
-        swapRequest.drawable_width = windowDiag.pixel_width;
-        swapRequest.drawable_height = windowDiag.pixel_height;
-        swapRequest.vsync = result.config.graphics.vsync;
-        swapRequest.prefer_immediate_present = cli.benchmark_mode;
-
-        std::string swapError;
-        std::vector<std::string> swapWarnings;
-        swapchain = offroad::renderer::VulkanSwapchain::create(
-            logicalDevice->handle(),
-            surface->handle(),
-            swapRequest,
-            swapError,
-            swapWarnings
-        );
-
-        for (const auto& warning : swapWarnings) {
-            std::cerr << "Vulkan swapchain warning: " << warning << '\n';
-        }
-
-        if (!swapchain) {
-            std::cerr << "Error: " << swapError << '\n';
-            return 1;
-        }
-        offroad::app::printSwapchainDiagnostics(*swapchain);
-
-        std::string viewsError;
-        swapchainImageViews = offroad::renderer::VulkanSwapchainImageViews::create(
-            logicalDevice->handle(),
-            *swapchain,
-            viewsError
-        );
-        if (!swapchainImageViews) {
-            std::cerr << "Error: " << viewsError << '\n';
-            return 1;
-        }
-        offroad::app::printSwapchainImageViewsDiagnostics(*swapchainImageViews);
-
-        std::string syncError;
-        frameSync = offroad::renderer::VulkanFrameSync::create(
-            logicalDevice->handle(),
-            offroad::renderer::kDefaultFramesInFlight,
-            swapchain->images().size(),
-            syncError
-        );
-        if (!frameSync) {
-            std::cerr << "Error: " << syncError << '\n';
-            return 1;
-        }
-        offroad::app::printFrameSyncDiagnostics(*frameSync);
-
-        std::string cmdError;
-        commandPool = offroad::renderer::VulkanCommandPool::create(
-            *logicalDevice,
-            *frameSync,
-            cmdError
-        );
-        if (!commandPool) {
-            std::cerr << "Error: " << cmdError << '\n';
-            return 1;
-        }
-        std::cout << "Vulkan Command Pool:\n"
-                  << "  queue_family:    " << commandPool->queueFamilyIndex() << '\n'
-                  << "  command_buffers: " << commandPool->commandBufferCount() << '\n';
-
-        std::string execError;
-        frameExecutor = offroad::renderer::VulkanFrameExecutor::create(
-            *logicalDevice,
-            execError
-        );
-        if (!frameExecutor) {
-            std::cerr << "Error: " << execError << '\n';
-            return 1;
-        }
-
         std::string depthError;
-        depthImage = offroad::renderer::VulkanDepthImage::create(
-            *logicalDevice,
-            *swapchain,
-            depthError
-        );
-        if (!depthImage) {
+        if (!sceneTargets.createDepthImage(*logicalDevice, renderContext->swapchain(), depthError)) {
             std::cerr << "Error: " << depthError << '\n';
             return 1;
         }
 
         std::string shadowError;
-        shadowMap = offroad::renderer::VulkanShadowMap::create(
-            *logicalDevice,
-            offroad::renderer::VulkanShadowMap::kDefaultResolution,
-            shadowError
-        );
-        if (!shadowMap) {
+        if (!sceneTargets.createShadowMap(
+                *logicalDevice,
+                offroad::renderer::VulkanShadowMap::kDefaultResolution,
+                shadowError)) {
             std::cerr << "Error: " << shadowError << '\n';
             return 1;
         }
-        std::cout << "Shadow Map: " << shadowMap->extent().width << "x"
-                  << shadowMap->extent().height << " format=" << shadowMap->format()
-                  << " linear_filter=" << (shadowMap->supportsLinearFiltering() ? "true" : "false")
-                  << " mem=" << (shadowMap->memorySize() / 1024) << "KiB\n";
+        const auto* shadowMapPtr = sceneTargets.shadowMap();
+        std::cout << "Shadow Map: " << shadowMapPtr->extent().width << "x"
+                  << shadowMapPtr->extent().height << " format=" << shadowMapPtr->format()
+                  << " linear_filter=" << (shadowMapPtr->supportsLinearFiltering() ? "true" : "false")
+                  << " mem=" << (shadowMapPtr->memorySize() / 1024) << "KiB\n";
 
         {
             offroad::renderer::TrackMaskConfig trackMaskConfig;
-            trackMaskConfig.frames_in_flight = frameSync->framesInFlight();
+            trackMaskConfig.frames_in_flight = renderContext->frameSync().framesInFlight();
             std::string trackMaskError;
             trackMask = offroad::renderer::VulkanTrackMask::createFromFiles(
                 *logicalDevice,
@@ -916,7 +667,7 @@ int main(int argc, char** argv) {
 
         {
             offroad::renderer::GrassDeformMaskConfig deformCfg;
-            deformCfg.frames_in_flight = frameSync->framesInFlight();
+            deformCfg.frames_in_flight = renderContext->frameSync().framesInFlight();
             std::string deformError;
             grassDeformMask = offroad::renderer::VulkanGrassDeformMask::createFromFiles(
                 *logicalDevice,
@@ -934,7 +685,7 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::ShadowPipelineConfig shadowConfig;
-        shadowConfig.depth_format = shadowMap->format();
+        shadowConfig.depth_format = sceneTargets.shadowMap()->format();
         shadowConfig.cull_mode = VK_CULL_MODE_BACK_BIT;
         shadowPipeline = offroad::renderer::VulkanShadowPipeline::createFromFile(
             logicalDevice->handle(),
@@ -1035,7 +786,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        const std::uint32_t framesInFlight = frameSync->framesInFlight();
+        const std::uint32_t framesInFlight = renderContext->frameSync().framesInFlight();
         const std::uint32_t totalSceneSets = framesInFlight * 7u;
         std::array<VkDescriptorPoolSize, 2> poolSizes{};
         poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalSceneSets * 12u};
@@ -1092,8 +843,8 @@ int main(int argc, char** argv) {
             sceneUniformBuffers.push_back(std::move(*ubo));
 
             VkDescriptorImageInfo shadowImgInfo{};
-            shadowImgInfo.sampler = shadowMap->sampler();
-            shadowImgInfo.imageView = shadowMap->imageView();
+            shadowImgInfo.sampler = sceneTargets.shadowMap()->sampler();
+            shadowImgInfo.imageView = sceneTargets.shadowMap()->imageView();
             shadowImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
             VkDescriptorImageInfo trackMaskImgInfo{};
@@ -1190,7 +941,7 @@ int main(int argc, char** argv) {
             }
             envCubemapUniformBuffers.push_back(std::move(*cubeUbo));
 
-            VkDescriptorImageInfo shadowImgInfo{shadowMap->sampler(), shadowMap->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo shadowImgInfo{sceneTargets.shadowMap()->sampler(), sceneTargets.shadowMap()->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo trackMaskImgInfo{trackMask->sampler(), trackMask->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo wheelDirImgInfo{grassDeformMask->wheelDirSampler(), grassDeformMask->wheelDirImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo bodyDeformImgInfo{grassDeformMask->bodySampler(), grassDeformMask->bodyImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -1207,353 +958,35 @@ int main(int argc, char** argv) {
             vkUpdateDescriptorSets(logicalDevice->handle(), static_cast<std::uint32_t>(cWrites.size()), cWrites.data(), 0, nullptr);
         }
 
-        recreateSsrTargets = [&ssrTargets, &logicalDevice, &commandPool, &swapchain, &depthImage, &sceneDescriptorSets, &envCubemapDescriptorSets]() -> bool {
-            ssrTargets.reset();
-            ssrTargets.device = logicalDevice->handle();
-            ssrTargets.extent = swapchain->extent();
-
-            VkPhysicalDeviceMemoryProperties memProps{};
-            vkGetPhysicalDeviceMemoryProperties(logicalDevice->physicalDevice(), &memProps);
-            auto findMem = [&](std::uint32_t typeBits, VkMemoryPropertyFlags req) -> std::optional<std::uint32_t> {
-                for (std::uint32_t mi = 0; mi < memProps.memoryTypeCount; ++mi) {
-                    if ((typeBits & (1u << mi)) != 0u &&
-                        (memProps.memoryTypes[mi].propertyFlags & req) == req) {
-                        return mi;
-                    }
-                }
-                return std::nullopt;
-            };
-
-            auto createSsrImg = [&](VkFormat fmt, VkImageAspectFlags aspect,
-                                    VkImage& outImg, VkDeviceMemory& outMem,
-                                    VkImageView& outView, VkSampler& outSampler,
-                                    VkFilter filter) -> bool {
-                VkImageCreateInfo ii{};
-                ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-                ii.imageType = VK_IMAGE_TYPE_2D;
-                ii.format = fmt;
-                ii.extent = {ssrTargets.extent.width, ssrTargets.extent.height, 1};
-                ii.mipLevels = 1;
-                ii.arrayLayers = 1;
-                ii.samples = VK_SAMPLE_COUNT_1_BIT;
-                ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-                ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-                ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-                ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                if (vkCreateImage(ssrTargets.device, &ii, nullptr, &outImg) != VK_SUCCESS) {
-                    return false;
-                }
-                VkMemoryRequirements mr{};
-                vkGetImageMemoryRequirements(ssrTargets.device, outImg, &mr);
-                const auto memIdx = findMem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                if (!memIdx) {
-                    return false;
-                }
-                VkMemoryAllocateInfo ai{};
-                ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-                ai.allocationSize = mr.size;
-                ai.memoryTypeIndex = *memIdx;
-                if (vkAllocateMemory(ssrTargets.device, &ai, nullptr, &outMem) != VK_SUCCESS ||
-                    vkBindImageMemory(ssrTargets.device, outImg, outMem, 0) != VK_SUCCESS) {
-                    return false;
-                }
-                VkImageViewCreateInfo vi{};
-                vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-                vi.image = outImg;
-                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-                vi.format = fmt;
-                vi.subresourceRange = {aspect, 0, 1, 0, 1};
-                if (vkCreateImageView(ssrTargets.device, &vi, nullptr, &outView) != VK_SUCCESS) {
-                    return false;
-                }
-                VkSamplerCreateInfo si{};
-                si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-                si.magFilter = filter;
-                si.minFilter = filter;
-                si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-                si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-                si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-                si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-                return vkCreateSampler(ssrTargets.device, &si, nullptr, &outSampler) == VK_SUCCESS;
-            };
-
-            if (!createSsrImg(swapchain->imageFormat(), VK_IMAGE_ASPECT_COLOR_BIT,
-                              ssrTargets.color_image, ssrTargets.color_memory,
-                              ssrTargets.color_view, ssrTargets.color_sampler, VK_FILTER_LINEAR) ||
-                !createSsrImg(depthImage->format(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                              ssrTargets.depth_image, ssrTargets.depth_memory,
-                              ssrTargets.depth_view, ssrTargets.depth_sampler, VK_FILTER_NEAREST)) {
-                return false;
+        {
+            std::string ssrError;
+            if (!sceneTargets.recreateSsrTargets(
+                    *logicalDevice,
+                    *commandPool,
+                    renderContext->swapchain().extent(),
+                    renderContext->swapchain().imageFormat(),
+                    sceneTargets.depthImage()->format(),
+                    sceneDescriptorSets,
+                    envCubemapDescriptorSets,
+                    ssrError)) {
+                std::cerr << "Error: " << ssrError << '\n';
+                return 1;
             }
-
-            std::array<VkImageMemoryBarrier, 2> ssrInitBarriers{};
-            ssrInitBarriers[0] = {
-                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                0, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                ssrTargets.color_image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
-            };
-            ssrInitBarriers[1] = {
-                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                0, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                ssrTargets.depth_image, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}
-            };
-            if (!logicalDevice.has_value() || !commandPool.has_value() ||
-                !transitionImagesToShaderReadOneTime(
-                    logicalDevice->handle(),
-                    commandPool->handle(),
-                    logicalDevice->graphicsQueue(),
-                    ssrInitBarriers)) {
-                return false;
-            }
-
-            for (std::size_t i = 0; i < sceneDescriptorSets.size(); ++i) {
-                if (sceneDescriptorSets[i] == VK_NULL_HANDLE) {
-                    continue;
-                }
-                VkDescriptorImageInfo cInfo{ssrTargets.color_sampler, ssrTargets.color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                VkDescriptorImageInfo dInfo{ssrTargets.depth_sampler, ssrTargets.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                std::array<VkWriteDescriptorSet, 2> ssrWrites{};
-                ssrWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sceneDescriptorSets[i], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cInfo, nullptr, nullptr};
-                ssrWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sceneDescriptorSets[i], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dInfo, nullptr, nullptr};
-                vkUpdateDescriptorSets(ssrTargets.device, static_cast<std::uint32_t>(ssrWrites.size()), ssrWrites.data(), 0, nullptr);
-            }
-            for (std::size_t i = 0; i < envCubemapDescriptorSets.size(); ++i) {
-                if (envCubemapDescriptorSets[i] == VK_NULL_HANDLE) {
-                    continue;
-                }
-                VkDescriptorImageInfo cInfo{ssrTargets.color_sampler, ssrTargets.color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                VkDescriptorImageInfo dInfo{ssrTargets.depth_sampler, ssrTargets.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                std::array<VkWriteDescriptorSet, 2> ssrWrites{};
-                ssrWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cInfo, nullptr, nullptr};
-                ssrWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, envCubemapDescriptorSets[i], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dInfo, nullptr, nullptr};
-                vkUpdateDescriptorSets(ssrTargets.device, static_cast<std::uint32_t>(ssrWrites.size()), ssrWrites.data(), 0, nullptr);
-            }
-            return true;
-        };
-
-        if (!recreateSsrTargets()) {
-            std::cerr << "Error: failed to create SSR scene copy targets.\n";
-            return 1;
         }
 
-        recreateEnvCubemapTargets = [&envCubemapTargets, &envCubemapInitialized, &logicalDevice, &commandPool, &swapchain, &depthImage, &sceneDescriptorSets, &envCubemapDescriptorSets]() -> bool {
-            envCubemapTargets.reset();
-            envCubemapInitialized = false;
-            envCubemapTargets.device = logicalDevice->handle();
-
-            VkPhysicalDeviceMemoryProperties memProps{};
-            vkGetPhysicalDeviceMemoryProperties(logicalDevice->physicalDevice(), &memProps);
-            auto findMem = [&](std::uint32_t typeBits, VkMemoryPropertyFlags req) -> std::optional<std::uint32_t> {
-                for (std::uint32_t mi = 0; mi < memProps.memoryTypeCount; ++mi) {
-                    if ((typeBits & (1u << mi)) != 0u &&
-                        (memProps.memoryTypes[mi].propertyFlags & req) == req) {
-                        return mi;
-                    }
-                }
-                return std::nullopt;
-            };
-
-            constexpr std::uint32_t kSize = kEnvCubemapSize;
-            constexpr std::uint32_t kMips = kEnvCubemapMipLevels;
-
-            VkImageCreateInfo ci{};
-            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-            ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-            ci.imageType = VK_IMAGE_TYPE_2D;
-            ci.format = swapchain->imageFormat();
-            ci.extent = {kSize, kSize, 1};
-            ci.mipLevels = kMips;
-            ci.arrayLayers = 6;
-            ci.samples = VK_SAMPLE_COUNT_1_BIT;
-            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-            ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                       VK_IMAGE_USAGE_SAMPLED_BIT;
-            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            if (vkCreateImage(envCubemapTargets.device, &ci, nullptr, &envCubemapTargets.color_image) != VK_SUCCESS) {
-                return false;
+        {
+            std::string envCubeError;
+            if (!sceneTargets.recreateEnvCubemapTargets(
+                    *logicalDevice,
+                    *commandPool,
+                    renderContext->swapchain().imageFormat(),
+                    sceneTargets.depthImage()->format(),
+                    sceneDescriptorSets,
+                    envCubemapDescriptorSets,
+                    envCubeError)) {
+                std::cerr << "Error: " << envCubeError << '\n';
+                return 1;
             }
-            VkMemoryRequirements cmr{};
-            vkGetImageMemoryRequirements(envCubemapTargets.device, envCubemapTargets.color_image, &cmr);
-            const auto cMemIdx = findMem(cmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            if (!cMemIdx) {
-                return false;
-            }
-            VkMemoryAllocateInfo cai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cmr.size, *cMemIdx};
-            if (vkAllocateMemory(envCubemapTargets.device, &cai, nullptr, &envCubemapTargets.color_memory) != VK_SUCCESS ||
-                vkBindImageMemory(envCubemapTargets.device, envCubemapTargets.color_image, envCubemapTargets.color_memory, 0) != VK_SUCCESS) {
-                return false;
-            }
-
-            VkImageViewCreateInfo cvi{};
-            cvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-            cvi.image = envCubemapTargets.color_image;
-            cvi.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-            cvi.format = swapchain->imageFormat();
-            cvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 6};
-            if (vkCreateImageView(envCubemapTargets.device, &cvi, nullptr, &envCubemapTargets.cube_view) != VK_SUCCESS) {
-                return false;
-            }
-
-            for (std::uint32_t face = 0; face < 6; ++face) {
-                VkImageViewCreateInfo fvi{};
-                fvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-                fvi.image = envCubemapTargets.color_image;
-                fvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-                fvi.format = swapchain->imageFormat();
-                fvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, face, 1};
-                if (vkCreateImageView(envCubemapTargets.device, &fvi, nullptr, &envCubemapTargets.face_views[face]) != VK_SUCCESS) {
-                    return false;
-                }
-            }
-
-            VkSamplerCreateInfo si{};
-            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-            si.magFilter = VK_FILTER_LINEAR;
-            si.minFilter = VK_FILTER_LINEAR;
-            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-            si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            si.minLod = 0.0f;
-            si.maxLod = static_cast<float>(kMips - 1u);
-            if (vkCreateSampler(envCubemapTargets.device, &si, nullptr, &envCubemapTargets.sampler) != VK_SUCCESS) {
-                return false;
-            }
-
-            VkImageCreateInfo di{};
-            di.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-            di.imageType = VK_IMAGE_TYPE_2D;
-            di.format = depthImage->format();
-            di.extent = {kSize, kSize, 1};
-            di.mipLevels = 1;
-            di.arrayLayers = 1;
-            di.samples = VK_SAMPLE_COUNT_1_BIT;
-            di.tiling = VK_IMAGE_TILING_OPTIMAL;
-            di.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-            di.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            di.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            if (vkCreateImage(envCubemapTargets.device, &di, nullptr, &envCubemapTargets.depth_image) != VK_SUCCESS) {
-                return false;
-            }
-            VkMemoryRequirements dmr{};
-            vkGetImageMemoryRequirements(envCubemapTargets.device, envCubemapTargets.depth_image, &dmr);
-            const auto dMemIdx = findMem(dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            if (!dMemIdx) {
-                return false;
-            }
-            VkMemoryAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dmr.size, *dMemIdx};
-            if (vkAllocateMemory(envCubemapTargets.device, &dai, nullptr, &envCubemapTargets.depth_memory) != VK_SUCCESS ||
-                vkBindImageMemory(envCubemapTargets.device, envCubemapTargets.depth_image, envCubemapTargets.depth_memory, 0) != VK_SUCCESS) {
-                return false;
-            }
-            VkImageViewCreateInfo dvi{};
-            dvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-            dvi.image = envCubemapTargets.depth_image;
-            dvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            dvi.format = depthImage->format();
-            dvi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-            if (vkCreateImageView(envCubemapTargets.device, &dvi, nullptr, &envCubemapTargets.depth_view) != VK_SUCCESS) {
-                return false;
-            }
-
-            // 1x1 dummy cubemap bound during the cubemap render pass to avoid reading the render target itself
-            VkImageCreateInfo dci{};
-            dci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-            dci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-            dci.imageType = VK_IMAGE_TYPE_2D;
-            dci.format = swapchain->imageFormat();
-            dci.extent = {1, 1, 1};
-            dci.mipLevels = 1;
-            dci.arrayLayers = 6;
-            dci.samples = VK_SAMPLE_COUNT_1_BIT;
-            dci.tiling = VK_IMAGE_TILING_OPTIMAL;
-            dci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-            dci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            dci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            if (vkCreateImage(envCubemapTargets.device, &dci, nullptr, &envCubemapTargets.dummy_cube_image) != VK_SUCCESS) {
-                return false;
-            }
-            VkMemoryRequirements dcmr{};
-            vkGetImageMemoryRequirements(envCubemapTargets.device, envCubemapTargets.dummy_cube_image, &dcmr);
-            const auto dcMemIdx = findMem(dcmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            if (!dcMemIdx) {
-                return false;
-            }
-            VkMemoryAllocateInfo dcai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dcmr.size, *dcMemIdx};
-            if (vkAllocateMemory(envCubemapTargets.device, &dcai, nullptr, &envCubemapTargets.dummy_cube_memory) != VK_SUCCESS ||
-                vkBindImageMemory(envCubemapTargets.device, envCubemapTargets.dummy_cube_image, envCubemapTargets.dummy_cube_memory, 0) != VK_SUCCESS) {
-                return false;
-            }
-            VkImageViewCreateInfo dcvi{};
-            dcvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-            dcvi.image = envCubemapTargets.dummy_cube_image;
-            dcvi.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-            dcvi.format = swapchain->imageFormat();
-            dcvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
-            if (vkCreateImageView(envCubemapTargets.device, &dcvi, nullptr, &envCubemapTargets.dummy_cube_view) != VK_SUCCESS) {
-                return false;
-            }
-            VkSamplerCreateInfo dcsi{};
-            dcsi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-            dcsi.magFilter = VK_FILTER_LINEAR;
-            dcsi.minFilter = VK_FILTER_LINEAR;
-            dcsi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-            dcsi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            dcsi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            dcsi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            if (vkCreateSampler(envCubemapTargets.device, &dcsi, nullptr, &envCubemapTargets.dummy_cube_sampler) != VK_SUCCESS) {
-                return false;
-            }
-
-            std::array<VkImageMemoryBarrier, 2> cubeInitBarriers{};
-            cubeInitBarriers[0] = {
-                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                0, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                envCubemapTargets.color_image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 6}
-            };
-            cubeInitBarriers[1] = {
-                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                0, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                envCubemapTargets.dummy_cube_image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6}
-            };
-            if (!logicalDevice.has_value() || !commandPool.has_value() ||
-                !transitionImagesToShaderReadOneTime(
-                    logicalDevice->handle(),
-                    commandPool->handle(),
-                    logicalDevice->graphicsQueue(),
-                    cubeInitBarriers)) {
-                return false;
-            }
-
-            VkDescriptorImageInfo cubeImgInfo{envCubemapTargets.sampler, envCubemapTargets.cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            for (VkDescriptorSet ds : sceneDescriptorSets) {
-                if (ds == VK_NULL_HANDLE) continue;
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cubeImgInfo, nullptr, nullptr};
-                vkUpdateDescriptorSets(envCubemapTargets.device, 1, &w, 0, nullptr);
-            }
-            VkDescriptorImageInfo dummyCubeImgInfo{envCubemapTargets.dummy_cube_sampler, envCubemapTargets.dummy_cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            for (VkDescriptorSet ds : envCubemapDescriptorSets) {
-                if (ds == VK_NULL_HANDLE) continue;
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dummyCubeImgInfo, nullptr, nullptr};
-                vkUpdateDescriptorSets(envCubemapTargets.device, 1, &w, 0, nullptr);
-            }
-            return true;
-        };
-
-        if (!recreateEnvCubemapTargets()) {
-            std::cerr << "Error: failed to create dynamic environment cubemap targets.\n";
-            return 1;
         }
 
         {
@@ -1664,8 +1097,8 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
-        pipelineConfig.color_format = swapchain->imageFormat();
-        pipelineConfig.depth_format = depthImage->format();
+        pipelineConfig.color_format = renderContext->swapchain().imageFormat();
+        pipelineConfig.depth_format = sceneTargets.depthImage()->format();
         pipelineConfig.enable_depth_test = true;
         pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
         pipelineConfig.material_descriptor_set_layout = materialBundle.layout();
@@ -1751,8 +1184,8 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::OverlayPipelineConfig overlayConfig;
-        overlayConfig.color_format = swapchain->imageFormat();
-        overlayConfig.depth_format = depthImage->format();
+        overlayConfig.color_format = renderContext->swapchain().imageFormat();
+        overlayConfig.depth_format = sceneTargets.depthImage()->format();
         overlayPipeline = offroad::renderer::VulkanOverlayPipeline::createFromFiles(
             logicalDevice->handle(),
             overlayVertShaderPath,
@@ -1768,8 +1201,8 @@ int main(int argc, char** argv) {
         constexpr std::size_t kMaxOverlayVertices = 262144;
         const VkDeviceSize overlayBufferBytes =
             static_cast<VkDeviceSize>(kMaxOverlayVertices * sizeof(offroad::renderer::OverlayVertex));
-        overlayVertexBuffers.reserve(frameSync->framesInFlight());
-        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+        overlayVertexBuffers.reserve(renderContext->frameSync().framesInFlight());
+        for (std::uint32_t i = 0; i < renderContext->frameSync().framesInFlight(); ++i) {
             std::string overlayBufError;
             auto vb = offroad::renderer::VulkanBuffer::create(
                 *logicalDevice,
@@ -1786,8 +1219,8 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::SmokePipelineConfig smokeConfig;
-        smokeConfig.color_format = swapchain->imageFormat();
-        smokeConfig.depth_format = depthImage->format();
+        smokeConfig.color_format = renderContext->swapchain().imageFormat();
+        smokeConfig.depth_format = sceneTargets.depthImage()->format();
         smokePipeline = offroad::renderer::VulkanSmokePipeline::createFromFiles(
             logicalDevice->handle(),
             smokeVertShaderPath,
@@ -1801,8 +1234,8 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::MudPipelineConfig mudConfig;
-        mudConfig.color_format = swapchain->imageFormat();
-        mudConfig.depth_format = depthImage->format();
+        mudConfig.color_format = renderContext->swapchain().imageFormat();
+        mudConfig.depth_format = sceneTargets.depthImage()->format();
         mudPipeline = offroad::renderer::VulkanMudPipeline::createFromFiles(
             logicalDevice->handle(),
             mudVertShaderPath,
@@ -1816,8 +1249,8 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::PrecipitationPipelineConfig precipConfig;
-        precipConfig.color_format = swapchain->imageFormat();
-        precipConfig.depth_format = depthImage->format();
+        precipConfig.color_format = renderContext->swapchain().imageFormat();
+        precipConfig.depth_format = sceneTargets.depthImage()->format();
         precipitationPipeline = offroad::renderer::VulkanPrecipitationPipeline::createFromFiles(
             logicalDevice->handle(),
             precipitationVertShaderPath,
@@ -1831,8 +1264,8 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::GrassPipelineConfig grassConfig;
-        grassConfig.color_format = swapchain->imageFormat();
-        grassConfig.depth_format = depthImage->format();
+        grassConfig.color_format = renderContext->swapchain().imageFormat();
+        grassConfig.depth_format = sceneTargets.depthImage()->format();
         grassConfig.descriptor_set_layout = sceneDescriptors.layout;
         grassPipeline = offroad::renderer::VulkanGrassPipeline::createFromFiles(
             logicalDevice->handle(),
@@ -2088,7 +1521,7 @@ int main(int argc, char** argv) {
             );
             waterBubbleUniformBuffers.push_back(std::move(*bUbo));
 
-            VkDescriptorImageInfo shadowImgInfo{shadowMap->sampler(), shadowMap->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo shadowImgInfo{sceneTargets.shadowMap()->sampler(), sceneTargets.shadowMap()->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorBufferInfo uboInfo{sceneUniformBuffers[i].handle(), 0, sizeof(offroad::renderer::SceneUniforms)};
             VkDescriptorImageInfo waveImgInfo{waterSim->waveSampler(), waterSim->waveImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorBufferInfo bubbleUboInfo{waterBubbleUniformBuffers.back().handle(), 0, sizeof(offroad::renderer::WaterBubbleRingUniforms)};
@@ -2125,8 +1558,8 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::WaterPipelineConfig waterConfig;
-        waterConfig.color_format = swapchain->imageFormat();
-        waterConfig.depth_format = depthImage->format();
+        waterConfig.color_format = renderContext->swapchain().imageFormat();
+        waterConfig.depth_format = sceneTargets.depthImage()->format();
         waterConfig.descriptor_set_layout = waterDescriptors.layout;
         waterPipeline = offroad::renderer::VulkanWaterPipeline::createFromFiles(
             logicalDevice->handle(),
@@ -2144,8 +1577,8 @@ int main(int argc, char** argv) {
             offroad::renderer::VulkanSmokePipeline::kMaxSmokeVertices *
             sizeof(offroad::renderer::SmokeVertex)
         );
-        smokeVertexBuffers.reserve(frameSync->framesInFlight());
-        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+        smokeVertexBuffers.reserve(renderContext->frameSync().framesInFlight());
+        for (std::uint32_t i = 0; i < renderContext->frameSync().framesInFlight(); ++i) {
             std::string smokeBufError;
             auto vb = offroad::renderer::VulkanBuffer::create(
                 *logicalDevice,
@@ -2165,8 +1598,8 @@ int main(int argc, char** argv) {
             offroad::renderer::VulkanMudPipeline::kMaxMudVertices *
             sizeof(offroad::renderer::MudVertex)
         );
-        mudVertexBuffers.reserve(frameSync->framesInFlight());
-        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+        mudVertexBuffers.reserve(renderContext->frameSync().framesInFlight());
+        for (std::uint32_t i = 0; i < renderContext->frameSync().framesInFlight(); ++i) {
             std::string mudBufError;
             auto vb = offroad::renderer::VulkanBuffer::create(
                 *logicalDevice,
@@ -2186,8 +1619,8 @@ int main(int argc, char** argv) {
             offroad::renderer::VulkanPrecipitationPipeline::kMaxPrecipitationVertices *
             sizeof(offroad::renderer::PrecipitationVertex)
         );
-        precipitationVertexBuffers.reserve(frameSync->framesInFlight());
-        for (std::uint32_t i = 0; i < frameSync->framesInFlight(); ++i) {
+        precipitationVertexBuffers.reserve(renderContext->frameSync().framesInFlight());
+        for (std::uint32_t i = 0; i < renderContext->frameSync().framesInFlight(); ++i) {
             std::string precipBufError;
             auto vb = offroad::renderer::VulkanBuffer::create(
                 *logicalDevice,
@@ -3018,10 +2451,10 @@ int main(int argc, char** argv) {
                   << " m, travel=[" << vehiclePhysConfig.wheels[0].suspension_min_length
                   << ", " << vehiclePhysConfig.wheels[0].suspension_max_length << "] m)\n"
                   << "Render State Diagnostics:\n"
-                  << "  depth_format:   " << offroad::renderer::formatVkFormat(depthImage->format()) << '\n'
-                  << "  depth_extent:   " << offroad::renderer::formatExtent2D(depthImage->extent()) << '\n'
-                  << "  depth_aspect:   0x" << std::hex << depthImage->aspectMask() << std::dec << '\n'
-                  << "  color_format:   " << offroad::renderer::formatVkFormat(swapchain->imageFormat()) << '\n'
+                  << "  depth_format:   " << offroad::renderer::formatVkFormat(sceneTargets.depthImage()->format()) << '\n'
+                  << "  depth_extent:   " << offroad::renderer::formatExtent2D(sceneTargets.depthImage()->extent()) << '\n'
+                  << "  depth_aspect:   0x" << std::hex << sceneTargets.depthImage()->aspectMask() << std::dec << '\n'
+                  << "  color_format:   " << offroad::renderer::formatVkFormat(renderContext->swapchain().imageFormat()) << '\n'
                   << "  cull_mode:      VK_CULL_MODE_BACK_BIT\n"
                   << "  front_face:     VK_FRONT_FACE_COUNTER_CLOCKWISE\n";
 
@@ -3119,90 +2552,29 @@ int main(int argc, char** argv) {
             return true;
         }
 
-        const VkFormat oldColorFormat = swapchain->imageFormat();
-        const VkFormat oldDepthFormat = depthImage->format();
-
-        const VkResult idleRes = vkDeviceWaitIdle(logicalDevice->handle());
-        if (idleRes != VK_SUCCESS) {
-            std::cerr << "Error: vkDeviceWaitIdle failed during swapchain recreation (VkResult "
-                      << static_cast<int>(idleRes) << ").\n";
-            return false;
-        }
-
-        depthImage.reset();
-        swapchainImageViews.reset();
-        swapchain.reset();
-
-        std::vector<std::string> presentWarnings;
-        const auto surfaceDiags = surface->queryDeviceDiagnostics(*physicalDevices, presentWarnings);
-        for (const auto& warning : presentWarnings) {
+        offroad::renderer::SwapchainRecreateResult recreateRes{};
+        std::string recreateErr;
+        const bool recreated = renderContext->recreateSwapchain(
+            drawableWidth,
+            drawableHeight,
+            sceneTargets,
+            sceneDescriptorSets,
+            envCubemapDescriptorSets,
+            recreateRes,
+            recreateErr
+        );
+        for (const auto& warning : recreateRes.presentation_warnings) {
             std::cerr << "Vulkan presentation warning: " << warning << '\n';
         }
-        if (selectedDeviceIndex >= surfaceDiags.size()) {
-            std::cerr << "Error: selected GPU index out of range during swapchain recreation.\n";
-            return false;
-        }
-        const auto& surfDiag = surfaceDiags[selectedDeviceIndex];
-
-        offroad::renderer::SwapchainConfigRequest swapRequest;
-        swapRequest.capabilities = surfDiag.capabilities;
-        swapRequest.formats = surfDiag.formats;
-        swapRequest.present_modes = surfDiag.present_modes;
-        swapRequest.graphics_queue_family = logicalDevice->graphicsQueueFamily();
-        swapRequest.present_queue_family = logicalDevice->presentQueueFamily();
-        swapRequest.drawable_width = drawableWidth;
-        swapRequest.drawable_height = drawableHeight;
-        swapRequest.vsync = result.config.graphics.vsync;
-        swapRequest.prefer_immediate_present = cli.benchmark_mode;
-
-        std::string swapError;
-        std::vector<std::string> swapWarnings;
-        swapchain = offroad::renderer::VulkanSwapchain::create(
-            logicalDevice->handle(),
-            surface->handle(),
-            swapRequest,
-            swapError,
-            swapWarnings
-        );
-        for (const auto& warning : swapWarnings) {
+        for (const auto& warning : recreateRes.swapchain_warnings) {
             std::cerr << "Vulkan swapchain warning: " << warning << '\n';
         }
-        if (!swapchain) {
-            std::cerr << "Error: " << swapError << '\n';
+        if (!recreated) {
+            std::cerr << "Error: " << recreateErr << '\n';
             return false;
         }
 
-        std::string viewsError;
-        swapchainImageViews = offroad::renderer::VulkanSwapchainImageViews::create(
-            logicalDevice->handle(),
-            *swapchain,
-            viewsError
-        );
-        if (!swapchainImageViews) {
-            std::cerr << "Error: " << viewsError << '\n';
-            return false;
-        }
-
-        std::string depthError;
-        depthImage = offroad::renderer::VulkanDepthImage::create(
-            *logicalDevice,
-            *swapchain,
-            depthError
-        );
-        if (!depthImage) {
-            std::cerr << "Error: " << depthError << '\n';
-            return false;
-        }
-        if (!recreateSsrTargets()) {
-            std::cerr << "Error: failed to recreate SSR scene copy targets.\n";
-            return false;
-        }
-
-        if (swapchain->imageFormat() != oldColorFormat || depthImage->format() != oldDepthFormat) {
-            if (!recreateEnvCubemapTargets()) {
-                std::cerr << "Error: failed to recreate env cubemap targets.\n";
-                return false;
-            }
+        if (recreateRes.formats_changed) {
             meshPipeline.reset();
             doubleSidedMeshPipeline.reset();
             cubemapMeshPipeline.reset();
@@ -3212,8 +2584,8 @@ int main(int argc, char** argv) {
             waterPipeline.reset();
 
             offroad::renderer::StaticMeshPipelineConfig pipelineConfig;
-            pipelineConfig.color_format = swapchain->imageFormat();
-            pipelineConfig.depth_format = depthImage->format();
+            pipelineConfig.color_format = renderContext->swapchain().imageFormat();
+            pipelineConfig.depth_format = sceneTargets.depthImage()->format();
             pipelineConfig.enable_depth_test = true;
             pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
             pipelineConfig.material_descriptor_set_layout = materialBundle.layout();
@@ -3292,8 +2664,8 @@ int main(int argc, char** argv) {
             }
 
             offroad::renderer::OverlayPipelineConfig overlayConfig;
-            overlayConfig.color_format = swapchain->imageFormat();
-            overlayConfig.depth_format = depthImage->format();
+            overlayConfig.color_format = renderContext->swapchain().imageFormat();
+            overlayConfig.depth_format = sceneTargets.depthImage()->format();
             overlayPipeline = offroad::renderer::VulkanOverlayPipeline::createFromFiles(
                 logicalDevice->handle(),
                 overlayVertShaderPath,
@@ -3307,8 +2679,8 @@ int main(int argc, char** argv) {
             }
 
             offroad::renderer::GrassPipelineConfig grassConfig;
-            grassConfig.color_format = swapchain->imageFormat();
-            grassConfig.depth_format = depthImage->format();
+            grassConfig.color_format = renderContext->swapchain().imageFormat();
+            grassConfig.depth_format = sceneTargets.depthImage()->format();
             grassConfig.descriptor_set_layout = sceneDescriptors.layout;
             grassPipeline = offroad::renderer::VulkanGrassPipeline::createFromFiles(
                 logicalDevice->handle(),
@@ -3323,8 +2695,8 @@ int main(int argc, char** argv) {
             }
 
             offroad::renderer::WaterPipelineConfig waterConfig;
-            waterConfig.color_format = swapchain->imageFormat();
-            waterConfig.depth_format = depthImage->format();
+            waterConfig.color_format = renderContext->swapchain().imageFormat();
+            waterConfig.depth_format = sceneTargets.depthImage()->format();
             waterConfig.descriptor_set_layout = waterDescriptors.layout;
             waterPipeline = offroad::renderer::VulkanWaterPipeline::createFromFiles(
                 logicalDevice->handle(),
@@ -3339,8 +2711,8 @@ int main(int argc, char** argv) {
             }
 
             offroad::renderer::SmokePipelineConfig smokeConfig;
-            smokeConfig.color_format = swapchain->imageFormat();
-            smokeConfig.depth_format = depthImage->format();
+            smokeConfig.color_format = renderContext->swapchain().imageFormat();
+            smokeConfig.depth_format = sceneTargets.depthImage()->format();
             smokePipeline = offroad::renderer::VulkanSmokePipeline::createFromFiles(
                 logicalDevice->handle(),
                 smokeVertShaderPath,
@@ -3354,8 +2726,8 @@ int main(int argc, char** argv) {
             }
 
             offroad::renderer::MudPipelineConfig mudConfig;
-            mudConfig.color_format = swapchain->imageFormat();
-            mudConfig.depth_format = depthImage->format();
+            mudConfig.color_format = renderContext->swapchain().imageFormat();
+            mudConfig.depth_format = sceneTargets.depthImage()->format();
             mudPipeline = offroad::renderer::VulkanMudPipeline::createFromFiles(
                 logicalDevice->handle(),
                 mudVertShaderPath,
@@ -3369,8 +2741,8 @@ int main(int argc, char** argv) {
             }
 
             offroad::renderer::PrecipitationPipelineConfig precipConfig;
-            precipConfig.color_format = swapchain->imageFormat();
-            precipConfig.depth_format = depthImage->format();
+            precipConfig.color_format = renderContext->swapchain().imageFormat();
+            precipConfig.depth_format = sceneTargets.depthImage()->format();
             precipitationPipeline = offroad::renderer::VulkanPrecipitationPipeline::createFromFiles(
                 logicalDevice->handle(),
                 precipitationVertShaderPath,
@@ -3384,26 +2756,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (swapchain->images().size() == frameSync->swapchainImageCount()) {
-            frameSync->clearImageTracking();
-        } else {
-            std::string syncError;
-            auto replacementSync = offroad::renderer::VulkanFrameSync::create(
-                logicalDevice->handle(),
-                offroad::renderer::kDefaultFramesInFlight,
-                swapchain->images().size(),
-                syncError
-            );
-            if (!replacementSync) {
-                std::cerr << "Error: " << syncError << '\n';
-                return false;
-            }
-            *frameSync = std::move(*replacementSync);
-        }
-
         std::cout << "Swapchain recreated: "
-                  << swapchain->extent().width << "x" << swapchain->extent().height
-                  << ", images=" << swapchain->images().size() << '\n';
+                  << recreateRes.new_extent.width << "x" << recreateRes.new_extent.height
+                  << ", images=" << recreateRes.new_image_count << '\n';
         return true;
     };
 
@@ -3464,8 +2819,8 @@ int main(int argc, char** argv) {
 
     if (cli.benchmark_mode) {
         offroad::app::HudBenchmarkUpdateInput initBenchHud{};
-        initBenchHud.viewport_width = swapchain->extent().width;
-        initBenchHud.viewport_height = swapchain->extent().height;
+        initBenchHud.viewport_width = renderContext->swapchain().extent().width;
+        initBenchHud.viewport_height = renderContext->swapchain().extent().height;
         initBenchHud.now = std::chrono::steady_clock::now();
         hudController.updateBenchmark(initBenchHud, true);
     } else {
@@ -3475,8 +2830,8 @@ int main(int argc, char** argv) {
         initHud.placement_mode_active = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
         initHud.camera_mode = camera.mode();
         initHud.camera_mode_label = camera.modeLabel();
-        initHud.viewport_width = swapchain->extent().width;
-        initHud.viewport_height = swapchain->extent().height;
+        initHud.viewport_width = renderContext->swapchain().extent().width;
+        initHud.viewport_height = renderContext->swapchain().extent().height;
         initHud.now = std::chrono::steady_clock::now();
         initHud.is_tracked = activeSlot().spec.is_tracked;
         initHud.has_physics_world = physicsWorld.has_value();
@@ -3655,9 +3010,9 @@ int main(int argc, char** argv) {
         benchMeta.build_type = "Unknown";
 #endif
         benchMeta.gpu_name = selectedGpuName;
-        benchMeta.width = static_cast<int>(swapchain->extent().width);
-        benchMeta.height = static_cast<int>(swapchain->extent().height);
-        benchMeta.present_mode = offroad::renderer::formatPresentMode(swapchain->presentMode());
+        benchMeta.width = static_cast<int>(renderContext->swapchain().extent().width);
+        benchMeta.height = static_cast<int>(renderContext->swapchain().extent().height);
+        benchMeta.present_mode = offroad::renderer::formatPresentMode(renderContext->swapchain().presentMode());
         benchMeta.vehicle = activeSlot().spec.id;
 
         benchmarkRunner.emplace();
@@ -3824,7 +3179,7 @@ int main(int argc, char** argv) {
             vehicleSnowCover = 0.0f;
             trackFrostCover.fill(0.0f);
             frontSnowState = {};
-            envCubemapInitialized = false;
+            sceneTargets.invalidateEnvCubemap();
             exhaustSmokeSystem.reset();
             vehicleSurfaceCoat.reset();
             if (auto* vHier = activeVehicle()) {
@@ -3871,7 +3226,7 @@ int main(int argc, char** argv) {
             lagoonIceGpu.gpu_initialized = false;
             snowAccumulationSystem.reset();
             snowMaskGpu.gpu_initialized = false;
-            envCubemapInitialized = false;
+            sceneTargets.invalidateEnvCubemap();
             vehicleSnowCover = 0.0f;
             trackFrostCover.fill(0.0f);
             frontSnowState = {};
@@ -3958,9 +3313,9 @@ int main(int argc, char** argv) {
             lastObservedSize = window->drawableSize();
             if (benchmarkRunner.has_value()) {
                 auto bm = benchmarkRunner->metadata();
-                bm.width = static_cast<int>(swapchain->extent().width);
-                bm.height = static_cast<int>(swapchain->extent().height);
-                bm.present_mode = offroad::renderer::formatPresentMode(swapchain->presentMode());
+                bm.width = static_cast<int>(renderContext->swapchain().extent().width);
+                bm.height = static_cast<int>(renderContext->swapchain().extent().height);
+                bm.present_mode = offroad::renderer::formatPresentMode(renderContext->swapchain().presentMode());
                 benchmarkRunner->setMetadata(bm);
                 std::cout << "[Benchmark] Updated swapchain metadata: res="
                           << bm.width << "x" << bm.height
@@ -4006,11 +3361,11 @@ int main(int argc, char** argv) {
                     }
                     physicsWorld->recoverVehicleInPlace();
                     physicsWorld->teleportVehicleTo(tpPos, benchAction->teleport_yaw_rad);
-                    envCubemapInitialized = false;
+                    sceneTargets.invalidateEnvCubemap();
                 }
                 if (benchAction->set_temperature_c.has_value()) {
                     windSystem.setAirTemperatureC(*benchAction->set_temperature_c);
-                    envCubemapInitialized = false;
+                    sceneTargets.invalidateEnvCubemap();
                 }
                 if (benchAction->set_precip_level.has_value()) {
                     precipitationSystem.setAutoLevel(*benchAction->set_precip_level);
@@ -4025,7 +3380,7 @@ int main(int argc, char** argv) {
                         lagoonIceSystem.setUniformThickness(*benchAction->set_ice_thickness_m);
                     }
                     lagoonIceGpu.gpu_initialized = false;
-                    envCubemapInitialized = false;
+                    sceneTargets.invalidateEnvCubemap();
                 }
                 if (benchAction->set_snow_depth_m.has_value()) {
                     snowAccumulationSystem.reset();
@@ -4036,7 +3391,7 @@ int main(int argc, char** argv) {
                         frontSnowState = {};
                     }
                     snowMaskGpu.gpu_initialized = false;
-                    envCubemapInitialized = false;
+                    sceneTargets.invalidateEnvCubemap();
                 }
                 if (benchAction->clear_tracks) {
                     tireTrackSystem.reset();
@@ -4807,7 +4162,7 @@ int main(int argc, char** argv) {
             precipitationSystem.update(precipIn, deltaSeconds);
         }
 
-        const auto extent = swapchain->extent();
+        const auto extent = renderContext->swapchain().extent();
         const float aspect = (extent.height > 0)
             ? (static_cast<float>(extent.width) / static_cast<float>(extent.height))
             : 1.0f;
@@ -4837,7 +4192,7 @@ int main(int argc, char** argv) {
             offroad::renderer::VulkanShadowMap::kDefaultResolution
         );
 
-        const std::uint32_t frameIdx = frameSync->currentFrameIndex();
+        const std::uint32_t frameIdx = renderContext->frameSync().currentFrameIndex();
         bool wetnessUploadNeeded = vehicleSurfaceCoat.gpuDirty();
         std::chrono::steady_clock::time_point benchUploadsStart{};
         {
@@ -4851,7 +4206,7 @@ int main(int argc, char** argv) {
                 benchCpuSample.world_sim_ms = std::max(0.0, preWaitMs - benchCpuSample.physics_ms);
             }
             std::string waitError;
-            if (frameSync->waitForFrame(frameIdx, waitError) != offroad::renderer::FenceWaitStatus::Signaled) {
+            if (renderContext->frameSync().waitForFrame(frameIdx, waitError) != offroad::renderer::FenceWaitStatus::Signaled) {
                 std::cerr << "Frame sync wait error: " << waitError << '\n';
                 return 1;
             }
@@ -5724,20 +5079,11 @@ int main(int argc, char** argv) {
             materialBundle.defaultSet()
         };
 
-        const offroad::renderer::SsrSceneCopyData ssrCopyData{
-            ssrTargets.color_image,
-            ssrTargets.depth_image,
-            ssrTargets.extent,
-            &vehicleDrawBatch
-        };
+        const offroad::renderer::SsrSceneCopyData ssrCopyData =
+            sceneTargets.makeSsrSceneCopyData(&vehicleDrawBatch);
 
-        const offroad::renderer::ShadowPassData shadowPassData{
-            shadowMap->image(),
-            shadowMap->imageView(),
-            shadowMap->extent(),
-            shadowPipeline->handle(),
-            shadowPipeline->layout()
-        };
+        const offroad::renderer::ShadowPassData shadowPassData =
+            sceneTargets.makeShadowPassData(shadowPipeline->handle(), shadowPipeline->layout());
 
         if (!loggedInitialVehicleDraws && activeVehicle()) {
             loggedInitialVehicleDraws = true;
@@ -5796,7 +5142,7 @@ int main(int argc, char** argv) {
         }
 
         if (benchmarkRunner.has_value()) {
-            const auto curHudExtent = swapchain->extent();
+            const auto curHudExtent = renderContext->swapchain().extent();
             offroad::app::HudBenchmarkUpdateInput benchHudIn{};
             benchHudIn.action = benchAction ? &*benchAction : nullptr;
             benchHudIn.has_fps_sample = fpsCounter.hasSample();
@@ -5806,7 +5152,7 @@ int main(int argc, char** argv) {
             benchHudIn.now = now;
             (void)hudController.updateBenchmark(benchHudIn);
         } else {
-            const auto curHudExtent = swapchain->extent();
+            const auto curHudExtent = renderContext->swapchain().extent();
             offroad::app::HudNormalUpdateInput hudIn{};
             hudIn.gpu_name = selectedGpuName;
             hudIn.has_fps_sample = fpsCounter.hasSample();
@@ -6166,12 +5512,13 @@ int main(int argc, char** argv) {
         }
 
         offroad::renderer::EnvCubemapPassData envCubemapPassData{};
-        if (envCubemapTargets.color_image != VK_NULL_HANDLE && cubemapMeshPipeline) {
-            const std::uint32_t faceCount = envCubemapInitialized ? 1u : 6u;
-            const std::uint32_t faceStart = envCubemapInitialized
+        if (sceneTargets.hasEnvCubemapTargets() && cubemapMeshPipeline) {
+            const bool wasInitialized = sceneTargets.isEnvCubemapInitialized();
+            const std::uint32_t faceCount = wasInitialized ? 1u : 6u;
+            const std::uint32_t faceStart = wasInitialized
                 ? static_cast<std::uint32_t>(envCubemapFaceCounter % 6u)
                 : 0u;
-            envCubemapInitialized = true;
+            sceneTargets.setEnvCubemapInitialized(true);
             ++envCubemapFaceCounter;
 
             const std::array<float, 3> probePos{
@@ -6211,12 +5558,13 @@ int main(int argc, char** argv) {
                 {0.0f, -1.0f,  0.0f}  // -Z
             }};
 
-            envCubemapPassData.color_image = envCubemapTargets.color_image;
-            envCubemapPassData.face_views = envCubemapTargets.face_views;
-            envCubemapPassData.depth_image = envCubemapTargets.depth_image;
-            envCubemapPassData.depth_view = envCubemapTargets.depth_view;
-            envCubemapPassData.size = kEnvCubemapSize;
-            envCubemapPassData.mip_levels = kEnvCubemapMipLevels;
+            const auto& envCube = sceneTargets.envCubemap();
+            envCubemapPassData.color_image = envCube.color_image;
+            envCubemapPassData.face_views = envCube.face_views;
+            envCubemapPassData.depth_image = envCube.depth_image;
+            envCubemapPassData.depth_view = envCube.depth_view;
+            envCubemapPassData.size = offroad::renderer::SceneRenderTargets::kEnvCubemapSize;
+            envCubemapPassData.mip_levels = offroad::renderer::SceneRenderTargets::kEnvCubemapMipLevels;
             envCubemapPassData.face_start = faceStart;
             envCubemapPassData.face_count = faceCount;
             envCubemapPassData.front_cull_mesh_pipeline = meshVariants.cubemap_prop->handle();
@@ -6346,7 +5694,7 @@ int main(int argc, char** argv) {
         };
 
         std::string frameError;
-        const std::uint32_t frameIdxBefore = frameSync->currentFrameIndex();
+        const std::uint32_t frameIdxBefore = renderContext->frameSync().currentFrameIndex();
         if (benchmarkRunner.has_value()) {
             benchCpuSample.uploads_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - benchUploadsStart
@@ -6360,33 +5708,35 @@ int main(int argc, char** argv) {
             gpuTimestampCfg.query_pool = benchmarkGpuProfiler.pools[frameIdxBefore];
             gpuTimestampPtr = &gpuTimestampCfg;
         }
+        offroad::renderer::FrameRenderInputs frameInputs{};
+        frameInputs.depth_image = sceneTargets.depthImage();
+        frameInputs.draw_batch = &drawBatch;
+        frameInputs.clear_color = clearColor;
+        frameInputs.overlay = &overlayDrawData;
+        frameInputs.shadow_pass = &shadowPassData;
+        frameInputs.track_mask = trackMask ? &*trackMask : nullptr;
+        frameInputs.smoke = &smokeDrawData;
+        frameInputs.grass = grassDrawData.pipeline != VK_NULL_HANDLE ? &grassDrawData : nullptr;
+        frameInputs.grass_deform_mask = grassDeformMask ? &*grassDeformMask : nullptr;
+        frameInputs.water = waterDrawData.pipeline != VK_NULL_HANDLE ? &waterDrawData : nullptr;
+        frameInputs.water_sim = waterSim ? &*waterSim : nullptr;
+        frameInputs.mud = &mudDrawData;
+        frameInputs.ssr = !vehicleDrawCommands.empty() ? &ssrCopyData : nullptr;
+        frameInputs.env_cubemap = envCubemapPassData.color_image != VK_NULL_HANDLE ? &envCubemapPassData : nullptr;
+        frameInputs.vehicle_wetness = (vehicleWetness.image != VK_NULL_HANDLE && wetnessUploadNeeded) ? &vehicleWetnessUpload : nullptr;
+        frameInputs.lagoon_ice = (lagoonIceGpu.image != VK_NULL_HANDLE && iceUploadNeeded) ? &lagoonIceUpload : nullptr;
+        frameInputs.precipitation = &precipDrawData;
+        frameInputs.snow_mask = (snowMaskGpu.image != VK_NULL_HANDLE && snowUploadNeeded) ? &snowMaskUpload : nullptr;
+        frameInputs.track_profile_mask = trackProfileMask ? &*trackProfileMask : nullptr;
+        frameInputs.gpu_timestamps = gpuTimestampPtr;
+        frameInputs.skip_frame_fence_wait = true; // main.cpp already waited on frameSync.waitForFrame(frameIdx) above
         const auto status = frameExecutor->renderFrame(
-            *swapchain,
-            *swapchainImageViews,
-            &*depthImage,
-            &drawBatch,
-            *frameSync,
+            renderContext->swapchain(),
+            renderContext->swapchainImageViews(),
+            renderContext->frameSync(),
             *commandPool,
-            clearColor,
-            frameError,
-            &overlayDrawData,
-            &shadowPassData,
-            trackMask ? &*trackMask : nullptr,
-            &smokeDrawData,
-            grassDrawData.pipeline != VK_NULL_HANDLE ? &grassDrawData : nullptr,
-            grassDeformMask ? &*grassDeformMask : nullptr,
-            waterDrawData.pipeline != VK_NULL_HANDLE ? &waterDrawData : nullptr,
-            waterSim ? &*waterSim : nullptr,
-            &mudDrawData,
-            !vehicleDrawCommands.empty() ? &ssrCopyData : nullptr,
-            envCubemapPassData.color_image != VK_NULL_HANDLE ? &envCubemapPassData : nullptr,
-            (vehicleWetness.image != VK_NULL_HANDLE && wetnessUploadNeeded) ? &vehicleWetnessUpload : nullptr,
-            (lagoonIceGpu.image != VK_NULL_HANDLE && iceUploadNeeded) ? &lagoonIceUpload : nullptr,
-            &precipDrawData,
-            (snowMaskGpu.image != VK_NULL_HANDLE && snowUploadNeeded) ? &snowMaskUpload : nullptr,
-            trackProfileMask ? &*trackProfileMask : nullptr,
-            gpuTimestampPtr,
-            true // main.cpp already waited on frameSync->waitForFrame(frameIdx) above
+            frameInputs,
+            frameError
         );
         if (tracedFrames < 3) {
             std::cout << "Frame[" << tracedFrames << "] sync_slot=" << frameIdxBefore
@@ -6447,8 +5797,8 @@ int main(int argc, char** argv) {
             case offroad::renderer::FrameStatus::SwapchainOutOfDate:
                 swapchainUsable = false;
                 recreatePending = true;
-                if (currentSize.first != static_cast<int>(swapchain->extent().width) ||
-                    currentSize.second != static_cast<int>(swapchain->extent().height)) {
+                if (currentSize.first != static_cast<int>(renderContext->swapchain().extent().width) ||
+                    currentSize.second != static_cast<int>(renderContext->swapchain().extent().height)) {
                     lastObservedSize = currentSize;
                     lastResizeEventTime = std::chrono::steady_clock::now();
                 }
@@ -6464,7 +5814,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const VkResult shutdownIdleRes = vkDeviceWaitIdle(logicalDevice->handle());
+    const VkResult shutdownIdleRes = renderContext->waitIdle();
     if (shutdownIdleRes != VK_SUCCESS) {
         std::cerr << "Warning: vkDeviceWaitIdle on shutdown failed (VkResult "
                   << static_cast<int>(shutdownIdleRes) << ").\n";

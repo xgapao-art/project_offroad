@@ -457,7 +457,7 @@ void testAcquireOutOfDateAndSuboptimalPrecedence() {
         auto rig = makeRig(2, 2);
         std::string error;
         const FrameStatus st = rig.executor->renderFrame(
-            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
         );
         CHECK(st == FrameStatus::SwapchainOutOfDate);
         CHECK(tracker.reset_fence_calls == 0);
@@ -477,7 +477,7 @@ void testAcquireOutOfDateAndSuboptimalPrecedence() {
         auto rig = makeRig(2, 2);
         std::string error;
         const FrameStatus st = rig.executor->renderFrame(
-            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
         );
         CHECK(st == FrameStatus::SwapchainSuboptimal);
         CHECK(tracker.submit_calls == 1);
@@ -495,7 +495,7 @@ void testAcquireOutOfDateAndSuboptimalPrecedence() {
         auto rig = makeRig(2, 2);
         std::string error;
         const FrameStatus st = rig.executor->renderFrame(
-            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
         );
         CHECK(st == FrameStatus::SwapchainOutOfDate);
         CHECK(tracker.submit_calls == 1);
@@ -513,7 +513,7 @@ void testAcquireOutOfDateAndSuboptimalPrecedence() {
         auto rig = makeRig(2, 2);
         std::string error;
         const FrameStatus st = rig.executor->renderFrame(
-            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
         );
         CHECK(st == FrameStatus::SwapchainSuboptimal);
     }
@@ -528,7 +528,7 @@ void testSubmitFailureInvalidatesSessionAndPreventsFenceWait() {
     std::string error;
 
     const FrameStatus first = rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+        rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
     );
     CHECK(first == FrameStatus::DeviceLost);
     CHECK(rig.executor->isSessionInvalidated());
@@ -541,7 +541,7 @@ void testSubmitFailureInvalidatesSessionAndPreventsFenceWait() {
     // Subsequent call must reject immediately without waiting on the unsignaled fence.
     const int waitsBefore = tracker.wait_fence_calls;
     const FrameStatus second = rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+        rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
     );
     CHECK(second == FrameStatus::Error);
     CHECK(tracker.wait_fence_calls == waitsBefore);
@@ -557,7 +557,7 @@ void testRecordingFailuresOccurBeforeFenceReset() {
         auto rig = makeRig(2, 2);
         std::string error;
         CHECK(rig.executor->renderFrame(
-            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
         ) == FrameStatus::Error);
         CHECK(tracker.reset_fence_calls == 0);
         CHECK(!rig.executor->isSessionInvalidated());
@@ -570,7 +570,7 @@ void testRecordingFailuresOccurBeforeFenceReset() {
         auto rig = makeRig(2, 2);
         std::string error;
         CHECK(rig.executor->renderFrame(
-            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
         ) == FrameStatus::Error);
         CHECK(tracker.reset_fence_calls == 0);
     }
@@ -582,7 +582,7 @@ void testRecordingFailuresOccurBeforeFenceReset() {
         auto rig = makeRig(2, 2);
         std::string error;
         CHECK(rig.executor->renderFrame(
-            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+            rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
         ) == FrameStatus::Error);
         CHECK(tracker.reset_fence_calls == 0);
     }
@@ -606,21 +606,21 @@ void testValidationAndRecreationBookkeeping() {
     auto rig = makeRig(2, 2);
     // Zero drawable extent
     CHECK(rig.executor->renderFrame(
-        rig.swapchain, VkExtent2D{0, 720}, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+        rig.swapchain, VkExtent2D{0, 720}, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
     ) == FrameStatus::Error);
     CHECK(rig.executor->renderFrame(
-        rig.swapchain, VkExtent2D{1280, 0}, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+        rig.swapchain, VkExtent2D{1280, 0}, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
     ) == FrameStatus::Error);
 
     // Mismatched image/view counts
     std::vector<VkImageView> oneView{rig.views[0]};
     CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, oneView, *rig.sync, *rig.pool, {}, error
+        rig.swapchain, rig.extent, rig.images, oneView, *rig.sync, *rig.pool, FrameRenderInputs{}, error
     ) == FrameStatus::Error);
 
     // Normal render then clearImageTracking (simulating same-count swapchain recreation)
     CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, {}, error
+        rig.swapchain, rig.extent, rig.images, rig.views, *rig.sync, *rig.pool, FrameRenderInputs{}, error
     ) == FrameStatus::Rendered);
     CHECK(rig.sync->imagesInFlight()[0] != VK_NULL_HANDLE);
     rig.sync->clearImageTracking();
@@ -640,21 +640,36 @@ void testDepthAttachmentAndStaticMeshDrawBatch() {
     const VkPipelineLayout fakeLayout = reinterpret_cast<VkPipelineLayout>(0x8802);
 
     // 1. Mismatched depth arguments must fail (never silently downgrade to clear-only)
-    CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views,
-        fakeDepthImg, VK_NULL_HANDLE, VK_FORMAT_D32_SFLOAT, nullptr,
-        *rig.sync, *rig.pool, {}, error
-    ) == FrameStatus::Error);
-    CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views,
-        VK_NULL_HANDLE, fakeDepthView, VK_FORMAT_D32_SFLOAT, nullptr,
-        *rig.sync, *rig.pool, {}, error
-    ) == FrameStatus::Error);
-    CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views,
-        fakeDepthImg, fakeDepthView, VK_FORMAT_UNDEFINED, nullptr,
-        *rig.sync, *rig.pool, {}, error
-    ) == FrameStatus::Error);
+    {
+        FrameRenderInputs badInputs{};
+        badInputs.depth_image_handle = fakeDepthImg;
+        badInputs.depth_image_view = VK_NULL_HANDLE;
+        badInputs.depth_format = VK_FORMAT_D32_SFLOAT;
+        CHECK(rig.executor->renderFrame(
+            rig.swapchain, rig.extent, rig.images, rig.views,
+            *rig.sync, *rig.pool, badInputs, error
+        ) == FrameStatus::Error);
+    }
+    {
+        FrameRenderInputs badInputs{};
+        badInputs.depth_image_handle = VK_NULL_HANDLE;
+        badInputs.depth_image_view = fakeDepthView;
+        badInputs.depth_format = VK_FORMAT_D32_SFLOAT;
+        CHECK(rig.executor->renderFrame(
+            rig.swapchain, rig.extent, rig.images, rig.views,
+            *rig.sync, *rig.pool, badInputs, error
+        ) == FrameStatus::Error);
+    }
+    {
+        FrameRenderInputs badInputs{};
+        badInputs.depth_image_handle = fakeDepthImg;
+        badInputs.depth_image_view = fakeDepthView;
+        badInputs.depth_format = VK_FORMAT_UNDEFINED;
+        CHECK(rig.executor->renderFrame(
+            rig.swapchain, rig.extent, rig.images, rig.views,
+            *rig.sync, *rig.pool, badInputs, error
+        ) == FrameStatus::Error);
+    }
 
     // 2. Invalid draw batch pipeline/layout fails before fence reset
     const std::vector<StaticMeshDrawCommand> cmds = {
@@ -662,20 +677,32 @@ void testDepthAttachmentAndStaticMeshDrawBatch() {
         {reinterpret_cast<VkBuffer>(0x9003), reinterpret_cast<VkBuffer>(0x9004), 72, {}}
     };
     StaticMeshDrawBatch badBatch{VK_NULL_HANDLE, fakeLayout, cmds};
-    CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views,
-        fakeDepthImg, fakeDepthView, VK_FORMAT_D24_UNORM_S8_UINT, &badBatch,
-        *rig.sync, *rig.pool, {}, error
-    ) == FrameStatus::Error);
+    {
+        FrameRenderInputs badBatchInputs{};
+        badBatchInputs.depth_image_handle = fakeDepthImg;
+        badBatchInputs.depth_image_view = fakeDepthView;
+        badBatchInputs.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+        badBatchInputs.draw_batch = &badBatch;
+        CHECK(rig.executor->renderFrame(
+            rig.swapchain, rig.extent, rig.images, rig.views,
+            *rig.sync, *rig.pool, badBatchInputs, error
+        ) == FrameStatus::Error);
+    }
     CHECK(tracker.reset_fence_calls == 0);
 
     // 3. Valid depth (D24_UNORM_S8_UINT) + 2-primitive draw batch
     StaticMeshDrawBatch goodBatch{fakePipe, fakeLayout, cmds};
-    CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views,
-        fakeDepthImg, fakeDepthView, VK_FORMAT_D24_UNORM_S8_UINT, &goodBatch,
-        *rig.sync, *rig.pool, {}, error
-    ) == FrameStatus::Rendered);
+    {
+        FrameRenderInputs goodInputs{};
+        goodInputs.depth_image_handle = fakeDepthImg;
+        goodInputs.depth_image_view = fakeDepthView;
+        goodInputs.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+        goodInputs.draw_batch = &goodBatch;
+        CHECK(rig.executor->renderFrame(
+            rig.swapchain, rig.extent, rig.images, rig.views,
+            *rig.sync, *rig.pool, goodInputs, error
+        ) == FrameStatus::Rendered);
+    }
     CHECK(tracker.last_rendering_had_depth);
     CHECK(tracker.barriers.size() == 3); // color_to_attach, depth_to_attach, color_to_present
     CHECK(tracker.barriers[1].image == fakeDepthImg);
@@ -702,11 +729,17 @@ void testDepthAttachmentAndStaticMeshDrawBatch() {
     };
     const int bindsBefore = tracker.bind_pipeline_calls;
     StaticMeshDrawBatch mixedBatch{fakePipe, fakeLayout, mixedCmds};
-    CHECK(rig.executor->renderFrame(
-        rig.swapchain, rig.extent, rig.images, rig.views,
-        fakeDepthImg, fakeDepthView, VK_FORMAT_D24_UNORM_S8_UINT, &mixedBatch,
-        *rig.sync, *rig.pool, {}, error
-    ) == FrameStatus::Rendered);
+    {
+        FrameRenderInputs mixedInputs{};
+        mixedInputs.depth_image_handle = fakeDepthImg;
+        mixedInputs.depth_image_view = fakeDepthView;
+        mixedInputs.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+        mixedInputs.draw_batch = &mixedBatch;
+        CHECK(rig.executor->renderFrame(
+            rig.swapchain, rig.extent, rig.images, rig.views,
+            *rig.sync, *rig.pool, mixedInputs, error
+        ) == FrameStatus::Rendered);
+    }
     CHECK(tracker.bind_pipeline_calls == bindsBefore + 2);
 }
 

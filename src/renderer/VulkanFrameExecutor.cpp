@@ -114,14 +114,14 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VkClearColorValue& clearColor,
     std::string& error
 ) {
+    FrameRenderInputs inputs{};
+    inputs.clear_color = clearColor;
     return renderFrame(
         swapchain,
         imageViews,
-        nullptr,
-        nullptr,
         frameSync,
         commandPool,
-        clearColor,
+        inputs,
         error
     );
 }
@@ -129,62 +129,26 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 FrameStatus VulkanFrameExecutor::renderFrame(
     const VulkanSwapchain& swapchain,
     const VulkanSwapchainImageViews& imageViews,
-    const VulkanDepthImage* depthImage,
-    const StaticMeshDrawBatch* drawBatch,
     VulkanFrameSync& frameSync,
     VulkanCommandPool& commandPool,
-    const VkClearColorValue& clearColor,
-    std::string& error,
-    const OverlayDrawData* overlay,
-    const ShadowPassData* shadowPass,
-    VulkanTrackMask* trackMask,
-    const SmokeDrawData* smoke,
-    const GrassDrawData* grass,
-    VulkanGrassDeformMask* grassDeformMask,
-    const WaterDrawData* water,
-    VulkanWaterSim* waterSim,
-    const MudDrawData* mud,
-    const SsrSceneCopyData* ssr,
-    const EnvCubemapPassData* envCubemap,
-    const VehicleWetnessUploadData* vehicleWetness,
-    const VehicleWetnessUploadData* lagoonIce,
-    const PrecipitationDrawData* precipitation,
-    const VehicleWetnessUploadData* snowMask,
-    VulkanTrackMask* trackProfileMask,
-    const GpuTimestampPassConfig* gpuTimestamps,
-    bool skipFrameFenceWait
+    const FrameRenderInputs& inputs,
+    std::string& error
 ) {
+    FrameRenderInputs resolved = inputs;
+    if (resolved.depth_image != nullptr) {
+        resolved.depth_image_handle = resolved.depth_image->image();
+        resolved.depth_image_view = resolved.depth_image->imageView();
+        resolved.depth_format = resolved.depth_image->format();
+    }
     return renderFrame(
         swapchain.handle(),
         swapchain.extent(),
         swapchain.images(),
         imageViews.views(),
-        depthImage ? depthImage->image() : VK_NULL_HANDLE,
-        depthImage ? depthImage->imageView() : VK_NULL_HANDLE,
-        depthImage ? depthImage->format() : VK_FORMAT_UNDEFINED,
-        drawBatch,
         frameSync,
         commandPool,
-        clearColor,
-        error,
-        overlay,
-        shadowPass,
-        trackMask,
-        smoke,
-        grass,
-        grassDeformMask,
-        water,
-        waterSim,
-        mud,
-        ssr,
-        envCubemap,
-        vehicleWetness,
-        lagoonIce,
-        precipitation,
-        snowMask,
-        trackProfileMask,
-        gpuTimestamps,
-        skipFrameFenceWait
+        resolved,
+        error
     );
 }
 
@@ -198,18 +162,16 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     const VkClearColorValue& clearColor,
     std::string& error
 ) {
+    FrameRenderInputs inputs{};
+    inputs.clear_color = clearColor;
     return renderFrame(
         swapchain,
         extent,
         images,
         imageViews,
-        VK_NULL_HANDLE,
-        VK_NULL_HANDLE,
-        VK_FORMAT_UNDEFINED,
-        nullptr,
         frameSync,
         commandPool,
-        clearColor,
+        inputs,
         error
     );
 }
@@ -219,33 +181,40 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     VkExtent2D extent,
     const std::vector<VkImage>& images,
     const std::vector<VkImageView>& imageViews,
-    VkImage depthImage,
-    VkImageView depthImageView,
-    VkFormat depthFormat,
-    const StaticMeshDrawBatch* drawBatch,
     VulkanFrameSync& frameSync,
     VulkanCommandPool& commandPool,
-    const VkClearColorValue& clearColor,
-    std::string& error,
-    const OverlayDrawData* overlay,
-    const ShadowPassData* shadowPass,
-    VulkanTrackMask* trackMask,
-    const SmokeDrawData* smoke,
-    const GrassDrawData* grass,
-    VulkanGrassDeformMask* grassDeformMask,
-    const WaterDrawData* water,
-    VulkanWaterSim* waterSim,
-    const MudDrawData* mud,
-    const SsrSceneCopyData* ssr,
-    const EnvCubemapPassData* envCubemap,
-    const VehicleWetnessUploadData* vehicleWetness,
-    const VehicleWetnessUploadData* lagoonIce,
-    const PrecipitationDrawData* precipitation,
-    const VehicleWetnessUploadData* snowMask,
-    VulkanTrackMask* trackProfileMask,
-    const GpuTimestampPassConfig* gpuTimestamps,
-    bool skipFrameFenceWait
+    const FrameRenderInputs& inputs,
+    std::string& error
 ) {
+    const VkImage depthImage = inputs.depth_image != nullptr
+        ? inputs.depth_image->image()
+        : inputs.depth_image_handle;
+    const VkImageView depthImageView = inputs.depth_image != nullptr
+        ? inputs.depth_image->imageView()
+        : inputs.depth_image_view;
+    const VkFormat depthFormat = inputs.depth_image != nullptr
+        ? inputs.depth_image->format()
+        : inputs.depth_format;
+    const StaticMeshDrawBatch* drawBatch = inputs.draw_batch;
+    const VkClearColorValue& clearColor = inputs.clear_color;
+    const OverlayDrawData* overlay = inputs.overlay;
+    const ShadowPassData* shadowPass = inputs.shadow_pass;
+    VulkanTrackMask* trackMask = inputs.track_mask;
+    const SmokeDrawData* smoke = inputs.smoke;
+    const GrassDrawData* grass = inputs.grass;
+    VulkanGrassDeformMask* grassDeformMask = inputs.grass_deform_mask;
+    const WaterDrawData* water = inputs.water;
+    VulkanWaterSim* waterSim = inputs.water_sim;
+    const MudDrawData* mud = inputs.mud;
+    const SsrSceneCopyData* ssr = inputs.ssr;
+    const EnvCubemapPassData* envCubemap = inputs.env_cubemap;
+    const VehicleWetnessUploadData* vehicleWetness = inputs.vehicle_wetness;
+    const VehicleWetnessUploadData* lagoonIce = inputs.lagoon_ice;
+    const PrecipitationDrawData* precipitation = inputs.precipitation;
+    const VehicleWetnessUploadData* snowMask = inputs.snow_mask;
+    VulkanTrackMask* trackProfileMask = inputs.track_profile_mask;
+    const GpuTimestampPassConfig* gpuTimestamps = inputs.gpu_timestamps;
+    const bool skipFrameFenceWait = inputs.skip_frame_fence_wait;
     if (session_invalidated_) {
         error = "Cannot render frame: rendering session was invalidated after a fatal submission failure.";
         return FrameStatus::Error;
