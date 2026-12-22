@@ -1,6 +1,6 @@
 #include "vehicle/WheelTreadBaker.hpp"
 
-#include <png.h>
+#include "renderer/MaterialTextureManager.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,89 +22,15 @@ struct DecodedRgba {
     std::vector<std::uint8_t> pixels;
 };
 
-struct PngCursor {
-    const std::uint8_t* data = nullptr;
-    std::size_t size = 0;
-    std::size_t offset = 0;
-};
-
-void readPngCallback(png_structp pngPtr, png_bytep dst, png_size_t len) {
-    auto* c = static_cast<PngCursor*>(png_get_io_ptr(pngPtr));
-    if (!c || c->offset + len > c->size) {
-        png_error(pngPtr, "Truncated PNG stream");
-        return;
-    }
-    std::memcpy(dst, c->data + c->offset, len);
-    c->offset += len;
-}
-
 bool decodePngRgba(const std::vector<std::uint8_t>& bytes, DecodedRgba& out) {
-    constexpr png_uint_32 kMaxPngDim = 8192u;
-    if (bytes.size() < 8 || png_sig_cmp(bytes.data(), 0, 8) != 0) {
-        return false;
-    }
-    png_structp pngPtr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!pngPtr) {
-        return false;
-    }
-    png_infop infoPtr = png_create_info_struct(pngPtr);
-    if (!infoPtr) {
-        png_destroy_read_struct(&pngPtr, nullptr, nullptr);
-        return false;
-    }
-
-    // Declare all C++ objects with non-trivial destructors BEFORE setjmp so libpng longjmp never skips destruction (UB).
-    std::vector<png_bytep> rows;
-    PngCursor cursor{bytes.data(), bytes.size(), 0};
-
-    if (setjmp(png_jmpbuf(pngPtr))) {
-        png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
-        out.width = 0;
-        out.height = 0;
-        out.pixels.clear();
-        return false;
-    }
-    png_set_read_fn(pngPtr, &cursor, readPngCallback);
-    png_read_info(pngPtr, infoPtr);
-    const png_uint_32 w = png_get_image_width(pngPtr, infoPtr);
-    const png_uint_32 h = png_get_image_height(pngPtr, infoPtr);
-    const png_byte colorType = png_get_color_type(pngPtr, infoPtr);
-    const png_byte bitDepth = png_get_bit_depth(pngPtr, infoPtr);
-    if (w == 0 || h == 0 || w > kMaxPngDim || h > kMaxPngDim) {
-        png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
-        return false;
-    }
-    if (bitDepth == 16) png_set_strip_16(pngPtr);
-    if (colorType == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(pngPtr);
-    if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) png_set_expand_gray_1_2_4_to_8(pngPtr);
-    if (png_get_valid(pngPtr, infoPtr, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(pngPtr);
-    if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_PALETTE) {
-        png_set_filler(pngPtr, 0xFF, PNG_FILLER_AFTER);
-    }
-    if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
-        png_set_gray_to_rgb(pngPtr);
-    }
-    png_read_update_info(pngPtr, infoPtr);
-
-    out.width = w;
-    out.height = h;
-    out.pixels.resize(static_cast<std::size_t>(w) * h * 4u);
-    rows.resize(h);
-    for (png_uint_32 y = 0; y < h; ++y) {
-        rows[y] = out.pixels.data() + static_cast<std::size_t>(y) * w * 4u;
-    }
-
-    // Re-arm setjmp right before png_read_image so no C++ allocations occur across the jump target.
-    if (setjmp(png_jmpbuf(pngPtr))) {
-        png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
-        out.width = 0;
-        out.height = 0;
-        out.pixels.clear();
-        return false;
-    }
-    png_read_image(pngPtr, rows.data());
-    png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
-    return true;
+    std::string ignoredError;
+    return offroad::renderer::decodePngRgba8(
+        bytes,
+        out.width,
+        out.height,
+        out.pixels,
+        ignoredError
+    );
 }
 
 struct BandTri {

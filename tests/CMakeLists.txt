@@ -901,6 +901,21 @@ add_test(
     COMMAND vehicle_roster_tests
 )
 
+add_executable(gpu_upload_helpers_tests
+    gpu_upload_helpers_test.cpp
+)
+
+target_link_libraries(gpu_upload_helpers_tests
+    PRIVATE
+        project_offroad_renderer
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Renderer.GpuUploadHelpers"
+    COMMAND gpu_upload_helpers_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

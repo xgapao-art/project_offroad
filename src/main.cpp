@@ -11,6 +11,8 @@
 #include "platform/Window.hpp"
 #include "renderer/FpsCounter.hpp"
 #include "renderer/FreeFlyCamera.hpp"
+#include "renderer/MaterialTextureManager.hpp"
+#include "renderer/MeshGpuUploader.hpp"
 #include "renderer/StaticMeshMath.hpp"
 #include "renderer/VulkanBuffer.hpp"
 #include "renderer/VulkanCommandPool.hpp"
@@ -61,7 +63,6 @@
 #include "world/WindSystem.hpp"
 
 #include <SDL3/SDL.h>
-#include <png.h>
 
 #include <algorithm>
 #include <array>
@@ -103,1346 +104,20 @@ std::filesystem::path resolveShaderPath(const char* filename) {
     return resolveBaseRelativePath(std::filesystem::path("shaders") / filename);
 }
 
-enum class VehicleLightRole {
-    None,
-    BodyPaint,
-    Glass,
-    ChromeRim,
-    TireRubber,
-    BrakeTail,
-    Reverse,
-    AmberTurn,
-    Headlight
-};
-
-VehicleLightRole classifyVehicleLightMaterial(std::string_view materialName) noexcept {
-    if (materialName == "Mat_Headlights") {
-        return VehicleLightRole::Headlight;
-    }
-    if (materialName == "Mat_Body_Olive") {
-        return VehicleLightRole::BodyPaint;
-    }
-    if (materialName == "Mat_Glass_Dark") {
-        return VehicleLightRole::Glass;
-    }
-    if (materialName == "Mat_Wheel_Rim") {
-        return VehicleLightRole::ChromeRim;
-    }
-    if (materialName == "Mat_Tire_Rubber") {
-        return VehicleLightRole::TireRubber;
-    }
-    if (materialName == "Mat_TailLights") {
-        return VehicleLightRole::BrakeTail;
-    }
-    if (materialName == "Mat_Reverse_Light") {
-        return VehicleLightRole::Reverse;
-    }
-    if (materialName == "Mat_Amber_Lights") {
-        return VehicleLightRole::AmberTurn;
-    }
-    return VehicleLightRole::None;
-}
-
-struct UploadedPrimitive {
-    offroad::renderer::VulkanBuffer vertex_buffer;
-    offroad::renderer::VulkanBuffer index_buffer;
-    std::uint32_t index_count = 0;
-    std::array<float, 4> base_color{1.0f, 1.0f, 1.0f, 1.0f};
-    std::array<float, 16> model_matrix{};
-    std::optional<std::size_t> vehicle_node_index;
-    bool double_sided = false;
-    bool host_visible_direct = false;
-    bool batched_device_local = false;
-    std::uint64_t vertex_hash = 0;
-    std::uint64_t index_hash = 0;
-    bool is_terrain = false;
-    VehicleLightRole light_role = VehicleLightRole::None;
-    std::uint32_t wheel_axis_mode = 0;
-    VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
-    std::uint32_t pbr_flags = 0;
-    bool is_tree_template = false;
-};
-
-struct MaterialGpuBundle {
-    struct GpuImage2D {
-        VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
-    };
-
-    VkDevice device = VK_NULL_HANDLE;
-    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkSampler sampler = VK_NULL_HANDLE;
-    VkDescriptorSet default_set = VK_NULL_HANDLE;
-    VkDescriptorSet tree_bark_set = VK_NULL_HANDLE;
-    std::uint32_t tree_bark_pbr_flags = 0u;
-    std::vector<GpuImage2D> images;
-    std::vector<VkDescriptorSet> vehicle_material_sets;
-    std::vector<std::uint32_t> vehicle_material_flags;
-
-    void reset() noexcept {
-        if (device == VK_NULL_HANDLE) {
-            return;
-        }
-        if (sampler != VK_NULL_HANDLE) {
-            vkDestroySampler(device, sampler, nullptr);
-            sampler = VK_NULL_HANDLE;
-        }
-        for (const auto& im : images) {
-            if (im.view != VK_NULL_HANDLE) vkDestroyImageView(device, im.view, nullptr);
-            if (im.image != VK_NULL_HANDLE) vkDestroyImage(device, im.image, nullptr);
-            if (im.memory != VK_NULL_HANDLE) vkFreeMemory(device, im.memory, nullptr);
-        }
-        images.clear();
-        if (pool != VK_NULL_HANDLE) {
-            vkDestroyDescriptorPool(device, pool, nullptr);
-            pool = VK_NULL_HANDLE;
-        }
-        if (layout != VK_NULL_HANDLE) {
-            vkDestroyDescriptorSetLayout(device, layout, nullptr);
-            layout = VK_NULL_HANDLE;
-        }
-        default_set = VK_NULL_HANDLE;
-        tree_bark_set = VK_NULL_HANDLE;
-        tree_bark_pbr_flags = 0u;
-        vehicle_material_sets.clear();
-        vehicle_material_flags.clear();
-        device = VK_NULL_HANDLE;
-    }
-
-    ~MaterialGpuBundle() { reset(); }
-};
-
-struct PngMemCursor {
-    const std::uint8_t* data = nullptr;
-    std::size_t size = 0;
-    std::size_t offset = 0;
-};
-
-void pngMemReadCallback(png_structp pngPtr, png_bytep dst, png_size_t len) {
-    auto* c = static_cast<PngMemCursor*>(png_get_io_ptr(pngPtr));
-    if (c == nullptr || c->offset + len > c->size) {
-        png_error(pngPtr, "Unexpected EOF in PNG buffer");
-    }
-    std::memcpy(dst, c->data + c->offset, len);
-    c->offset += len;
-}
-
-bool decodePngWithHandles(
-    png_structp pngPtr,
-    png_infop infoPtr,
-    PngMemCursor& cursor,
-    std::uint32_t& outWidth,
-    std::uint32_t& outHeight,
-    std::vector<std::uint8_t>& outRgba,
-    std::string& error
-) {
-    if (setjmp(png_jmpbuf(pngPtr))) {
-        error = "libpng read error while decoding embedded texture.";
-        return false;
-    }
-
-    png_set_read_fn(pngPtr, &cursor, pngMemReadCallback);
-    png_read_info(pngPtr, infoPtr);
-
-    png_uint_32 w = 0;
-    png_uint_32 h = 0;
-    int bitDepth = 0;
-    int colorType = 0;
-    png_get_IHDR(pngPtr, infoPtr, &w, &h, &bitDepth, &colorType, nullptr, nullptr, nullptr);
-    if (w == 0 || h == 0) {
-        error = "Decoded PNG has zero dimensions.";
-        return false;
-    }
-    if (bitDepth == 16) {
-        png_set_strip_16(pngPtr);
-    }
-    if (colorType == PNG_COLOR_TYPE_PALETTE) {
-        png_set_palette_to_rgb(pngPtr);
-    }
-    if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) {
-        png_set_expand_gray_1_2_4_to_8(pngPtr);
-    }
-    if (png_get_valid(pngPtr, infoPtr, PNG_INFO_tRNS)) {
-        png_set_tRNS_to_alpha(pngPtr);
-    }
-    if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_PALETTE) {
-        png_set_filler(pngPtr, 0xFF, PNG_FILLER_AFTER);
-    }
-    if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
-        png_set_gray_to_rgb(pngPtr);
-    }
-    png_read_update_info(pngPtr, infoPtr);
-
-    const std::size_t rowBytes = static_cast<std::size_t>(w) * 4u;
-    outRgba.resize(rowBytes * static_cast<std::size_t>(h));
-    std::vector<png_bytep> rowPtrs(static_cast<std::size_t>(h));
-    for (png_uint_32 y = 0; y < h; ++y) {
-        rowPtrs[y] = outRgba.data() + static_cast<std::size_t>(y) * rowBytes;
-    }
-    png_read_image(pngPtr, rowPtrs.data());
-    outWidth = static_cast<std::uint32_t>(w);
-    outHeight = static_cast<std::uint32_t>(h);
-    return true;
-}
-
-bool decodePngRgba8(
-    std::span<const std::uint8_t> bytes,
-    std::uint32_t& outWidth,
-    std::uint32_t& outHeight,
-    std::vector<std::uint8_t>& outRgba,
-    std::string& error
-) {
-    if (bytes.size() < 8 || png_sig_cmp(bytes.data(), 0, 8) != 0) {
-        error = "Image is not a valid PNG stream.";
-        return false;
-    }
-    png_structp pngPtr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!pngPtr) {
-        error = "png_create_read_struct failed.";
-        return false;
-    }
-    png_infop infoPtr = png_create_info_struct(pngPtr);
-    if (!infoPtr) {
-        png_destroy_read_struct(&pngPtr, nullptr, nullptr);
-        error = "png_create_info_struct failed.";
-        return false;
-    }
-    PngMemCursor cursor{bytes.data(), bytes.size(), 0};
-    const bool ok = decodePngWithHandles(pngPtr, infoPtr, cursor, outWidth, outHeight, outRgba, error);
-    png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
-    return ok;
-}
-
-bool uploadRgbaTexture2D(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    std::uint32_t width,
-    std::uint32_t height,
-    VkFormat format,
-    std::span<const std::uint8_t> rgbaBytes,
-    MaterialGpuBundle& bundle,
-    std::size_t& outImageIdx,
-    std::string& error
-) {
-    const std::uint32_t mipLevels = (width > 1u || height > 1u)
-        ? (static_cast<std::uint32_t>(std::floor(std::log2(static_cast<double>(std::max(width, height))))) + 1u)
-        : 1u;
-    auto stagingRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
-        device,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        rgbaBytes
-    );
-    if (stagingRes.status != offroad::renderer::BufferUploadStatus::Succeeded || !stagingRes.buffer) {
-        error = "Staging buffer failed for 2D texture: " + stagingRes.error;
-        return false;
-    }
-
-    MaterialGpuBundle::GpuImage2D img{};
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = format;
-    ici.extent = {width, height, 1u};
-    ici.mipLevels = mipLevels;
-    ici.arrayLayers = 1u;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(device.handle(), &ici, nullptr, &img.image) != VK_SUCCESS) {
-        error = "vkCreateImage failed for 2D material texture.";
-        return false;
-    }
-    auto cleanupImg = [&]() {
-        if (img.view != VK_NULL_HANDLE) vkDestroyImageView(device.handle(), img.view, nullptr);
-        if (img.image != VK_NULL_HANDLE) vkDestroyImage(device.handle(), img.image, nullptr);
-        if (img.memory != VK_NULL_HANDLE) vkFreeMemory(device.handle(), img.memory, nullptr);
-    };
-
-    VkMemoryRequirements imr{};
-    vkGetImageMemoryRequirements(device.handle(), img.image, &imr);
-    VkPhysicalDeviceMemoryProperties memProps{};
-    vkGetPhysicalDeviceMemoryProperties(device.physicalDevice(), &memProps);
-    std::uint32_t memTypeIdx = UINT32_MAX;
-    for (std::uint32_t mi = 0; mi < memProps.memoryTypeCount; ++mi) {
-        if ((imr.memoryTypeBits & (1u << mi)) &&
-            (memProps.memoryTypes[mi].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
-            memTypeIdx = mi;
-            break;
-        }
-    }
-    if (memTypeIdx == UINT32_MAX) {
-        cleanupImg();
-        error = "No device-local memory type for 2D material texture.";
-        return false;
-    }
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, imr.size, memTypeIdx};
-    if (vkAllocateMemory(device.handle(), &mai, nullptr, &img.memory) != VK_SUCCESS ||
-        vkBindImageMemory(device.handle(), img.image, img.memory, 0) != VK_SUCCESS) {
-        cleanupImg();
-        error = "vkAllocateMemory/vkBindImageMemory failed for 2D material texture.";
-        return false;
-    }
-
-    VkImageViewCreateInfo ivci{};
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = img.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = format;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1};
-    if (vkCreateImageView(device.handle(), &ivci, nullptr, &img.view) != VK_SUCCESS) {
-        cleanupImg();
-        error = "vkCreateImageView failed for 2D material texture.";
-        return false;
-    }
-
-    VkCommandBufferAllocateInfo cbAi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, commandPool.handle(), VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device.handle(), &cbAi, &cmd) != VK_SUCCESS) {
-        cleanupImg();
-        error = "vkAllocateCommandBuffers failed for 2D material texture.";
-        return false;
-    }
-
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    bool ok = (vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
-    if (ok) {
-        VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-            0, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-            img.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1}};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &toDst);
-
-        VkBufferImageCopy copyReg{};
-        copyReg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copyReg.imageExtent = {width, height, 1u};
-        vkCmdCopyBufferToImage(cmd, stagingRes.buffer->handle(), img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyReg);
-
-        std::int32_t mipW = static_cast<std::int32_t>(width);
-        std::int32_t mipH = static_cast<std::int32_t>(height);
-        for (std::uint32_t m = 1; m < mipLevels; ++m) {
-            VkImageMemoryBarrier prevToSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                img.image, {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1, 0, 1}};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &prevToSrc);
-
-            const std::int32_t nextW = std::max(1, mipW / 2);
-            const std::int32_t nextH = std::max(1, mipH / 2);
-            VkImageBlit blit{};
-            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 0, 1};
-            blit.srcOffsets[1] = {mipW, mipH, 1};
-            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
-            blit.dstOffsets[1] = {nextW, nextH, 1};
-            vkCmdBlitImage(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-
-            VkImageMemoryBarrier prevToRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                img.image, {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1, 0, 1}};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &prevToRead);
-            mipW = nextW;
-            mipH = nextH;
-        }
-        VkImageMemoryBarrier lastToRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-            img.image, {VK_IMAGE_ASPECT_COLOR_BIT, mipLevels - 1u, 1, 0, 1}};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &lastToRead);
-        ok = (vkEndCommandBuffer(cmd) == VK_SUCCESS);
-    }
-    if (ok) {
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
-        ok = (vkQueueSubmit(device.graphicsQueue(), 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) &&
-             (vkQueueWaitIdle(device.graphicsQueue()) == VK_SUCCESS);
-    }
-    vkFreeCommandBuffers(device.handle(), commandPool.handle(), 1, &cmd);
-    if (!ok) {
-        cleanupImg();
-        error = "GPU upload/blit failed for 2D material texture.";
-        return false;
-    }
-    outImageIdx = bundle.images.size();
-    bundle.images.push_back(img);
-    return true;
-}
-
-std::uint32_t packPbrFlags(
-    float roughnessFactor,
-    float metallicFactor,
-    bool hasBaseTex,
-    bool hasMrTex,
-    bool hasNormTex
-) noexcept {
-    const std::uint32_t rByte = static_cast<std::uint32_t>(std::lround(std::clamp(roughnessFactor, 0.0f, 1.0f) * 255.0f)) & 0xFFu;
-    const std::uint32_t mByte = static_cast<std::uint32_t>(std::lround(std::clamp(metallicFactor, 0.0f, 1.0f) * 255.0f)) & 0xFFu;
-    return 0x20u
-        | (hasBaseTex ? 0x4u : 0u)
-        | (hasMrTex ? 0x8u : 0u)
-        | (hasNormTex ? 0x10u : 0u)
-        | (rByte << 8u)
-        | (mByte << 16u);
-}
-
-bool initMaterialDescriptorLayoutAndDefaults(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    std::uint32_t maxMaterialSets,
-    MaterialGpuBundle& bundle,
-    std::string& error
-) {
-    bundle.device = device.handle();
-    std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
-    for (std::uint32_t b = 0; b < 3u; ++b) {
-        bindings[b].binding = b;
-        bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        bindings[b].descriptorCount = 1;
-        bindings[b].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    }
-    VkDescriptorSetLayoutCreateInfo dslInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
-        static_cast<std::uint32_t>(bindings.size()), bindings.data()
-    };
-    if (vkCreateDescriptorSetLayout(bundle.device, &dslInfo, nullptr, &bundle.layout) != VK_SUCCESS) {
-        error = "vkCreateDescriptorSetLayout failed for PBR material textures.";
-        return false;
-    }
-
-    const std::uint32_t totalSets = std::max<std::uint32_t>(maxMaterialSets + 1u, 64u);
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, totalSets * 3u};
-    VkDescriptorPoolCreateInfo poolInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
-        totalSets, 1u, &poolSize
-    };
-    if (vkCreateDescriptorPool(bundle.device, &poolInfo, nullptr, &bundle.pool) != VK_SUCCESS) {
-        error = "vkCreateDescriptorPool failed for PBR material textures.";
-        return false;
-    }
-
-    VkSamplerCreateInfo sci{};
-    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sci.magFilter = VK_FILTER_LINEAR;
-    sci.minFilter = VK_FILTER_LINEAR;
-    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    sci.maxLod = 12.0f;
-    if (vkCreateSampler(bundle.device, &sci, nullptr, &bundle.sampler) != VK_SUCCESS) {
-        error = "vkCreateSampler failed for PBR material textures.";
-        return false;
-    }
-
-    const std::array<std::uint8_t, 4> whitePx{255u, 255u, 255u, 255u};
-    const std::array<std::uint8_t, 4> flatNormPx{128u, 128u, 255u, 255u};
-    std::size_t whiteIdx = 0;
-    std::size_t normIdx = 0;
-    if (!uploadRgbaTexture2D(device, commandPool, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM, whitePx, bundle, whiteIdx, error) ||
-        !uploadRgbaTexture2D(device, commandPool, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM, flatNormPx, bundle, normIdx, error)) {
-        return false;
-    }
-
-    VkDescriptorSetAllocateInfo allocInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
-        bundle.pool, 1u, &bundle.layout
-    };
-    if (vkAllocateDescriptorSets(bundle.device, &allocInfo, &bundle.default_set) != VK_SUCCESS) {
-        error = "vkAllocateDescriptorSets failed for default PBR material set.";
-        return false;
-    }
-    const std::array<VkDescriptorImageInfo, 3> defImgs{{
-        {bundle.sampler, bundle.images[whiteIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {bundle.sampler, bundle.images[whiteIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {bundle.sampler, bundle.images[normIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
-    }};
-    std::array<VkWriteDescriptorSet, 3> writes{};
-    for (std::uint32_t b = 0; b < 3u; ++b) {
-        writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[b].dstSet = bundle.default_set;
-        writes[b].dstBinding = b;
-        writes[b].descriptorCount = 1u;
-        writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[b].pImageInfo = &defImgs[b];
-    }
-    vkUpdateDescriptorSets(bundle.device, 3u, writes.data(), 0, nullptr);
-
-    // Upload seamless procedural maple bark albedo + roughness + normal map into the existing PBR material layout.
-    const auto barkTex = offroad::world::buildProceduralMapleBarkTextures(512u, 0xB4A7C13Du);
-    std::size_t barkAlbedoIdx = 0u;
-    std::size_t barkMrIdx = 0u;
-    std::size_t barkNormIdx = 0u;
-    if (uploadRgbaTexture2D(device, commandPool, barkTex.width, barkTex.height, VK_FORMAT_R8G8B8A8_SRGB, barkTex.albedo_rgba, bundle, barkAlbedoIdx, error) &&
-        uploadRgbaTexture2D(device, commandPool, barkTex.width, barkTex.height, VK_FORMAT_R8G8B8A8_UNORM, barkTex.metallic_roughness_rgba, bundle, barkMrIdx, error) &&
-        uploadRgbaTexture2D(device, commandPool, barkTex.width, barkTex.height, VK_FORMAT_R8G8B8A8_UNORM, barkTex.normal_rgba, bundle, barkNormIdx, error)) {
-        VkDescriptorSetAllocateInfo barkAlloc{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
-            bundle.pool, 1u, &bundle.layout
-        };
-        if (vkAllocateDescriptorSets(bundle.device, &barkAlloc, &bundle.tree_bark_set) == VK_SUCCESS) {
-            const std::array<VkDescriptorImageInfo, 3> barkImgs{{
-                {bundle.sampler, bundle.images[barkAlbedoIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {bundle.sampler, bundle.images[barkMrIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                {bundle.sampler, bundle.images[barkNormIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
-            }};
-            std::array<VkWriteDescriptorSet, 3> barkWrites{};
-            for (std::uint32_t b = 0; b < 3u; ++b) {
-                barkWrites[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                barkWrites[b].dstSet = bundle.tree_bark_set;
-                barkWrites[b].dstBinding = b;
-                barkWrites[b].descriptorCount = 1u;
-                barkWrites[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                barkWrites[b].pImageInfo = &barkImgs[b];
-            }
-            vkUpdateDescriptorSets(bundle.device, 3u, barkWrites.data(), 0, nullptr);
-            // hasBaseTex (0x4) | hasMrTex (0x8) | hasNormTex (0x10) | hasPbrFactors (0x20), roughness=1.0 (scaled by MR map), metallic=0
-            bundle.tree_bark_pbr_flags = 0x4u | 0x8u | 0x10u | 0x20u | (255u << 8u);
-        }
-    }
-    return true;
-}
-
-bool uploadVehicleMaterialSets(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    const offroad::assets::Asset& asset,
-    MaterialGpuBundle& bundle,
-    std::string& error
-) {
-    bundle.vehicle_material_sets.clear();
-    bundle.vehicle_material_flags.clear();
-    if (asset.materials.empty()) {
-        return true;
-    }
-
-    std::map<std::pair<std::size_t, bool>, std::size_t> uploadedImageCache;
-    auto resolveTextureView = [&](const std::optional<offroad::assets::TextureBinding>& binding,
-                                  bool srgb,
-                                  VkImageView fallbackView,
-                                  bool& outHasTex) -> VkImageView {
-        outHasTex = false;
-        if (!binding.has_value() || binding->texture_index >= asset.textures.size()) {
-            return fallbackView;
-        }
-        const auto& texRef = asset.textures[binding->texture_index];
-        if (!texRef.image_index.has_value() || *texRef.image_index >= asset.images.size()) {
-            return fallbackView;
-        }
-        const std::size_t imgIdx = *texRef.image_index;
-        const auto key = std::make_pair(imgIdx, srgb);
-        if (const auto it = uploadedImageCache.find(key); it != uploadedImageCache.end()) {
-            outHasTex = true;
-            return bundle.images[it->second].view;
-        }
-        const auto& srcImg = asset.images[imgIdx];
-        if (srcImg.encoded_bytes.empty()) {
-            return fallbackView;
-        }
-        std::uint32_t w = 0;
-        std::uint32_t h = 0;
-        std::vector<std::uint8_t> rgba;
-        std::string decErr;
-        if (!decodePngRgba8(srcImg.encoded_bytes, w, h, rgba, decErr)) {
-            std::cerr << "Warning: failed to decode embedded texture '" << srcImg.name << "': " << decErr << '\n';
-            return fallbackView;
-        }
-        std::size_t gpuIdx = 0;
-        if (!uploadRgbaTexture2D(
-                device,
-                commandPool,
-                w,
-                h,
-                srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
-                rgba,
-                bundle,
-                gpuIdx,
-                error)) {
-            return VK_NULL_HANDLE;
-        }
-        uploadedImageCache.emplace(key, gpuIdx);
-        outHasTex = true;
-        return bundle.images[gpuIdx].view;
-    };
-
-    const VkImageView whiteView = bundle.images[0].view;
-    const VkImageView flatNormView = bundle.images[1].view;
-    bundle.vehicle_material_sets.resize(asset.materials.size(), VK_NULL_HANDLE);
-    bundle.vehicle_material_flags.resize(asset.materials.size(), 0u);
-
-    std::vector<VkDescriptorSetLayout> allocLayouts(asset.materials.size(), bundle.layout);
-    VkDescriptorSetAllocateInfo allocInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
-        bundle.pool,
-        static_cast<std::uint32_t>(asset.materials.size()),
-        allocLayouts.data()
-    };
-    if (vkAllocateDescriptorSets(bundle.device, &allocInfo, bundle.vehicle_material_sets.data()) != VK_SUCCESS) {
-        error = "vkAllocateDescriptorSets failed for vehicle PBR materials.";
-        return false;
-    }
-
-    for (std::size_t mi = 0; mi < asset.materials.size(); ++mi) {
-        const auto& mat = asset.materials[mi];
-        bool hasBase = false;
-        bool hasMr = false;
-        bool hasNorm = false;
-        const VkImageView baseView = resolveTextureView(mat.base_color_texture, true, whiteView, hasBase);
-        if (baseView == VK_NULL_HANDLE) return false;
-        const VkImageView mrView = resolveTextureView(mat.metallic_roughness_texture, false, whiteView, hasMr);
-        if (mrView == VK_NULL_HANDLE) return false;
-        const VkImageView normView = resolveTextureView(mat.normal_texture, false, flatNormView, hasNorm);
-        if (normView == VK_NULL_HANDLE) return false;
-
-        bundle.vehicle_material_flags[mi] = packPbrFlags(
-            mat.roughness_factor,
-            mat.metallic_factor,
-            hasBase,
-            hasMr,
-            hasNorm
-        );
-
-        std::cout << "  PBR mat[" << mi << "] '" << mat.name << "': "
-                  << "base=" << (hasBase ? "embedded" : "fallback")
-                  << " mr=" << (hasMr ? "embedded" : "fallback")
-                  << " norm=" << (hasNorm ? "embedded" : "fallback")
-                  << " flags=0x" << std::hex << bundle.vehicle_material_flags[mi] << std::dec << '\n';
-
-        const std::array<VkDescriptorImageInfo, 3> imgs{{
-            {bundle.sampler, baseView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {bundle.sampler, mrView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {bundle.sampler, normView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
-        }};
-        std::array<VkWriteDescriptorSet, 3> writes{};
-        for (std::uint32_t b = 0; b < 3u; ++b) {
-            writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[b].dstSet = bundle.vehicle_material_sets[mi];
-            writes[b].dstBinding = b;
-            writes[b].descriptorCount = 1u;
-            writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[b].pImageInfo = &imgs[b];
-        }
-        vkUpdateDescriptorSets(bundle.device, 3u, writes.data(), 0, nullptr);
-    }
-    return true;
-}
-
-std::string formatMemoryPropertyFlags(VkMemoryPropertyFlags flags) {
-    std::string out;
-    auto append = [&out](const char* name) {
-        if (!out.empty()) {
-            out += '|';
-        }
-        out += name;
-    };
-    if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) append("DEVICE_LOCAL");
-    if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) append("HOST_VISIBLE");
-    if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) append("HOST_COHERENT");
-    if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) append("HOST_CACHED");
-    if (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) append("LAZILY_ALLOCATED");
-    if (out.empty()) {
-        out = "NONE";
-    }
-    return out;
-}
-
-std::uint64_t fnv1a64(std::span<const std::byte> bytes) noexcept {
-    std::uint64_t hash = 14695981039346656037ull;
-    for (std::byte b : bytes) {
-        hash ^= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(b));
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
-
-[[noreturn]] void terminateFatalInFlight(const std::string& message) {
-    std::cerr << "Fatal Vulkan in-flight synchronization failure: " << message << '\n' << std::flush;
-    std::cout << std::flush;
-    std::_Exit(EXIT_FAILURE);
-}
-
-bool uploadIndexedMeshToGpu(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    std::span<const offroad::assets::AssetVertex> vertices,
-    std::span<const std::uint32_t> indices,
-    const std::array<float, 4>& baseColor,
-    const std::array<float, 16>& modelMatrix,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::string& error,
-    std::optional<std::size_t> vehicleNodeIndex = std::nullopt,
-    bool doubleSided = false,
-    bool hostVisibleDirect = false,
-    bool allowReadback = false,
-    VehicleLightRole lightRole = VehicleLightRole::None,
-    std::uint32_t wheelAxisMode = 0
-) {
-    if (vertices.empty() || indices.empty()) {
-        return true;
-    }
-
-    const VkBufferUsageFlags extraUsage = allowReadback
-        ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
-        : 0u;
-    const auto vertexBytes = std::as_bytes(vertices);
-    const auto vertexSpan = std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(vertexBytes.data()),
-        vertexBytes.size()
-    );
-    auto vertexUpload = hostVisibleDirect
-        ? offroad::renderer::VulkanBuffer::createHostVisibleWithData(
-              device,
-              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
-              vertexSpan
-          )
-        : offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
-              device,
-              commandPool,
-              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
-              vertexSpan
-          );
-    if (vertexUpload.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
-        terminateFatalInFlight(vertexUpload.error);
-    }
-    if (vertexUpload.status != offroad::renderer::BufferUploadStatus::Succeeded || !vertexUpload.buffer) {
-        error = "Vertex buffer upload failed: " + vertexUpload.error;
-        return false;
-    }
-
-    const auto indexBytes = std::as_bytes(indices);
-    const auto indexSpan = std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(indexBytes.data()),
-        indexBytes.size()
-    );
-    auto indexUpload = hostVisibleDirect
-        ? offroad::renderer::VulkanBuffer::createHostVisibleWithData(
-              device,
-              VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
-              indexSpan
-          )
-        : offroad::renderer::VulkanBuffer::createDeviceLocalWithData(
-              device,
-              commandPool,
-              VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
-              indexSpan
-          );
-    if (indexUpload.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
-        terminateFatalInFlight(indexUpload.error);
-    }
-    if (indexUpload.status != offroad::renderer::BufferUploadStatus::Succeeded || !indexUpload.buffer) {
-        error = "Index buffer upload failed: " + indexUpload.error;
-        return false;
-    }
-
-    outPrimitives.push_back(UploadedPrimitive{
-        std::move(*vertexUpload.buffer),
-        std::move(*indexUpload.buffer),
-        static_cast<std::uint32_t>(indices.size()),
-        baseColor,
-        modelMatrix,
-        vehicleNodeIndex,
-        doubleSided,
-        hostVisibleDirect,
-        false,
-        fnv1a64(vertexBytes),
-        fnv1a64(indexBytes),
-        false,
-        lightRole,
-        wheelAxisMode
-    });
-    return true;
-}
-
-bool uploadPrimitive(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    const offroad::assets::Asset& asset,
-    const offroad::assets::AssetPrimitive& primitive,
-    const std::array<float, 16>& modelMatrix,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::string& error,
-    std::optional<std::size_t> vehicleNodeIndex = std::nullopt,
-    bool hostVisibleDirect = false,
-    bool allowReadback = false
-) {
-    if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
-        primitive.vertices.empty() || primitive.indices.empty()) {
-        return true;
-    }
-
-    std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
-    bool doubleSided = false;
-    VehicleLightRole lightRole = VehicleLightRole::None;
-    if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
-        const auto& mat = asset.materials[*primitive.material_index];
-        std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), baseColor.begin());
-        doubleSided = mat.double_sided;
-        lightRole = classifyVehicleLightMaterial(mat.name);
-    }
-
-    return uploadIndexedMeshToGpu(
-        device,
-        commandPool,
-        primitive.vertices,
-        primitive.indices,
-        baseColor,
-        modelMatrix,
-        outPrimitives,
-        error,
-        vehicleNodeIndex,
-        doubleSided,
-        hostVisibleDirect,
-        allowReadback,
-        lightRole
-    );
-}
-
-struct PendingMeshUpload {
-    std::span<const offroad::assets::AssetVertex> vertices;
-    std::span<const std::uint32_t> indices;
-    std::array<float, 4> base_color{1.0f, 1.0f, 1.0f, 1.0f};
-    std::array<float, 16> model_matrix{};
-    std::optional<std::size_t> vehicle_node_index;
-    bool double_sided = false;
-    VehicleLightRole light_role = VehicleLightRole::None;
-    std::uint32_t wheel_axis_mode = 0;
-};
-
-bool uploadPendingMeshesBatched(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    std::span<const PendingMeshUpload> pending,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::string& error,
-    bool allowReadback = false
-) {
-    if (pending.empty()) {
-        return true;
-    }
-
-    const VkBufferUsageFlags extraUsage = allowReadback
-        ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
-        : 0u;
-    std::vector<offroad::renderer::BatchedBufferUploadRequest> requests;
-    requests.reserve(pending.size() * 2);
-    for (const auto& item : pending) {
-        if (item.vertices.empty() || item.indices.empty()) {
-            continue;
-        }
-        const auto vBytes = std::as_bytes(item.vertices);
-        const auto iBytes = std::as_bytes(item.indices);
-        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
-            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(vBytes.data()), vBytes.size())
-        });
-        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
-            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(iBytes.data()), iBytes.size())
-        });
-    }
-
-    if (requests.empty()) {
-        return true;
-    }
-
-    auto batchResult = offroad::renderer::VulkanBuffer::createBatchedDeviceLocalWithData(
-        device,
-        commandPool,
-        requests
-    );
-    if (batchResult.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
-        terminateFatalInFlight(batchResult.error);
-    }
-    if (batchResult.status != offroad::renderer::BufferUploadStatus::Succeeded ||
-        batchResult.buffers.size() != requests.size()) {
-        error = "Batched static mesh buffer upload failed: " + batchResult.error;
-        return false;
-    }
-
-    std::size_t bufPairIndex = 0;
-    for (const auto& item : pending) {
-        if (item.vertices.empty() || item.indices.empty()) {
-            continue;
-        }
-        const auto vBytes = std::as_bytes(item.vertices);
-        const auto iBytes = std::as_bytes(item.indices);
-        outPrimitives.push_back(UploadedPrimitive{
-            std::move(batchResult.buffers[bufPairIndex * 2]),
-            std::move(batchResult.buffers[bufPairIndex * 2 + 1]),
-            static_cast<std::uint32_t>(item.indices.size()),
-            item.base_color,
-            item.model_matrix,
-            item.vehicle_node_index,
-            item.double_sided,
-            false,
-            true,
-            fnv1a64(vBytes),
-            fnv1a64(iBytes),
-            false,
-            item.light_role,
-            item.wheel_axis_mode
-        });
-        ++bufPairIndex;
-    }
-    return true;
-}
-
-bool isSocketNodeName(std::string_view name) noexcept {
-    constexpr std::string_view kPrefix = "SOCKET_";
-    if (name.size() < kPrefix.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < kPrefix.size(); ++i) {
-        const unsigned char a = static_cast<unsigned char>(name[i]);
-        const char la = (a >= 'a' && a <= 'z') ? static_cast<char>(a - 'a' + 'A') : static_cast<char>(a);
-        if (la != kPrefix[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void collectAssetPrimitivesRecursive(
-    const offroad::assets::Asset& asset,
-    std::size_t nodeIndex,
-    const std::array<float, 16>& parentModel,
-    std::vector<PendingMeshUpload>& outPending
-) {
-    if (nodeIndex >= asset.nodes.size()) {
-        return;
-    }
-    const auto& node = asset.nodes[nodeIndex];
-    if (node.isCollisionOnly() || isSocketNodeName(node.name)) {
-        return;
-    }
-    const auto worldModel = offroad::renderer::mulMat4(
-        parentModel,
-        offroad::assets::toLocalMatrix(node.transform)
-    );
-
-    if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
-        const auto& mesh = asset.meshes[*node.mesh_index];
-        for (const auto& primitive : mesh.primitives) {
-            if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
-                primitive.vertices.empty() || primitive.indices.empty()) {
-                continue;
-            }
-            PendingMeshUpload item;
-            item.vertices = primitive.vertices;
-            item.indices = primitive.indices;
-            item.model_matrix = worldModel;
-            if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
-                const auto& mat = asset.materials[*primitive.material_index];
-                std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
-                item.double_sided = mat.double_sided;
-                item.light_role = classifyVehicleLightMaterial(mat.name);
-            }
-            outPending.push_back(item);
-        }
-    }
-
-    for (std::size_t childIdx : node.children) {
-        collectAssetPrimitivesRecursive(asset, childIdx, worldModel, outPending);
-    }
-}
-
-bool uploadAssetToGpu(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    const offroad::assets::Asset& asset,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::string& error,
-    bool allowReadback = false
-) {
-    const std::array<float, 16> identity{
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f
-    };
-
-    std::vector<PendingMeshUpload> pending;
-    if (!asset.root_nodes.empty()) {
-        for (std::size_t rootIdx : asset.root_nodes) {
-            collectAssetPrimitivesRecursive(asset, rootIdx, identity, pending);
-        }
-    } else if (!asset.nodes.empty()) {
-        collectAssetPrimitivesRecursive(asset, 0, identity, pending);
-    } else {
-        for (const auto& mesh : asset.meshes) {
-            for (const auto& primitive : mesh.primitives) {
-                if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
-                    primitive.vertices.empty() || primitive.indices.empty()) {
-                    continue;
-                }
-                PendingMeshUpload item;
-                item.vertices = primitive.vertices;
-                item.indices = primitive.indices;
-                item.model_matrix = identity;
-                if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
-                    const auto& mat = asset.materials[*primitive.material_index];
-                    std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
-                    item.double_sided = mat.double_sided;
-                }
-                pending.push_back(item);
-            }
-        }
-    }
-
-    if (pending.empty()) {
-        error = "Asset contains no renderable triangle primitives.";
-        return false;
-    }
-    return uploadPendingMeshesBatched(device, commandPool, pending, outPrimitives, error, allowReadback);
-}
-
-bool transitionImagesToShaderReadOneTime(
-    VkDevice device,
-    VkCommandPool commandPool,
-    VkQueue graphicsQueue,
-    std::span<const VkImageMemoryBarrier> barriers
-) {
-    if (barriers.empty()) {
-        return true;
-    }
-    if (device == VK_NULL_HANDLE || commandPool == VK_NULL_HANDLE || graphicsQueue == VK_NULL_HANDLE) {
-        return false;
-    }
-    VkCommandBufferAllocateInfo cbAi{};
-    cbAi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbAi.commandPool = commandPool;
-    cbAi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbAi.commandBufferCount = 1;
-    VkCommandBuffer oneTimeCmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device, &cbAi, &oneTimeCmd) != VK_SUCCESS) {
-        return false;
-    }
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    bool ok = (vkBeginCommandBuffer(oneTimeCmd, &bi) == VK_SUCCESS);
-    if (ok) {
-        vkCmdPipelineBarrier(
-            oneTimeCmd,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            0, 0, nullptr, 0, nullptr,
-            static_cast<std::uint32_t>(barriers.size()), barriers.data()
-        );
-        ok = (vkEndCommandBuffer(oneTimeCmd) == VK_SUCCESS);
-    }
-    if (ok) {
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &oneTimeCmd;
-        ok = (vkQueueSubmit(graphicsQueue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) &&
-             (vkQueueWaitIdle(graphicsQueue) == VK_SUCCESS);
-    }
-    vkFreeCommandBuffers(device, commandPool, 1, &oneTimeCmd);
-    return ok;
-}
-
-std::uint32_t deriveWheelAxisMode(const offroad::assets::AssetNode& node) noexcept {
-    const auto localMat = offroad::assets::toLocalMatrix(node.transform);
-    if (std::abs(localMat[12]) > 0.1f) {
-        return (localMat[12] < 0.0f) ? 1u : 0u;
-    }
-    return 2u;
-}
-
-bool uploadVehicleNodeRecursive(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    const offroad::vehicle::VehicleHierarchy& vehicle,
-    std::size_t nodeIndex,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::size_t& outUploadedCount,
-    std::string& error,
-    bool hostVisibleDirect,
-    bool allowReadback
-) {
-    const auto& asset = vehicle.asset();
-    if (nodeIndex >= asset.nodes.size()) {
-        return true;
-    }
-    const auto& node = asset.nodes[nodeIndex];
-    if (node.isCollisionOnly() || isSocketNodeName(node.name)) {
-        return true;
-    }
-    if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
-        const auto& mesh = asset.meshes[*node.mesh_index];
-        const std::uint32_t wheelAxisMode = deriveWheelAxisMode(node);
-        for (const auto& primitive : mesh.primitives) {
-            const std::size_t beforeCount = outPrimitives.size();
-            VehicleLightRole matRole = VehicleLightRole::None;
-            if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
-                matRole = classifyVehicleLightMaterial(asset.materials[*primitive.material_index].name);
-            }
-            const std::uint32_t axisMode =
-                (matRole == VehicleLightRole::TireRubber || matRole == VehicleLightRole::ChromeRim)
-                ? wheelAxisMode : 0u;
-            if (!uploadPrimitive(
-                    device,
-                    commandPool,
-                    asset,
-                    primitive,
-                    vehicle.nodeWorldMatrix(nodeIndex),
-                    outPrimitives,
-                    error,
-                    nodeIndex,
-                    hostVisibleDirect,
-                    allowReadback)) {
-                return false;
-            }
-            if (axisMode != 0u && !outPrimitives.empty()) {
-                outPrimitives.back().wheel_axis_mode = axisMode;
-            }
-            outUploadedCount += (outPrimitives.size() - beforeCount);
-        }
-    }
-    for (std::size_t childIdx : node.children) {
-        if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, childIdx, outPrimitives, outUploadedCount, error, hostVisibleDirect, allowReadback)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-struct PendingVehiclePrimitive {
-    const offroad::assets::AssetPrimitive* primitive = nullptr;
-    std::array<float, 4> base_color{1.0f, 1.0f, 1.0f, 1.0f};
-    std::array<float, 16> model_matrix{};
-    std::size_t node_index = 0;
-    bool double_sided = false;
-    VehicleLightRole light_role = VehicleLightRole::None;
-    std::uint32_t wheel_axis_mode = 0;
-    VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
-    std::uint32_t pbr_flags = 0;
-};
-
-void collectVehiclePrimitivesRecursive(
-    const offroad::vehicle::VehicleHierarchy& vehicle,
-    std::size_t nodeIndex,
-    std::vector<PendingVehiclePrimitive>& outPending,
-    const MaterialGpuBundle* materialBundle = nullptr
-) {
-    const auto& asset = vehicle.asset();
-    if (nodeIndex >= asset.nodes.size()) {
-        return;
-    }
-    const auto& node = asset.nodes[nodeIndex];
-    if (node.isCollisionOnly() || isSocketNodeName(node.name)) {
-        return;
-    }
-    if (node.mesh_index.has_value() && *node.mesh_index < asset.meshes.size()) {
-        const auto& mesh = asset.meshes[*node.mesh_index];
-        const std::uint32_t wheelAxisMode = deriveWheelAxisMode(node);
-        for (const auto& primitive : mesh.primitives) {
-            if (primitive.topology != offroad::assets::PrimitiveTopology::Triangles ||
-                primitive.vertices.empty() || primitive.indices.empty()) {
-                continue;
-            }
-            PendingVehiclePrimitive item;
-            item.primitive = &primitive;
-            item.model_matrix = vehicle.nodeWorldMatrix(nodeIndex);
-            item.node_index = nodeIndex;
-            if (primitive.material_index.has_value() && *primitive.material_index < asset.materials.size()) {
-                const std::size_t matIdx = *primitive.material_index;
-                const auto& mat = asset.materials[matIdx];
-                std::copy(std::begin(mat.base_color_factor), std::end(mat.base_color_factor), item.base_color.begin());
-                item.double_sided = mat.double_sided;
-                item.light_role = classifyVehicleLightMaterial(mat.name);
-                if (materialBundle != nullptr && matIdx < materialBundle->vehicle_material_sets.size()) {
-                    item.material_descriptor_set = materialBundle->vehicle_material_sets[matIdx];
-                    item.pbr_flags = materialBundle->vehicle_material_flags[matIdx];
-                }
-            }
-            if (item.light_role == VehicleLightRole::TireRubber || item.light_role == VehicleLightRole::ChromeRim) {
-                item.wheel_axis_mode = wheelAxisMode;
-            }
-            outPending.push_back(item);
-        }
-    }
-    for (std::size_t childIdx : node.children) {
-        collectVehiclePrimitivesRecursive(vehicle, childIdx, outPending, materialBundle);
-    }
-}
-
-bool uploadVehicleBatchedToGpu(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    const offroad::vehicle::VehicleHierarchy& vehicle,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::size_t& outUploadedCount,
-    std::string& error,
-    bool allowReadback,
-    const MaterialGpuBundle* materialBundle = nullptr
-) {
-    outUploadedCount = 0;
-    std::vector<PendingVehiclePrimitive> pending;
-    const auto& asset = vehicle.asset();
-    if (!asset.root_nodes.empty()) {
-        for (std::size_t rootIdx : asset.root_nodes) {
-            collectVehiclePrimitivesRecursive(vehicle, rootIdx, pending, materialBundle);
-        }
-    } else if (!asset.nodes.empty()) {
-        collectVehiclePrimitivesRecursive(vehicle, 0, pending, materialBundle);
-    }
-    if (pending.empty()) {
-        error = "Vehicle asset contains no renderable triangle primitives.";
-        return false;
-    }
-
-    const VkBufferUsageFlags extraUsage = allowReadback
-        ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
-        : 0u;
-    std::vector<offroad::renderer::BatchedBufferUploadRequest> requests;
-    requests.reserve(pending.size() * 2);
-    for (const auto& item : pending) {
-        const auto vBytes = std::as_bytes(std::span<const offroad::assets::AssetVertex>(item.primitive->vertices));
-        const auto iBytes = std::as_bytes(std::span<const std::uint32_t>(item.primitive->indices));
-        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
-            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | extraUsage,
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(vBytes.data()), vBytes.size())
-        });
-        requests.push_back(offroad::renderer::BatchedBufferUploadRequest{
-            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | extraUsage,
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(iBytes.data()), iBytes.size())
-        });
-    }
-
-    auto batchResult = offroad::renderer::VulkanBuffer::createBatchedDeviceLocalWithData(
-        device,
-        commandPool,
-        requests
-    );
-    if (batchResult.status == offroad::renderer::BufferUploadStatus::SessionFatalInFlight) {
-        terminateFatalInFlight(batchResult.error);
-    }
-    if (batchResult.status != offroad::renderer::BufferUploadStatus::Succeeded ||
-        batchResult.buffers.size() != requests.size()) {
-        error = "Batched vehicle buffer upload failed: " + batchResult.error;
-        return false;
-    }
-
-    for (std::size_t i = 0; i < pending.size(); ++i) {
-        const auto& item = pending[i];
-        const auto vBytes = std::as_bytes(std::span<const offroad::assets::AssetVertex>(item.primitive->vertices));
-        const auto iBytes = std::as_bytes(std::span<const std::uint32_t>(item.primitive->indices));
-        outPrimitives.push_back(UploadedPrimitive{
-            std::move(batchResult.buffers[i * 2]),
-            std::move(batchResult.buffers[i * 2 + 1]),
-            static_cast<std::uint32_t>(item.primitive->indices.size()),
-            item.base_color,
-            item.model_matrix,
-            item.node_index,
-            item.double_sided,
-            false,
-            true,
-            fnv1a64(vBytes),
-            fnv1a64(iBytes),
-            false,
-            item.light_role,
-            item.wheel_axis_mode,
-            item.material_descriptor_set,
-            item.pbr_flags
-        });
-    }
-    outUploadedCount = pending.size();
-    return true;
-}
-
-bool uploadVehicleToGpu(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    const offroad::vehicle::VehicleHierarchy& vehicle,
-    std::vector<UploadedPrimitive>& outPrimitives,
-    std::size_t& outUploadedCount,
-    std::string& error,
-    bool hostVisibleDirect,
-    bool allowReadback,
-    const MaterialGpuBundle* materialBundle = nullptr
-) {
-    if (!hostVisibleDirect) {
-        return uploadVehicleBatchedToGpu(
-            device,
-            commandPool,
-            vehicle,
-            outPrimitives,
-            outUploadedCount,
-            error,
-            allowReadback,
-            materialBundle
-        );
-    }
-
-    outUploadedCount = 0;
-    const auto& asset = vehicle.asset();
-    if (!asset.root_nodes.empty()) {
-        for (std::size_t rootIdx : asset.root_nodes) {
-            if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, rootIdx, outPrimitives, outUploadedCount, error, true, allowReadback)) {
-                return false;
-            }
-        }
-    } else if (!asset.nodes.empty()) {
-        if (!uploadVehicleNodeRecursive(device, commandPool, vehicle, 0, outPrimitives, outUploadedCount, error, true, allowReadback)) {
-            return false;
-        }
-    }
-    if (outUploadedCount == 0) {
-        error = "Vehicle asset contains no renderable triangle primitives.";
-        return false;
-    }
-    return true;
-}
-
-bool verifyBufferReadback(
-    offroad::renderer::VulkanDevice& device,
-    offroad::renderer::VulkanCommandPool& commandPool,
-    const char* label,
-    const offroad::renderer::VulkanBuffer& gpuBuffer,
-    std::span<const std::byte> expectedBytes
-) {
-    auto readback = offroad::renderer::VulkanBuffer::readbackBufferData(device, commandPool, gpuBuffer);
-    if (readback.status != offroad::renderer::BufferUploadStatus::Succeeded) {
-        std::cout << "  [READBACK ERROR] " << label << ": " << readback.error << '\n';
-        return false;
-    }
-    const std::uint64_t expectedHash = fnv1a64(expectedBytes);
-    const std::uint64_t actualHash = fnv1a64(std::as_bytes(std::span<const std::uint8_t>(readback.data)));
-    if (readback.data.size() != expectedBytes.size()) {
-        std::cout << "  [MISMATCH] " << label << " size expected=" << expectedBytes.size()
-                  << " actual=" << readback.data.size() << '\n';
-        return false;
-    }
-    for (std::size_t i = 0; i < expectedBytes.size(); ++i) {
-        const auto expByte = std::to_integer<std::uint8_t>(expectedBytes[i]);
-        if (readback.data[i] != expByte) {
-            std::cout << "  [MISMATCH] " << label << " bytes=" << expectedBytes.size()
-                      << " first_diff_offset=" << i
-                      << " expected=0x" << std::hex << static_cast<unsigned>(expByte)
-                      << " actual=0x" << static_cast<unsigned>(readback.data[i])
-                      << " expected_hash=0x" << expectedHash
-                      << " actual_hash=0x" << actualHash << std::dec << '\n';
-            return false;
-        }
-    }
-    std::cout << "  [MATCH] " << label << " bytes=" << expectedBytes.size()
-              << " hash=0x" << std::hex << actualHash << std::dec
-              << " mem=[" << formatMemoryPropertyFlags(gpuBuffer.memoryProperties()) << "]\n";
-    return true;
-}
+using offroad::renderer::MaterialTextureManager;
+using offroad::renderer::PendingMeshUpload;
+using offroad::renderer::PendingVehiclePrimitive;
+using offroad::renderer::TextureArray2DGpu;
+using offroad::renderer::UploadedPrimitive;
+using offroad::renderer::VehicleLightRole;
+using offroad::renderer::classifyVehicleLightMaterial;
+using offroad::renderer::collectVehiclePrimitives;
+using offroad::renderer::formatMemoryPropertyFlags;
+using offroad::renderer::transitionImagesToShaderReadOneTime;
+using offroad::renderer::uploadAssetToGpu;
+using offroad::renderer::uploadIndexedMeshToGpu;
+using offroad::renderer::uploadVehicleToGpu;
+using offroad::renderer::verifyBufferReadback;
 
 std::filesystem::path resolveUserConfigPath(std::string& error) {
     const auto dir = offroad::core::getUserConfigDirectory(&error);
@@ -1864,28 +539,7 @@ int main(int argc, char** argv) {
     offroad::world::GrassCullStats grassCullStats{};
     std::optional<offroad::renderer::VulkanTrackMask> trackMask;
     std::optional<offroad::renderer::VulkanTrackMask> trackProfileMask;
-    struct TreadHeightArrayGpu {
-        VkDevice device = VK_NULL_HANDLE;
-        VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkImageView image_view = VK_NULL_HANDLE;
-        VkSampler sampler = VK_NULL_HANDLE;
-
-        void reset() noexcept {
-            if (device != VK_NULL_HANDLE) {
-                if (sampler != VK_NULL_HANDLE) vkDestroySampler(device, sampler, nullptr);
-                if (image_view != VK_NULL_HANDLE) vkDestroyImageView(device, image_view, nullptr);
-                if (memory != VK_NULL_HANDLE) vkFreeMemory(device, memory, nullptr);
-                if (image != VK_NULL_HANDLE) vkDestroyImage(device, image, nullptr);
-            }
-            device = VK_NULL_HANDLE;
-            image = VK_NULL_HANDLE;
-            memory = VK_NULL_HANDLE;
-            image_view = VK_NULL_HANDLE;
-            sampler = VK_NULL_HANDLE;
-        }
-        ~TreadHeightArrayGpu() { reset(); }
-    } treadHeightArrayGpu;
+    TextureArray2DGpu treadHeightArrayGpu;
     offroad::world::TireTrackSystem tireTrackSystem;
     offroad::world::LagoonIceSystem lagoonIceSystem;
     offroad::world::SnowAccumulationSystem snowAccumulationSystem;
@@ -1945,7 +599,7 @@ int main(int argc, char** argv) {
     std::vector<UploadedPrimitive> uploadedPrimitives;
     std::vector<UploadedPrimitive> dirtClodPrimitives;
     std::vector<UploadedPrimitive> iceSlabPrimitives;
-    MaterialGpuBundle materialBundle;
+    MaterialTextureManager materialBundle;
     std::array<std::vector<UploadedPrimitive>, offroad::vehicle::VehicleRoster::kVehicleCount> vehicleSlotPrimitives{};
     auto activeSlot = [&]() -> offroad::vehicle::VehicleRosterEntry& { return vehicleRoster.active(); };
     auto activeSlotPrimitives = [&]() -> const std::vector<UploadedPrimitive>& {
@@ -3003,7 +1657,7 @@ int main(int argc, char** argv) {
 
         {
             std::string matInitErr;
-            if (!initMaterialDescriptorLayoutAndDefaults(*logicalDevice, *commandPool, 64u, materialBundle, matInitErr)) {
+            if (!materialBundle.initialize(*logicalDevice, *commandPool, 64u, matInitErr)) {
                 std::cerr << "Error initializing PBR material descriptors: " << matInitErr << '\n';
                 return 1;
             }
@@ -3014,7 +1668,7 @@ int main(int argc, char** argv) {
         pipelineConfig.depth_format = depthImage->format();
         pipelineConfig.enable_depth_test = true;
         pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
-        pipelineConfig.material_descriptor_set_layout = materialBundle.layout;
+        pipelineConfig.material_descriptor_set_layout = materialBundle.layout();
 
         auto createStaticMeshVariantPipelines = [&](
             const offroad::renderer::StaticMeshPipelineConfig& baseCfg,
@@ -3646,9 +2300,9 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 uploadedPrimitives[barkIdx].is_tree_template = true;
-                if (materialBundle.tree_bark_set != VK_NULL_HANDLE) {
-                    uploadedPrimitives[barkIdx].material_descriptor_set = materialBundle.tree_bark_set;
-                    uploadedPrimitives[barkIdx].pbr_flags = materialBundle.tree_bark_pbr_flags;
+                if (materialBundle.treeBarkSet() != VK_NULL_HANDLE) {
+                    uploadedPrimitives[barkIdx].material_descriptor_set = materialBundle.treeBarkSet();
+                    uploadedPrimitives[barkIdx].pbr_flags = materialBundle.treeBarkPbrFlags();
                 }
 
                 const std::size_t foliageIdx = uploadedPrimitives.size();
@@ -4079,8 +2733,6 @@ int main(int argc, char** argv) {
         }
 
         {
-            treadHeightArrayGpu.reset();
-            treadHeightArrayGpu.device = logicalDevice->handle();
             constexpr std::uint32_t kTW = offroad::vehicle::BakedWheelTreadMap::kWidth;
             constexpr std::uint32_t kTH = offroad::vehicle::BakedWheelTreadMap::kHeight;
             constexpr std::uint32_t kLayers = 3u;
@@ -4093,127 +2745,22 @@ int main(int argc, char** argv) {
                 }
             }
 
-            VkImageCreateInfo imgInfo{};
-            imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-            imgInfo.imageType = VK_IMAGE_TYPE_2D;
-            imgInfo.format = VK_FORMAT_R8_UNORM;
-            imgInfo.extent = {kTW, kTH, 1u};
-            imgInfo.mipLevels = 1u;
-            imgInfo.arrayLayers = kLayers;
-            imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-            imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-            imgInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-            imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            if (vkCreateImage(treadHeightArrayGpu.device, &imgInfo, nullptr, &treadHeightArrayGpu.image) != VK_SUCCESS) {
-                std::cerr << "Error creating treadHeightArrayGpu image.\n";
-                return 1;
-            }
-            VkMemoryRequirements memReq{};
-            vkGetImageMemoryRequirements(treadHeightArrayGpu.device, treadHeightArrayGpu.image, &memReq);
-            VkPhysicalDeviceMemoryProperties memProps{};
-            vkGetPhysicalDeviceMemoryProperties(logicalDevice->physicalDevice(), &memProps);
-            std::optional<std::uint32_t> memType;
-            for (std::uint32_t mi = 0; mi < memProps.memoryTypeCount; ++mi) {
-                if ((memReq.memoryTypeBits & (1u << mi)) != 0u &&
-                    (memProps.memoryTypes[mi].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
-                    memType = mi;
-                    break;
-                }
-            }
-            if (!memType.has_value()) {
-                std::cerr << "Error finding memory type for treadHeightArrayGpu.\n";
-                return 1;
-            }
-            VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, memReq.size, *memType};
-            if (vkAllocateMemory(treadHeightArrayGpu.device, &allocInfo, nullptr, &treadHeightArrayGpu.memory) != VK_SUCCESS ||
-                vkBindImageMemory(treadHeightArrayGpu.device, treadHeightArrayGpu.image, treadHeightArrayGpu.memory, 0) != VK_SUCCESS) {
-                std::cerr << "Error allocating/binding treadHeightArrayGpu memory.\n";
-                return 1;
-            }
-
-            auto stgRes = offroad::renderer::VulkanBuffer::createHostVisibleWithData(
-                *logicalDevice,
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                combinedPixels
-            );
-            if (stgRes.status != offroad::renderer::BufferUploadStatus::Succeeded || !stgRes.buffer) {
-                std::cerr << "Error creating treadHeightArrayGpu staging buffer: " << stgRes.error << '\n';
-                return 1;
-            }
-            VkCommandBufferAllocateInfo cbAi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, commandPool->handle(), VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-            VkCommandBuffer upCmd = VK_NULL_HANDLE;
-            if (vkAllocateCommandBuffers(logicalDevice->handle(), &cbAi, &upCmd) != VK_SUCCESS) {
-                std::cerr << "Error allocating command buffer for treadHeightArrayGpu.\n";
-                return 1;
-            }
-            VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-            bool upOk = (vkBeginCommandBuffer(upCmd, &cbi) == VK_SUCCESS);
-            if (upOk) {
-                VkImageMemoryBarrier toDst{
-                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                    0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                    treadHeightArrayGpu.image,
-                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kLayers}
-                };
-                vkCmdPipelineBarrier(upCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
-                std::array<VkBufferImageCopy, kLayers> copies{};
-                for (std::uint32_t li = 0; li < kLayers; ++li) {
-                    copies[li].bufferOffset = static_cast<VkDeviceSize>(li) * layerBytes;
-                    copies[li].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, li, 1u};
-                    copies[li].imageExtent = {kTW, kTH, 1u};
-                }
-                vkCmdCopyBufferToImage(upCmd, stgRes.buffer->handle(), treadHeightArrayGpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(copies.size()), copies.data());
-                VkImageMemoryBarrier toRead{
-                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                    treadHeightArrayGpu.image,
-                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kLayers}
-                };
-                vkCmdPipelineBarrier(upCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRead);
-                upOk = (vkEndCommandBuffer(upCmd) == VK_SUCCESS);
-            }
-            if (upOk) {
-                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &upCmd, 0, nullptr};
-                upOk = (vkQueueSubmit(logicalDevice->graphicsQueue(), 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) &&
-                       (vkQueueWaitIdle(logicalDevice->graphicsQueue()) == VK_SUCCESS);
-            }
-            vkFreeCommandBuffers(logicalDevice->handle(), commandPool->handle(), 1, &upCmd);
-            if (!upOk) {
-                std::cerr << "Error uploading treadHeightArrayGpu.\n";
-                return 1;
-            }
-
-            VkImageViewCreateInfo ivInfo{
-                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0,
-                treadHeightArrayGpu.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8_UNORM,
-                {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
-                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kLayers}
-            };
-            if (vkCreateImageView(treadHeightArrayGpu.device, &ivInfo, nullptr, &treadHeightArrayGpu.image_view) != VK_SUCCESS) {
-                std::cerr << "Error creating treadHeightArrayGpu image view.\n";
-                return 1;
-            }
-            VkSamplerCreateInfo sInfo{};
-            sInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-            sInfo.magFilter = VK_FILTER_LINEAR;
-            sInfo.minFilter = VK_FILTER_LINEAR;
-            sInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-            sInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            sInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-            sInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            if (vkCreateSampler(treadHeightArrayGpu.device, &sInfo, nullptr, &treadHeightArrayGpu.sampler) != VK_SUCCESS) {
-                std::cerr << "Error creating treadHeightArrayGpu sampler.\n";
+            std::string treadUploadErr;
+            if (!treadHeightArrayGpu.uploadR8UnormArray(
+                    *logicalDevice,
+                    *commandPool,
+                    kTW,
+                    kTH,
+                    kLayers,
+                    combinedPixels,
+                    treadUploadErr)) {
+                std::cerr << treadUploadErr << '\n';
                 return 1;
             }
 
             VkDescriptorImageInfo treadArrImgInfo{
-                treadHeightArrayGpu.sampler,
-                treadHeightArrayGpu.image_view,
+                treadHeightArrayGpu.sampler(),
+                treadHeightArrayGpu.imageView(),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             };
             std::vector<VkWriteDescriptorSet> tWrites;
@@ -4416,7 +2963,7 @@ int main(int argc, char** argv) {
         for (std::size_t slotIdx = 0; slotIdx < vehicleRoster.size(); ++slotIdx) {
             auto& slot = vehicleRoster.entry(slotIdx);
             std::string matUploadErr;
-            if (!uploadVehicleMaterialSets(*logicalDevice, *commandPool, slot.hierarchy->asset(), materialBundle, matUploadErr)) {
+            if (!materialBundle.uploadVehicleMaterialSets(*logicalDevice, *commandPool, slot.hierarchy->asset(), matUploadErr)) {
                 std::cerr << "Error uploading vehicle PBR textures for '" << slot.spec.display_name
                           << "': " << matUploadErr << '\n';
                 return 1;
@@ -4426,7 +2973,8 @@ int main(int argc, char** argv) {
             if (!uploadVehicleToGpu(
                     *logicalDevice,
                     *commandPool,
-                    *slot.hierarchy,
+                    slot.hierarchy->asset(),
+                    [&slot](std::size_t nodeIdx) { return slot.hierarchy->nodeWorldMatrix(nodeIdx); },
                     vehicleSlotPrimitives[slotIdx],
                     slotPrimCount,
                     vehicleUploadError,
@@ -4497,12 +3045,12 @@ int main(int argc, char** argv) {
 
             std::vector<PendingVehiclePrimitive> expectedVehiclePrims;
             const auto* vHier = activeVehicle();
-            if (vHier && !vHier->asset().root_nodes.empty()) {
-                for (std::size_t rootIdx : vHier->asset().root_nodes) {
-                    collectVehiclePrimitivesRecursive(*vHier, rootIdx, expectedVehiclePrims);
-                }
-            } else if (vHier && !vHier->asset().nodes.empty()) {
-                collectVehiclePrimitivesRecursive(*vHier, 0, expectedVehiclePrims);
+            if (vHier) {
+                collectVehiclePrimitives(
+                    vHier->asset(),
+                    [vHier](std::size_t nodeIdx) { return vHier->nodeWorldMatrix(nodeIdx); },
+                    expectedVehiclePrims
+                );
             }
 
             std::size_t smallIdx = 0;
@@ -4668,7 +3216,7 @@ int main(int argc, char** argv) {
             pipelineConfig.depth_format = depthImage->format();
             pipelineConfig.enable_depth_test = true;
             pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
-            pipelineConfig.material_descriptor_set_layout = materialBundle.layout;
+            pipelineConfig.material_descriptor_set_layout = materialBundle.layout();
 
             std::string pipelineError;
             {
@@ -6915,7 +5463,7 @@ int main(int argc, char** argv) {
             cmd.push_constants.flags[2] = 9u;
             cmd.push_constants.flags[3] = 0u;
             cmd.push_constants.emissive_color[3] = 0.0f;
-            cmd.material_descriptor_set = materialBundle.default_set;
+            cmd.material_descriptor_set = materialBundle.defaultSet();
             std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
             cmd.shadow_pipeline = doubleSidedShadowPipeline->handle();
             cmd.skip_shadow = false;
@@ -7165,7 +5713,7 @@ int main(int argc, char** argv) {
             meshPipeline->layout(),
             drawCommands,
             sceneDescriptorSets[frameIdx],
-            materialBundle.default_set
+            materialBundle.defaultSet()
         };
 
         const offroad::renderer::StaticMeshDrawBatch vehicleDrawBatch{
@@ -7173,7 +5721,7 @@ int main(int argc, char** argv) {
             meshPipeline->layout(),
             vehicleDrawCommands,
             sceneDescriptorSets[frameIdx],
-            materialBundle.default_set
+            materialBundle.defaultSet()
         };
 
         const offroad::renderer::SsrSceneCopyData ssrCopyData{

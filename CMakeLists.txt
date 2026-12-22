@@ -371,6 +371,10 @@ add_library(project_offroad_renderer STATIC
     src/renderer/FpsCounter.hpp
     src/renderer/FreeFlyCamera.cpp
     src/renderer/FreeFlyCamera.hpp
+    src/renderer/MaterialTextureManager.cpp
+    src/renderer/MaterialTextureManager.hpp
+    src/renderer/MeshGpuUploader.cpp
+    src/renderer/MeshGpuUploader.hpp
     src/renderer/StaticMeshMath.cpp
     src/renderer/StaticMeshMath.hpp
     src/renderer/VulkanBuffer.cpp
