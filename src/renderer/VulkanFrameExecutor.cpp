@@ -873,10 +873,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                         continue;
                     }
                     const VkPipeline targetCubePipeline =
-                        (draw.pipeline == envCubemap->double_sided_mesh_pipeline &&
-                         envCubemap->double_sided_mesh_pipeline != VK_NULL_HANDLE)
-                            ? envCubemap->double_sided_mesh_pipeline
-                            : envCubemap->front_cull_mesh_pipeline;
+                        (draw.push_constants.flags[1] != 0u &&
+                         envCubemap->front_cull_terrain_pipeline != VK_NULL_HANDLE)
+                            ? envCubemap->front_cull_terrain_pipeline
+                            : ((draw.push_constants.flags[0] != 0u &&
+                                envCubemap->double_sided_mesh_pipeline != VK_NULL_HANDLE)
+                                   ? envCubemap->double_sided_mesh_pipeline
+                                   : envCubemap->front_cull_mesh_pipeline);
                     if (targetCubePipeline != boundCubePipeline) {
                         ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetCubePipeline);
                         boundCubePipeline = targetCubePipeline;

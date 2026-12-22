@@ -436,7 +436,7 @@ vec2 bubbleRippleGradient(vec2 worldXZ, float bubbleTime, float depth) {
         vec4 ev = bubbleRings.rings[i];
         float rBubble = ev.w;
         if (rBubble <= 0.001) {
-            continue;
+            break; // Rings are packed densely from index 0
         }
         float age = bubbleTime - ev.z;
         float sizeT = clamp((rBubble - 0.015) / (0.095 - 0.015), 0.0, 1.0);
@@ -516,18 +516,24 @@ void main() {
     float waveDamp = 1.0 - iceCover;
     float shoreAlpha = smoothstep(0.0, 0.06, depth);
 
-    // Gate fracture edge breakup strictly to spatial ice/water borders so uniformly freezing water
-    // transitions smoothly without salt-and-pepper confetti noise across the lagoon.
-    vec2 iceTexel = 1.0 / vec2(textureSize(iceStateMap, 0));
-    float iL = texture(iceStateMap, inWaveUV - vec2(iceTexel.x, 0.0)).g;
-    float iR = texture(iceStateMap, inWaveUV + vec2(iceTexel.x, 0.0)).g;
-    float iB = texture(iceStateMap, inWaveUV - vec2(0.0, iceTexel.y)).g;
-    float iT = texture(iceStateMap, inWaveUV + vec2(0.0, iceTexel.y)).g;
-    float borderGrad = smoothstep(0.04, 0.35, abs(iR - iL) + abs(iT - iB));
-    float edgeJitterNoise = (fbmNoise(inWorldPos.xz * 2.15 + vec2(4.3, 8.7)) - 0.5) * 0.22
-                          + (valueNoise(inWorldPos.xz * 6.4) - 0.5) * 0.12;
-    float edgeBand = smoothstep(0.04, 0.38, iceIntact) * (1.0 - smoothstep(0.62, 0.96, iceIntact)) * borderGrad;
-    float iceIntactOrg = clamp(iceIntact + edgeJitterNoise * edgeBand, 0.0, 1.0);
+    // Gate fracture edge breakup strictly to spatial ice/water borders so open water
+    // and interior solid ice skip 4 neighbor texture fetches + FBM noise.
+    float borderGrad = 0.0;
+    float iceIntactOrg = iceIntact;
+    if (iceThickM > 0.003 && iceIntact > 0.02 && iceIntact < 0.98) {
+        vec2 iceTexel = 1.0 / vec2(textureSize(iceStateMap, 0));
+        float iL = texture(iceStateMap, inWaveUV - vec2(iceTexel.x, 0.0)).g;
+        float iR = texture(iceStateMap, inWaveUV + vec2(iceTexel.x, 0.0)).g;
+        float iB = texture(iceStateMap, inWaveUV - vec2(0.0, iceTexel.y)).g;
+        float iT = texture(iceStateMap, inWaveUV + vec2(0.0, iceTexel.y)).g;
+        borderGrad = smoothstep(0.04, 0.35, abs(iR - iL) + abs(iT - iB));
+        if (borderGrad > 0.001) {
+            float edgeJitterNoise = (fbmNoise(inWorldPos.xz * 2.15 + vec2(4.3, 8.7)) - 0.5) * 0.22
+                                  + (valueNoise(inWorldPos.xz * 6.4) - 0.5) * 0.12;
+            float edgeBand = smoothstep(0.04, 0.38, iceIntact) * (1.0 - smoothstep(0.62, 0.96, iceIntact)) * borderGrad;
+            iceIntactOrg = clamp(iceIntact + edgeJitterNoise * edgeBand, 0.0, 1.0);
+        }
+    }
     float iceMask = smoothstep(0.003, 0.032, iceThickM) * smoothstep(0.10, 0.62, iceIntactOrg);
     float thickT = clamp((iceThickCm - 1.5) / 14.5, 0.0, 1.0);
     float iceAlpha = mix(0.76, 0.98, thickT) * shoreAlpha;
@@ -540,78 +546,85 @@ void main() {
     // at water_level_y and only displays bare/lightly-dusted ice or exposed ice inside deep cleared ruts.
     float snowShoreFeather = shoreAlpha;
 
-    vec2 texel = 1.0 / vec2(textureSize(waterWaveMap, 0));
-    float worldStepX = 1.0 / max(pc.waterParams.w * float(textureSize(waterWaveMap, 0).x), 0.01);
-    float worldStepZ = 1.0 / max(pc.domainAndTime.x * float(textureSize(waterWaveMap, 0).y), 0.01);
-
-    float hL = texture(waterWaveMap, inWaveUV - vec2(texel.x, 0.0)).r;
-    float hR = texture(waterWaveMap, inWaveUV + vec2(texel.x, 0.0)).r;
-    float hB = texture(waterWaveMap, inWaveUV - vec2(0.0, texel.y)).r;
-    float hT = texture(waterWaveMap, inWaveUV + vec2(0.0, texel.y)).r;
-
-    float t = pc.domainAndTime.y;
-    vec2 windGrad = vec2(0.0);
-    vec2 bubbleGrad = vec2(0.0);
-    if (waveDamp > 0.001) {
-        windGrad = windRippleGradient(inWorldPos.xz, depth) * waveDamp;
-        bubbleGrad = bubbleRippleGradient(inWorldPos.xz, pc.domainAndTime.w, depth) * waveDamp;
-    }
-
-    vec3 n = normalize(vec3(
-        ((hL - hR) / (2.0 * worldStepX)) * waveDamp + windGrad.x + bubbleGrad.x,
-        1.0,
-        ((hB - hT) / (2.0 * worldStepZ)) * waveDamp + windGrad.y + bubbleGrad.y
-    ));
-
-    float ndotl = max(dot(n, lightDir), 0.0);
-    float shadow = (ndotl > 0.0) ? computeShadowFactor(inShadowCoord, n, lightDir) : 1.0;
-
-    // Fresnel (Schlick)
-    float fresnel = 0.03 + 0.97 * pow(1.0 - max(dot(n, viewDir), 0.0), 5.0);
-
-    // Depth-based water absorption (shallow clear olive-teal -> deeper cool teal)
+    // Depth-based water absorption (needed both for open water and thin-ice glaze tint)
     float absorb = 1.0 - exp(-depth * 1.65);
     vec3 shallowColor = vec3(0.11, 0.23, 0.21);
     vec3 deepColor = vec3(0.03, 0.09, 0.11);
     vec3 waterBody = mix(shallowColor, deepColor, absorb);
 
-    vec3 skyReflect = vec3(0.32, 0.44, 0.56);
-    float spec = pow(max(dot(n, halfVec), 0.0), 72.0) * shadow * 0.65;
+    float ndotl = 0.0;
+    float shadow = 1.0;
+    vec3 color = vec3(0.0);
+    float alpha = 0.0;
 
-    vec3 litBody = waterBody * (vec3(0.14, 0.17, 0.18) + vec3(0.95, 0.92, 0.86) * (0.85 * ndotl * shadow));
-    vec3 color = mix(litBody, skyReflect, fresnel * 0.72) + vec3(1.0, 0.96, 0.88) * spec;
+    // Skip open-water wave taps, foam Voronoi/FBM, and water lighting when solid ice covers the pixel.
+    if (iceMask < 0.999) {
+        vec2 texel = 1.0 / vec2(textureSize(waterWaveMap, 0));
+        float worldStepX = 1.0 / max(pc.waterParams.w * float(textureSize(waterWaveMap, 0).x), 0.01);
+        float worldStepZ = 1.0 / max(pc.domainAndTime.x * float(textureSize(waterWaveMap, 0).y), 0.01);
 
-    // Dynamic persistent foam only (zero static shoreline foam at rest)
-    float simFoam = texture(waterWaveMap, inWaveUV).b;
-    float baseFoam = clamp(simFoam * pc.domainAndTime.z, 0.0, 1.0);
+        float hL = texture(waterWaveMap, inWaveUV - vec2(texel.x, 0.0)).r;
+        float hR = texture(waterWaveMap, inWaveUV + vec2(texel.x, 0.0)).r;
+        float hB = texture(waterWaveMap, inWaveUV - vec2(0.0, texel.y)).r;
+        float hT = texture(waterWaveMap, inWaveUV + vec2(0.0, texel.y)).r;
 
-    float foam = 0.0;
-    vec3 foamColor = vec3(0.0);
-    if (baseFoam > 0.015) {
-        float patC = foamPattern(inWorldPos.xz, t);
-        // Eroded smoothstep threshold: sparse bubble clusters at low baseFoam (0.15-0.35), denser in deep wading
-        float threshLow = 0.52 - baseFoam * 0.42;
-        float threshHigh = 0.72 - baseFoam * 0.32;
-        float foamDensity = mix(0.55, 0.78, smoothstep(0.15, 0.60, baseFoam));
-        foam = smoothstep(threshLow, threshHigh, patC) * smoothstep(0.015, 0.12, baseFoam) * foamDensity;
-
-        // Gate 3x Voronoi/FBM normal perturbation to stronger wake foam (baseFoam > 0.10)
-        vec3 nFoam = n;
-        if (baseFoam > 0.10) {
-            const float eps = 0.035;
-            float patX = foamPattern(inWorldPos.xz + vec2(eps, 0.0), t);
-            float patZ = foamPattern(inWorldPos.xz + vec2(0.0, eps), t);
-            nFoam = normalize(n + vec3((patC - patX) * 2.2, 0.0, (patC - patZ) * 2.2));
+        float t = pc.domainAndTime.y;
+        vec2 windGrad = vec2(0.0);
+        vec2 bubbleGrad = vec2(0.0);
+        if (waveDamp > 0.001) {
+            windGrad = windRippleGradient(inWorldPos.xz, depth) * waveDamp;
+            bubbleGrad = bubbleRippleGradient(inWorldPos.xz, pc.domainAndTime.w, depth) * waveDamp;
         }
-        float foamNdotL = max(dot(nFoam, lightDir), 0.0);
-        vec3 foamAmbient = vec3(0.30, 0.36, 0.40);
-        vec3 foamSun = vec3(0.95, 0.92, 0.85) * (foamNdotL * shadow * 0.72);
-        foamColor = vec3(0.84, 0.87, 0.88) * (foamAmbient + foamSun);
+
+        vec3 n = normalize(vec3(
+            ((hL - hR) / (2.0 * worldStepX)) * waveDamp + windGrad.x + bubbleGrad.x,
+            1.0,
+            ((hB - hT) / (2.0 * worldStepZ)) * waveDamp + windGrad.y + bubbleGrad.y
+        ));
+
+        ndotl = max(dot(n, lightDir), 0.0);
+        shadow = (ndotl > 0.0) ? computeShadowFactor(inShadowCoord, n, lightDir) : 1.0;
+
+        // Fresnel (Schlick)
+        float fresnel = 0.03 + 0.97 * pow(1.0 - max(dot(n, viewDir), 0.0), 5.0);
+
+        vec3 skyReflect = vec3(0.32, 0.44, 0.56);
+        float spec = pow(max(dot(n, halfVec), 0.0), 72.0) * shadow * 0.65;
+
+        vec3 litBody = waterBody * (vec3(0.14, 0.17, 0.18) + vec3(0.95, 0.92, 0.86) * (0.85 * ndotl * shadow));
+        color = mix(litBody, skyReflect, fresnel * 0.72) + vec3(1.0, 0.96, 0.88) * spec;
+
+        // Dynamic persistent foam only (zero static shoreline foam at rest)
+        float simFoam = texture(waterWaveMap, inWaveUV).b;
+        float baseFoam = clamp(simFoam * pc.domainAndTime.z, 0.0, 1.0);
+
+        float foam = 0.0;
+        vec3 foamColor = vec3(0.0);
+        if (baseFoam > 0.015) {
+            float patC = foamPattern(inWorldPos.xz, t);
+            // Eroded smoothstep threshold: sparse bubble clusters at low baseFoam (0.15-0.35), denser in deep wading
+            float threshLow = 0.52 - baseFoam * 0.42;
+            float threshHigh = 0.72 - baseFoam * 0.32;
+            float foamDensity = mix(0.55, 0.78, smoothstep(0.15, 0.60, baseFoam));
+            foam = smoothstep(threshLow, threshHigh, patC) * smoothstep(0.015, 0.12, baseFoam) * foamDensity;
+
+            // Gate 3x Voronoi/FBM normal perturbation to stronger wake foam (baseFoam > 0.10)
+            vec3 nFoam = n;
+            if (baseFoam > 0.10) {
+                const float eps = 0.035;
+                float patX = foamPattern(inWorldPos.xz + vec2(eps, 0.0), t);
+                float patZ = foamPattern(inWorldPos.xz + vec2(0.0, eps), t);
+                nFoam = normalize(n + vec3((patC - patX) * 2.2, 0.0, (patC - patZ) * 2.2));
+            }
+            float foamNdotL = max(dot(nFoam, lightDir), 0.0);
+            vec3 foamAmbient = vec3(0.30, 0.36, 0.40);
+            vec3 foamSun = vec3(0.95, 0.92, 0.85) * (foamNdotL * shadow * 0.72);
+            foamColor = vec3(0.84, 0.87, 0.88) * (foamAmbient + foamSun);
+        }
+
+        color = mix(color, foamColor, foam);
+        alpha = clamp(mix(0.42, 0.90, max(absorb, fresnel * 0.6)) + foam * 0.28, 0.0, 0.96) * shoreAlpha;
     }
-
-    color = mix(color, foamColor, foam);
-
-    float alpha = clamp(mix(0.42, 0.90, max(absorb, fresnel * 0.6)) + foam * 0.28, 0.0, 0.96) * shoreAlpha;
 
     if (iceMask > 0.001) {
         float frostNoise = fbmNoise(inWorldPos.xz * 1.85);

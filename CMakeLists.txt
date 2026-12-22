@@ -555,6 +555,30 @@ foreach(SHADER_SRC IN LISTS PROJECT_OFFROAD_SHADER_SOURCES)
     list(APPEND PROJECT_OFFROAD_SHADER_OUTPUTS "${SHADER_SPV}")
 endforeach()
 
+set(PROJECT_OFFROAD_STATIC_MESH_FRAG "${CMAKE_CURRENT_SOURCE_DIR}/shaders/static_mesh.frag")
+set(PROJECT_OFFROAD_STATIC_MESH_VARIANTS
+    "static_mesh_terrain.frag.spv:SHADER_VARIANT_TERRAIN"
+    "static_mesh_vehicle_refl.frag.spv:SHADER_VARIANT_VEHICLE_REFL"
+    "static_mesh_vehicle_std.frag.spv:SHADER_VARIANT_VEHICLE_STD"
+    "static_mesh_prop_opaque.frag.spv:SHADER_VARIANT_PROP_OPAQUE"
+    "static_mesh_prop_fade.frag.spv:SHADER_VARIANT_PROP_FADE"
+)
+foreach(VARIANT_ENTRY IN LISTS PROJECT_OFFROAD_STATIC_MESH_VARIANTS)
+    string(REPLACE ":" ";" VARIANT_PAIR "${VARIANT_ENTRY}")
+    list(GET VARIANT_PAIR 0 VARIANT_OUT_NAME)
+    list(GET VARIANT_PAIR 1 VARIANT_DEFINE)
+    set(VARIANT_SPV "${CMAKE_CURRENT_BINARY_DIR}/shaders/${VARIANT_OUT_NAME}")
+    add_custom_command(
+        OUTPUT "${VARIANT_SPV}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        COMMAND "${GLSLC_EXECUTABLE}" -O "-D${VARIANT_DEFINE}=1" "${PROJECT_OFFROAD_STATIC_MESH_FRAG}" -o "${VARIANT_SPV}"
+        DEPENDS "${PROJECT_OFFROAD_STATIC_MESH_FRAG}"
+        COMMENT "Compiling GLSL shader variant ${VARIANT_OUT_NAME} (${VARIANT_DEFINE})"
+        VERBATIM
+    )
+    list(APPEND PROJECT_OFFROAD_SHADER_OUTPUTS "${VARIANT_SPV}")
+endforeach()
+
 add_custom_target(project_offroad_shaders ALL
     DEPENDS ${PROJECT_OFFROAD_SHADER_OUTPUTS}
 )

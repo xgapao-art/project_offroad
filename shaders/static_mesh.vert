@@ -93,6 +93,16 @@ float evaluateRutDisplacement(vec2 worldXZ, float sandF) {
     return -trough * maxTroughDepth + berm * maxBermHeight;
 }
 
+float evaluateRutHeightFast(vec2 worldXZ, float sandF) {
+    vec2 uv = (worldXZ - vec2(-100.0)) / 200.0;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return 0.0;
+    }
+    float d = sampleTrackDepthVert(uv);
+    float trough = smoothstep(0.06, 0.82, d);
+    return -trough * mix(0.08, 0.17, sandF);
+}
+
 float smaxC1(float a, float b, float k) {
     float h = max(k - abs(a - b), 0.0) / k;
     return max(a, b) + h * h * k * 0.25;
@@ -185,6 +195,14 @@ float evaluateSnowDisplacement(vec2 worldXZ, float snowDepth, float slopeSnow, f
     return h * slopeSnow * aboveWater;
 }
 
+// Single-tap neighbor height for finite-difference normals (cuts snow vertex fetches from 65 -> 17)
+float evaluateSnowHeightFast(vec2 worldXZ, float snowDepth, float slopeSnow, float aboveWater) {
+    vec2 snowUV = clamp((worldXZ - vec2(-100.0)) / 200.0, 0.0, 1.0);
+    vec3 s = textureLod(snowMaskMap, snowUV, 0.0).rgb;
+    float h = snowDepth * (1.0 - s.r * 0.92) + s.b * 0.90;
+    return h * slopeSnow * aboveWater;
+}
+
 void main() {
     vec4 worldPos = pc.model * vec4(inPosition, 1.0);
     vec3 worldNormal = normalize(mat3(pc.model) * inNormal);
@@ -236,14 +254,14 @@ void main() {
         if (abs(disp) > 1.0e-4) {
             worldPos.y += disp;
             float eps = 0.25 + clamp(snowDepth * 0.20, 0.0, 0.30);
-            float dX0 = (rutActive ? evaluateRutDisplacement(worldPos.xz + vec2(-eps, 0.0), sandF) * rutWeight : 0.0)
-                      + (snowActive ? evaluateSnowDisplacement(worldPos.xz + vec2(-eps, 0.0), snowDepth, slopeSnow, aboveWater) : 0.0);
-            float dX1 = (rutActive ? evaluateRutDisplacement(worldPos.xz + vec2( eps, 0.0), sandF) * rutWeight : 0.0)
-                      + (snowActive ? evaluateSnowDisplacement(worldPos.xz + vec2( eps, 0.0), snowDepth, slopeSnow, aboveWater) : 0.0);
-            float dZ0 = (rutActive ? evaluateRutDisplacement(worldPos.xz + vec2(0.0, -eps), sandF) * rutWeight : 0.0)
-                      + (snowActive ? evaluateSnowDisplacement(worldPos.xz + vec2(0.0, -eps), snowDepth, slopeSnow, aboveWater) : 0.0);
-            float dZ1 = (rutActive ? evaluateRutDisplacement(worldPos.xz + vec2(0.0,  eps), sandF) * rutWeight : 0.0)
-                      + (snowActive ? evaluateSnowDisplacement(worldPos.xz + vec2(0.0,  eps), snowDepth, slopeSnow, aboveWater) : 0.0);
+            float dX0 = (rutActive ? evaluateRutHeightFast(worldPos.xz + vec2(-eps, 0.0), sandF) * rutWeight : 0.0)
+                      + (snowActive ? evaluateSnowHeightFast(worldPos.xz + vec2(-eps, 0.0), snowDepth, slopeSnow, aboveWater) : 0.0);
+            float dX1 = (rutActive ? evaluateRutHeightFast(worldPos.xz + vec2( eps, 0.0), sandF) * rutWeight : 0.0)
+                      + (snowActive ? evaluateSnowHeightFast(worldPos.xz + vec2( eps, 0.0), snowDepth, slopeSnow, aboveWater) : 0.0);
+            float dZ0 = (rutActive ? evaluateRutHeightFast(worldPos.xz + vec2(0.0, -eps), sandF) * rutWeight : 0.0)
+                      + (snowActive ? evaluateSnowHeightFast(worldPos.xz + vec2(0.0, -eps), snowDepth, slopeSnow, aboveWater) : 0.0);
+            float dZ1 = (rutActive ? evaluateRutHeightFast(worldPos.xz + vec2(0.0,  eps), sandF) * rutWeight : 0.0)
+                      + (snowActive ? evaluateSnowHeightFast(worldPos.xz + vec2(0.0,  eps), snowDepth, slopeSnow, aboveWater) : 0.0);
             vec3 gradWorld = vec3((dX1 - dX0) / (2.0 * eps), 0.0, (dZ1 - dZ0) / (2.0 * eps));
             vec3 tangentGrad = gradWorld - worldNormal * dot(worldNormal, gradWorld);
             worldNormal = normalize(worldNormal - tangentGrad);

@@ -109,6 +109,7 @@ struct EnvCubemapPassData {
     std::uint32_t face_start = 0;
     std::uint32_t face_count = 1;
     VkPipeline front_cull_mesh_pipeline = VK_NULL_HANDLE;
+    VkPipeline front_cull_terrain_pipeline = VK_NULL_HANDLE;
     VkPipeline double_sided_mesh_pipeline = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 6> scene_descriptor_sets{};
     std::array<VkDescriptorSet, 6> water_descriptor_sets{};

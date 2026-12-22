@@ -1,5 +1,43 @@
 #version 450
 
+#if defined(SHADER_VARIANT_TERRAIN)
+    #define ENABLE_DISCARD 0
+    #define ENABLE_TERRAIN 1
+    #define ENABLE_VEHICLE 0
+    #define ENABLE_SSR     0
+    #define ENABLE_PROPS   0
+#elif defined(SHADER_VARIANT_VEHICLE_REFL)
+    #define ENABLE_DISCARD 0
+    #define ENABLE_TERRAIN 0
+    #define ENABLE_VEHICLE 1
+    #define ENABLE_SSR     1
+    #define ENABLE_PROPS   0
+#elif defined(SHADER_VARIANT_VEHICLE_STD)
+    #define ENABLE_DISCARD 0
+    #define ENABLE_TERRAIN 0
+    #define ENABLE_VEHICLE 1
+    #define ENABLE_SSR     0
+    #define ENABLE_PROPS   0
+#elif defined(SHADER_VARIANT_PROP_OPAQUE)
+    #define ENABLE_DISCARD 0
+    #define ENABLE_TERRAIN 0
+    #define ENABLE_VEHICLE 0
+    #define ENABLE_SSR     0
+    #define ENABLE_PROPS   1
+#elif defined(SHADER_VARIANT_PROP_FADE)
+    #define ENABLE_DISCARD 1
+    #define ENABLE_TERRAIN 0
+    #define ENABLE_VEHICLE 0
+    #define ENABLE_SSR     0
+    #define ENABLE_PROPS   1
+#else
+    #define ENABLE_DISCARD 1
+    #define ENABLE_TERRAIN 1
+    #define ENABLE_VEHICLE 1
+    #define ENABLE_SSR     1
+    #define ENABLE_PROPS   1
+#endif
+
 layout(location = 0) in vec3 inNormal;
 layout(location = 1) in vec4 inBaseColor;
 layout(location = 2) in vec4 inShadowCoord;
@@ -626,6 +664,7 @@ float fbm3D(vec3 p) {
 }
 
 void main() {
+#if ENABLE_DISCARD
     if ((pc.flags.w & 0x40u) != 0u) {
         float fadeAlpha = float((pc.flags.w >> 24u) & 0xFFu) / 255.0;
         const mat4 bayer4 = mat4(
@@ -640,6 +679,7 @@ void main() {
             discard;
         }
     }
+#endif
 
     vec3 geomNormal = normalize(inNormal);
     if (pc.flags.x != 0u && !gl_FrontFacing) {
@@ -711,6 +751,7 @@ void main() {
     float terrainSnowWet = scene.snowParams.y;
     float terrainSnowCompacted = 0.0;
     float terrainMudSlipGloss = 0.0;
+#if ENABLE_TERRAIN
     if (pc.flags.y != 0u) {
         float snowDepth = scene.snowParams.x;
         float aboveWater = 1.0;
@@ -937,6 +978,7 @@ void main() {
             }
         }
     }
+#endif
 
     // Extract wheel-local polar coordinates when rendering wheels (pc.flags.z == 3u or 4u)
     bool isWheelRimHole = false;
@@ -944,6 +986,7 @@ void main() {
     float rimRustMask = 0.0;
     float rimBoltMask = 0.0;
     float tireRoughness = hasMrTex ? pbrRoughness : 0.88;
+#if ENABLE_VEHICLE
     if (pc.flags.z == 3u || pc.flags.z == 4u) {
         vec2 wPlane = inLocalPos.yz;
         float wAxial = inLocalPos.x;
@@ -1301,14 +1344,22 @@ void main() {
         pbrRoughness = mix(mix(pbrRoughness, (pc.flags.z == 1u) ? 0.14 : 0.24, effectiveWetness), mudRough, mudMask);
         pbrMetallic = mix(pbrMetallic, 0.0, mudMask);
     }
+#else
+    float effectiveWetness = 0.0;
+    float mudMask = 0.0;
+    bool isEmissiveLit = max(pc.emissiveColor.r, max(pc.emissiveColor.g, pc.emissiveColor.b)) > 0.05;
+#endif
 
     // Sub-zero frost / rime on procedural maple trees (matches grass.frag cold-frost curve).
     // 6u/7u = standing/bending bark & leaves (with vertex wind sway in static_mesh.vert);
     // 8u/9u = uprooted/fractured/falling bark & leaves (no canopy wind sway, identical frost & snow).
-    bool isTreeBark = (pc.flags.z == 6u || pc.flags.z == 8u);
-    bool isTreeLeaf = (pc.flags.z == 7u || pc.flags.z == 9u);
-    float treeColdFrost = (isTreeBark || isTreeLeaf) ? clamp(scene.treeFrostParams.x, 0.0, 1.0) : 0.0;
+    bool isTreeBark = false;
+    bool isTreeLeaf = false;
     float barkRidgeCatch = 1.0;
+#if ENABLE_PROPS
+    isTreeBark = (pc.flags.z == 6u || pc.flags.z == 8u);
+    isTreeLeaf = (pc.flags.z == 7u || pc.flags.z == 9u);
+    float treeColdFrost = (isTreeBark || isTreeLeaf) ? clamp(scene.treeFrostParams.x, 0.0, 1.0) : 0.0;
     if (isTreeBark) {
         float barkLuma = dot(baseAlbedo, vec3(0.299, 0.587, 0.114));
         // Calibrated to linearized maple bark (#3F3730..#8F8476 sRGB -> ~0.04..0.24 linear luma)
@@ -1327,9 +1378,11 @@ void main() {
         baseAlbedo = mix(baseAlbedo, leafFrostCol, 0.72 * treeColdFrost);
         pbrRoughness = mix(pbrRoughness, 0.88, treeColdFrost * 0.65);
     }
+#endif
 
     // Upward-facing ambient snow (vehicle, props, intact terrain clods, trees) + front plow wash
     float modelSnowMask = 0.0;
+#if ENABLE_PROPS || ENABLE_VEHICLE
     bool isIntactDirtClod = (pc.flags.z == 5u && (pc.flags.w & 0x1u) == 0u);
     bool snowEligibleObj = (pc.flags.z != 5u) || isIntactDirtClod;
     float grillePack = (pc.emissiveColor.w > 0.5) ? scene.vehicleBoundsMin.w : 0.0;
@@ -1477,7 +1530,9 @@ void main() {
             pbrMetallic = mix(pbrMetallic, 0.0, modelSnowMask);
         }
     }
+#endif
 
+#if ENABLE_VEHICLE
     // Phase 1 impact paint scuff, bare-metal exposure, and crevice darkening on ALL dented body panels (trim=0u & paint=1u)
     if (inDamageScuff > 0.02 && pc.emissiveColor.w > 0.5 && (pc.flags.z == 0u || pc.flags.z == 1u)) {
         float scratchN = valueNoise2D(inLocalPos.xz * 24.0 + inLocalPos.y * 17.0);
@@ -1489,6 +1544,7 @@ void main() {
         pbrRoughness = mix(pbrRoughness, 0.52, scuffMask * 0.72);
         pbrMetallic = mix(pbrMetallic, 0.58, scuffMask * 0.75);
     }
+#endif
 
     float ndotl = max(dot(shadingNormal, lightDir), 0.0);
 
@@ -1512,6 +1568,7 @@ void main() {
     vec3 emissiveContrib = isEmissiveLit ? (tintedEmissive * (1.0 - lightOcclusion)) : pc.emissiveColor.rgb;
     float diffuseMetalAtten = (pc.emissiveColor.w > 0.5 && pc.flags.z != 3u) ? (1.0 - pbrMetallic * 0.82) : 1.0;
     vec3 lit = baseAlbedo * diffuseMetalAtten * (ambient + sunColor * (0.90 * ndotl * shadow + snowWrap * mix(0.35, 1.0, shadow))) * effSlopeFactor + emissiveContrib;
+#if ENABLE_TERRAIN
     if (terrainSnowMask > 0.01) {
         vec3 Vs = normalize(scene.cameraPos.xyz - inWorldPos);
         vec3 Hs = normalize(lightDir + Vs);
@@ -1526,7 +1583,9 @@ void main() {
         float NdotHm = max(dot(shadingNormal, Hm), 0.0);
         lit += sunColor * (pow(NdotHm, 28.0) * 0.14 * terrainMudSlipGloss * ndotl * shadow);
     }
+#endif
 
+#if ENABLE_VEHICLE
     if (pc.flags.z == 4u || (pc.emissiveColor.w > 0.5 && pc.flags.z == 0u && (effectiveWetness > 0.01 || pbrMetallic > 0.15 || hasMrTex || hasNormTex))) {
         // Tire lugs, wet plastics, and PBR metallic/trim/checker-plate/light-lens specular & env reflections
         vec3 V = normalize(scene.cameraPos.xyz - inWorldPos);
@@ -1559,7 +1618,9 @@ void main() {
                 + sunColor * F * (pow(NdotH, specPow) * specStrength * ndotl * shadow);
         }
     }
+#endif
 
+#if ENABLE_SSR
     if ((pc.flags.z == 1u || pc.flags.z == 2u || pc.flags.z == 3u) && !isWheelRimHole && !isWheelDarkIron) {
         bool isBodyPaint = (pc.flags.z == 1u);
         bool isGlass = (pc.flags.z == 2u);
@@ -1728,6 +1789,7 @@ void main() {
             lit = lit * (1.0 - envWeight * 0.50) + finalEnv * envWeight + sunSpec;
         }
     }
+#endif
 
     outColor = vec4(lit, inBaseColor.a);
 }

@@ -2041,6 +2041,33 @@ int main(int argc, char** argv) {
     std::optional<offroad::renderer::VulkanMeshPipeline> meshPipeline;
     std::optional<offroad::renderer::VulkanMeshPipeline> doubleSidedMeshPipeline;
     std::optional<offroad::renderer::VulkanMeshPipeline> cubemapMeshPipeline;
+    struct StaticMeshVariantPipelines {
+        std::optional<offroad::renderer::VulkanMeshPipeline> terrain;
+        std::optional<offroad::renderer::VulkanMeshPipeline> vehicle_refl;
+        std::optional<offroad::renderer::VulkanMeshPipeline> vehicle_refl_ds;
+        std::optional<offroad::renderer::VulkanMeshPipeline> vehicle_std;
+        std::optional<offroad::renderer::VulkanMeshPipeline> vehicle_std_ds;
+        std::optional<offroad::renderer::VulkanMeshPipeline> prop_opaque;
+        std::optional<offroad::renderer::VulkanMeshPipeline> prop_opaque_ds;
+        std::optional<offroad::renderer::VulkanMeshPipeline> prop_fade;
+        std::optional<offroad::renderer::VulkanMeshPipeline> prop_fade_ds;
+        std::optional<offroad::renderer::VulkanMeshPipeline> cubemap_terrain;
+        std::optional<offroad::renderer::VulkanMeshPipeline> cubemap_prop;
+
+        void reset() noexcept {
+            terrain.reset();
+            vehicle_refl.reset();
+            vehicle_refl_ds.reset();
+            vehicle_std.reset();
+            vehicle_std_ds.reset();
+            prop_opaque.reset();
+            prop_opaque_ds.reset();
+            prop_fade.reset();
+            prop_fade_ds.reset();
+            cubemap_terrain.reset();
+            cubemap_prop.reset();
+        }
+    } meshVariants;
     std::optional<offroad::renderer::VulkanOverlayPipeline> overlayPipeline;
     std::vector<offroad::renderer::VulkanBuffer> overlayVertexBuffers;
     std::optional<offroad::renderer::VulkanSmokePipeline> smokePipeline;
@@ -3453,7 +3480,48 @@ int main(int argc, char** argv) {
         pipelineConfig.descriptor_set_layout = sceneDescriptors.layout;
         pipelineConfig.material_descriptor_set_layout = materialBundle.layout;
 
+        auto createStaticMeshVariantPipelines = [&](
+            const offroad::renderer::StaticMeshPipelineConfig& baseCfg,
+            std::string& err
+        ) -> bool {
+            const auto shaderDir = fragShaderPath.parent_path();
+            const auto terrainFrag = shaderDir / "static_mesh_terrain.frag.spv";
+            const auto vehReflFrag = shaderDir / "static_mesh_vehicle_refl.frag.spv";
+            const auto vehStdFrag = shaderDir / "static_mesh_vehicle_std.frag.spv";
+            const auto propOpaqueFrag = shaderDir / "static_mesh_prop_opaque.frag.spv";
+            const auto propFadeFrag = shaderDir / "static_mesh_prop_fade.frag.spv";
+
+            auto makePipe = [&](
+                std::optional<offroad::renderer::VulkanMeshPipeline>& dst,
+                const std::filesystem::path& fragPath,
+                VkCullModeFlags cullMode
+            ) -> bool {
+                auto cfg = baseCfg;
+                cfg.cull_mode = cullMode;
+                dst = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+                    logicalDevice->handle(), vertShaderPath, fragPath, cfg, err
+                );
+                return dst.has_value();
+            };
+
+            return makePipe(meshVariants.terrain,         terrainFrag,    VK_CULL_MODE_BACK_BIT) &&
+                   makePipe(meshVariants.vehicle_refl,    vehReflFrag,    VK_CULL_MODE_BACK_BIT) &&
+                   makePipe(meshVariants.vehicle_refl_ds, vehReflFrag,    VK_CULL_MODE_NONE) &&
+                   makePipe(meshVariants.vehicle_std,     vehStdFrag,     VK_CULL_MODE_BACK_BIT) &&
+                   makePipe(meshVariants.vehicle_std_ds,  vehStdFrag,     VK_CULL_MODE_NONE) &&
+                   makePipe(meshVariants.prop_opaque,     propOpaqueFrag, VK_CULL_MODE_BACK_BIT) &&
+                   makePipe(meshVariants.prop_opaque_ds,  propOpaqueFrag, VK_CULL_MODE_NONE) &&
+                   makePipe(meshVariants.prop_fade,       propFadeFrag,   VK_CULL_MODE_BACK_BIT) &&
+                   makePipe(meshVariants.prop_fade_ds,    propFadeFrag,   VK_CULL_MODE_NONE) &&
+                   makePipe(meshVariants.cubemap_terrain, terrainFrag,    VK_CULL_MODE_FRONT_BIT) &&
+                   makePipe(meshVariants.cubemap_prop,    propOpaqueFrag, VK_CULL_MODE_FRONT_BIT);
+        };
+
         std::string pipelineError;
+        if (!createStaticMeshVariantPipelines(pipelineConfig, pipelineError)) {
+            std::cerr << "Error: " << pipelineError << '\n';
+            return 1;
+        }
         meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
             logicalDevice->handle(),
             vertShaderPath,
@@ -5231,6 +5299,7 @@ int main(int argc, char** argv) {
             meshPipeline.reset();
             doubleSidedMeshPipeline.reset();
             cubemapMeshPipeline.reset();
+            meshVariants.reset();
             overlayPipeline.reset();
             grassPipeline.reset();
             waterPipeline.reset();
@@ -5243,6 +5312,40 @@ int main(int argc, char** argv) {
             pipelineConfig.material_descriptor_set_layout = materialBundle.layout;
 
             std::string pipelineError;
+            {
+                const auto shaderDir = fragShaderPath.parent_path();
+                const auto terrainFrag = shaderDir / "static_mesh_terrain.frag.spv";
+                const auto vehReflFrag = shaderDir / "static_mesh_vehicle_refl.frag.spv";
+                const auto vehStdFrag = shaderDir / "static_mesh_vehicle_std.frag.spv";
+                const auto propOpaqueFrag = shaderDir / "static_mesh_prop_opaque.frag.spv";
+                const auto propFadeFrag = shaderDir / "static_mesh_prop_fade.frag.spv";
+                auto makePipe = [&](
+                    std::optional<offroad::renderer::VulkanMeshPipeline>& dst,
+                    const std::filesystem::path& fragPath,
+                    VkCullModeFlags cullMode
+                ) -> bool {
+                    auto cfg = pipelineConfig;
+                    cfg.cull_mode = cullMode;
+                    dst = offroad::renderer::VulkanMeshPipeline::createFromFiles(
+                        logicalDevice->handle(), vertShaderPath, fragPath, cfg, pipelineError
+                    );
+                    return dst.has_value();
+                };
+                if (!(makePipe(meshVariants.terrain,         terrainFrag,    VK_CULL_MODE_BACK_BIT) &&
+                      makePipe(meshVariants.vehicle_refl,    vehReflFrag,    VK_CULL_MODE_BACK_BIT) &&
+                      makePipe(meshVariants.vehicle_refl_ds, vehReflFrag,    VK_CULL_MODE_NONE) &&
+                      makePipe(meshVariants.vehicle_std,     vehStdFrag,     VK_CULL_MODE_BACK_BIT) &&
+                      makePipe(meshVariants.vehicle_std_ds,  vehStdFrag,     VK_CULL_MODE_NONE) &&
+                      makePipe(meshVariants.prop_opaque,     propOpaqueFrag, VK_CULL_MODE_BACK_BIT) &&
+                      makePipe(meshVariants.prop_opaque_ds,  propOpaqueFrag, VK_CULL_MODE_NONE) &&
+                      makePipe(meshVariants.prop_fade,       propFadeFrag,   VK_CULL_MODE_BACK_BIT) &&
+                      makePipe(meshVariants.prop_fade_ds,    propFadeFrag,   VK_CULL_MODE_NONE) &&
+                      makePipe(meshVariants.cubemap_terrain, terrainFrag,    VK_CULL_MODE_FRONT_BIT) &&
+                      makePipe(meshVariants.cubemap_prop,    propOpaqueFrag, VK_CULL_MODE_FRONT_BIT))) {
+                    std::cerr << "Error: " << pipelineError << '\n';
+                    return false;
+                }
+            }
             meshPipeline = offroad::renderer::VulkanMeshPipeline::createFromFiles(
                 logicalDevice->handle(),
                 vertShaderPath,
@@ -8243,9 +8346,27 @@ int main(int argc, char** argv) {
             cmd.vertex_buffer = prim.vertex_buffer.handle();
             cmd.index_buffer = prim.index_buffer.handle();
             cmd.index_count = prim.index_count;
-            cmd.pipeline = prim.double_sided
-                ? doubleSidedMeshPipeline->handle()
-                : meshPipeline->handle();
+            if (prim.is_terrain) {
+                cmd.pipeline = meshVariants.terrain->handle();
+            } else if (isVehicle) {
+                const bool isReflective =
+                    (prim.light_role == VehicleLightRole::BodyPaint ||
+                     prim.light_role == VehicleLightRole::Glass ||
+                     prim.light_role == VehicleLightRole::ChromeRim);
+                if (isReflective) {
+                    cmd.pipeline = prim.double_sided
+                        ? meshVariants.vehicle_refl_ds->handle()
+                        : meshVariants.vehicle_refl->handle();
+                } else {
+                    cmd.pipeline = prim.double_sided
+                        ? meshVariants.vehicle_std_ds->handle()
+                        : meshVariants.vehicle_std->handle();
+                }
+            } else {
+                cmd.pipeline = prim.double_sided
+                    ? meshVariants.prop_opaque_ds->handle()
+                    : meshVariants.prop_opaque->handle();
+            }
             std::memcpy(cmd.push_constants.model, modelMatrix.data(), sizeof(cmd.push_constants.model));
             std::memcpy(cmd.push_constants.base_color, prim.base_color.data(), sizeof(cmd.push_constants.base_color));
             if (prim.light_role == VehicleLightRole::BrakeTail) {
@@ -8393,9 +8514,9 @@ int main(int argc, char** argv) {
                             cmd.index_buffer = slot.index_buffers[frameIdx].handle();
                             cmd.index_count = sd.index_count;
                             cmd.first_index = sd.index_offset;
-                            cmd.pipeline = sd.double_sided
-                                ? doubleSidedMeshPipeline->handle()
-                                : meshPipeline->handle();
+                            cmd.pipeline = (fadeFlags != 0u)
+                                ? (sd.double_sided ? meshVariants.prop_fade_ds->handle() : meshVariants.prop_fade->handle())
+                                : (sd.double_sided ? meshVariants.prop_opaque_ds->handle() : meshVariants.prop_opaque->handle());
                             std::memcpy(cmd.push_constants.model, modelMatrix.data(), sizeof(cmd.push_constants.model));
                             std::memcpy(cmd.push_constants.base_color, sd.base_color.data(), sizeof(cmd.push_constants.base_color));
                             cmd.push_constants.flags[0] = sd.double_sided ? 1u : 0u;
@@ -8421,9 +8542,9 @@ int main(int argc, char** argv) {
                     cmd.vertex_buffer = prim.vertex_buffer.handle();
                     cmd.index_buffer = prim.index_buffer.handle();
                     cmd.index_count = prim.index_count;
-                    cmd.pipeline = prim.double_sided
-                        ? doubleSidedMeshPipeline->handle()
-                        : meshPipeline->handle();
+                    cmd.pipeline = (fadeFlags != 0u)
+                        ? (prim.double_sided ? meshVariants.prop_fade_ds->handle() : meshVariants.prop_fade->handle())
+                        : (prim.double_sided ? meshVariants.prop_opaque_ds->handle() : meshVariants.prop_opaque->handle());
                     std::memcpy(cmd.push_constants.model, modelMatrix.data(), sizeof(cmd.push_constants.model));
                     std::memcpy(cmd.push_constants.base_color, prim.base_color.data(), sizeof(cmd.push_constants.base_color));
                     cmd.push_constants.flags[0] = prim.double_sided ? 1u : 0u;
@@ -8468,7 +8589,7 @@ int main(int argc, char** argv) {
             cmd.vertex_buffer = fallingLeavesVbs[frameIdx].handle();
             cmd.index_buffer = fallingLeavesStaticIb->handle();
             cmd.index_count = fallingLeafIndexCount;
-            cmd.pipeline = doubleSidedMeshPipeline->handle();
+            cmd.pipeline = meshVariants.prop_opaque_ds->handle();
             std::memcpy(cmd.push_constants.model, kLeafIdentity.data(), sizeof(cmd.push_constants.model));
             cmd.push_constants.base_color[0] = 1.0f;
             cmd.push_constants.base_color[1] = 1.0f;
@@ -8590,7 +8711,7 @@ int main(int argc, char** argv) {
                 cmd.vertex_buffer = meshPrim.vertex_buffer.handle();
                 cmd.index_buffer = meshPrim.index_buffer.handle();
                 cmd.index_count = meshPrim.index_count;
-                cmd.pipeline = meshPipeline->handle();
+                cmd.pipeline = meshVariants.prop_opaque->handle();
                 cmd.shadow_pipeline = shadowPipeline->handle();
                 cmd.skip_cubemap = skipCubemap;
                 std::memcpy(cmd.push_constants.model, modelMat.data(), sizeof(cmd.push_constants.model));
@@ -8660,7 +8781,7 @@ int main(int argc, char** argv) {
                     cmd.vertex_buffer = slabPrim.vertex_buffer.handle();
                     cmd.index_buffer = slabPrim.index_buffer.handle();
                     cmd.index_count = slabPrim.index_count;
-                    cmd.pipeline = meshPipeline->handle();
+                    cmd.pipeline = meshVariants.prop_opaque->handle();
                     cmd.shadow_pipeline = shadowPipeline->handle();
                     cmd.skip_cubemap = true;
                     std::memcpy(cmd.push_constants.model, slabMat.data(), sizeof(cmd.push_constants.model));
@@ -8676,14 +8797,17 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Group opaque environment draws by (pipeline, material, VB, IB) to eliminate
-        // tree bark/foliage pipeline ping-pong and redundant clod VB/IB binds across
-        // shadow, cubemap, and main passes.
+        // Group opaque environment draws with terrain FIRST (maximizing Early-Z occlusion
+        // in both MainEnv and EnvCube), then by (pipeline, material, VB, IB) to eliminate
+        // tree bark/foliage pipeline ping-pong and redundant clod VB/IB binds.
         std::stable_sort(
             drawCommands.begin(),
             drawCommands.end(),
             [](const offroad::renderer::StaticMeshDrawCommand& a,
                const offroad::renderer::StaticMeshDrawCommand& b) noexcept {
+                const bool aTerrain = (a.push_constants.flags[1] != 0u);
+                const bool bTerrain = (b.push_constants.flags[1] != 0u);
+                if (aTerrain != bTerrain) return aTerrain && !bTerrain;
                 if (a.pipeline != b.pipeline) return a.pipeline < b.pipeline;
                 if (a.material_descriptor_set != b.material_descriptor_set) {
                     return a.material_descriptor_set < b.material_descriptor_set;
@@ -9229,8 +9353,9 @@ int main(int argc, char** argv) {
             envCubemapPassData.mip_levels = kEnvCubemapMipLevels;
             envCubemapPassData.face_start = faceStart;
             envCubemapPassData.face_count = faceCount;
-            envCubemapPassData.front_cull_mesh_pipeline = cubemapMeshPipeline->handle();
-            envCubemapPassData.double_sided_mesh_pipeline = doubleSidedMeshPipeline->handle();
+            envCubemapPassData.front_cull_mesh_pipeline = meshVariants.cubemap_prop->handle();
+            envCubemapPassData.front_cull_terrain_pipeline = meshVariants.cubemap_terrain->handle();
+            envCubemapPassData.double_sided_mesh_pipeline = meshVariants.prop_opaque_ds->handle();
 
             for (std::uint32_t fi = 0; fi < faceCount; ++fi) {
                 const std::uint32_t face = (faceStart + fi) % 6u;
