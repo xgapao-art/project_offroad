@@ -513,6 +513,50 @@ int main() {
     assert(iceCold.sampleAt(deepX, deepZ).thickness_m == 0.0f);
     assert(iceCold.sampleAt(deepX, deepZ).intact_mask == 0.0f);
     assert(iceCold.activeChunkCount() == 0);
+    assert(!iceCold.hasAnyIce());
+    assert(!iceCold.hasFracturedOpenWater());
+
+    // 10. Warm-weather fast-path & analytical wave gradient accuracy
+    LagoonIceSystem iceFastPath;
+    iceFastPath.configure(lagoon, &(*terrain));
+    assert(!iceFastPath.hasAnyIce());
+    for (int i = 0; i < 10; ++i) {
+        iceFastPath.update(12.0f, 0.1f, waveWind);
+    }
+    assert(!iceFastPath.hasAnyIce());
+    assert(!iceFastPath.hasFracturedOpenWater());
+    assert(iceFastPath.diagnostics().max_thickness_m == 0.0f);
+
+    // Analytical gradient matches central finite differences in open deep water (wind + ring impulse)
+    iceFastPath.recordWaveImpulse(deepX - 1.5f, deepZ + 0.8f, 0.045f, 1.95f, 3.2f);
+    iceFastPath.update(12.0f, 0.1f, waveWind, 1.25f);
+    const float evalT = 1.85f;
+    const auto wCenter = iceFastPath.sampleWaveSurface(deepX, deepZ, evalT, waveWind);
+    constexpr float kFdEps = 1.0e-3f;
+    const float fdGx =
+        (iceFastPath.sampleWaveSurface(deepX + kFdEps, deepZ, evalT, waveWind).height_offset_m -
+         iceFastPath.sampleWaveSurface(deepX - kFdEps, deepZ, evalT, waveWind).height_offset_m) /
+        (2.0f * kFdEps);
+    const float fdGz =
+        (iceFastPath.sampleWaveSurface(deepX, deepZ + kFdEps, evalT, waveWind).height_offset_m -
+         iceFastPath.sampleWaveSurface(deepX, deepZ - kFdEps, evalT, waveWind).height_offset_m) /
+        (2.0f * kFdEps);
+    assert(std::abs(wCenter.grad_x - fdGx) < 5.0e-3f);
+    assert(std::abs(wCenter.grad_z - fdGz) < 5.0e-3f);
+
+    // Freeze, fracture, and melt back to warm fast-path
+    iceFastPath.update(-20.0f, 0.1f, waveWind);
+    assert(iceFastPath.hasAnyIce());
+    iceFastPath.setUniformThickness(0.06f);
+    assert(iceFastPath.hasAnyIce());
+    assert(!iceFastPath.hasFracturedOpenWater());
+    assert(iceFastPath.fractureDisc(deepX, deepZ, 1.2f, 0.0f, -1.0f, 2.0f, 1900.0f));
+    assert(iceFastPath.hasFracturedOpenWater());
+    for (int i = 0; i < 60; ++i) {
+        iceFastPath.update(25.0f, 0.1f, waveWind);
+    }
+    assert(!iceFastPath.hasAnyIce());
+    assert(!iceFastPath.hasFracturedOpenWater());
 
     return 0;
 }

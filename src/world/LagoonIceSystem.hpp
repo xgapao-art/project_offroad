@@ -172,6 +172,8 @@ public:
     [[nodiscard]] const LagoonIceDiagnostics& diagnostics() const noexcept;
     [[nodiscard]] const std::array<IceChunk, kMaxChunks>& chunks() const noexcept;
     [[nodiscard]] std::size_t activeChunkCount() const noexcept;
+    [[nodiscard]] bool hasAnyIce() const noexcept { return has_any_ice_; }
+    [[nodiscard]] bool hasFracturedOpenWater() const noexcept { return has_fractured_open_water_; }
 
     /// Packed R8G8_UNORM bytes (resolution * resolution * 2):
     /// R = normalized thickness [0..max_thickness_m], G = intact_mask [0..1].
@@ -209,6 +211,8 @@ private:
     std::uint32_t prng_state_ = 0x1CE51AB5u;
 
     LagoonIceDiagnostics diagnostics_{};
+    bool has_any_ice_ = false;
+    bool has_fractured_open_water_ = false;
     bool breaking_this_step_ = false;
     float break_indicator_timer_sec_ = 0.0f;
 };

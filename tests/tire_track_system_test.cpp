@@ -418,6 +418,44 @@ void testSnowfallDecayAndZeroSnowNoOp() {
     }
     check(sys.sampleRutDepth(-0.78f, -1.75f) == 0.0f,
           "sustained ~18 cm fresh snowfall buries CPU rut depth to 0");
+
+    // Multi-tile stamping across distant 32x32 rut tiles, partial decay, full decay, and re-stamping
+    offroad::world::TireTrackSegment segA{};
+    segA.start_pos = {-32.0f, 0.0f, -28.0f};
+    segA.end_pos = {-28.0f, 0.0f, -28.0f};
+    segA.width_m = 0.35f;
+    segA.compaction_intensity = 0.8f;
+    offroad::world::TireTrackSegment segB{};
+    segB.start_pos = {22.0f, 0.0f, 18.0f};
+    segB.end_pos = {26.0f, 0.0f, 18.0f};
+    segB.width_m = 0.35f;
+    segB.compaction_intensity = 0.8f;
+    sys.stampDirectSegment(segA, 1.0f);
+    sys.stampDirectSegment(segB, 1.0f);
+
+    const float depthA0 = sys.sampleRutDepth(-30.0f, -28.0f);
+    const float depthB0 = sys.sampleRutDepth(24.0f, 18.0f);
+    check(depthA0 > 0.02f && depthB0 > 0.02f, "multi-tile direct segments stamp non-zero rut depths");
+
+    sys.applySnowfallDecay(0.04f);
+    const float depthA1 = sys.sampleRutDepth(-30.0f, -28.0f);
+    const float depthB1 = sys.sampleRutDepth(24.0f, 18.0f);
+    check(depthA1 > 0.0f && depthA1 < depthA0, "partial decay reduces tile A rut depth");
+    check(depthB1 > 0.0f && depthB1 < depthB0, "partial decay reduces tile B rut depth");
+
+    for (int i = 0; i < 40; ++i) {
+        sys.applySnowfallDecay(0.005f);
+    }
+    check(sys.sampleRutDepth(-30.0f, -28.0f) == 0.0f && sys.sampleRutDepth(24.0f, 18.0f) == 0.0f,
+          "full snowfall decay clears all active rut tiles");
+
+    // Re-stamping after full decay reactivates tile and decays cleanly again
+    sys.stampDirectSegment(segB, 1.0f);
+    check(sys.sampleRutDepth(24.0f, 18.0f) > 0.02f, "re-stamping after full decay reactivates tile");
+    for (int i = 0; i < 40; ++i) {
+        sys.applySnowfallDecay(0.005f);
+    }
+    check(sys.sampleRutDepth(24.0f, 18.0f) == 0.0f, "re-activated tile decays back to 0");
 }
 
 } // namespace

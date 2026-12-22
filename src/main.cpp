@@ -5553,6 +5553,10 @@ int main(int argc, char** argv) {
     std::size_t overlayVertexCount = 0;
     std::uint64_t overlayRevision = 1u;
     std::array<std::uint64_t, offroad::renderer::kDefaultFramesInFlight> uploadedOverlayRevision{0u, 0u};
+    std::array<VkImageView, offroad::renderer::kDefaultFramesInFlight> lastBoundGrassBodyViews{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::array<VkImageView, offroad::renderer::kDefaultFramesInFlight> lastBoundWaterWaveViews{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::array<VkImageView, offroad::renderer::kDefaultFramesInFlight * 6u> lastBoundCubemapWaterWaveViews{};
+    lastBoundCubemapWaterWaveViews.fill(VK_NULL_HANDLE);
     std::uint32_t lastOverlayFps = std::numeric_limits<std::uint32_t>::max();
     bool lastOverlayHasSample = false;
     bool lastOverlayPaused = true;
@@ -7330,11 +7334,16 @@ int main(int argc, char** argv) {
                         &snowAccumulationSystem,
                         waterLagoonConfig.enabled ? &lagoonIceSystem : nullptr
                     );
-                    fallingLeavesSystem.buildBatchedMesh(fallingLeafVerts, fallingLeafScratchIndices);
-                    fallingLeafIndexCount = static_cast<std::uint32_t>(fallingLeafScratchIndices.size());
-                    fallingLeavesDirtyMask = !fallingLeafVerts.empty()
-                        ? ((1u << static_cast<std::uint32_t>(fallingLeavesVbs.size())) - 1u)
-                        : 0u;
+                    if (fallingLeavesSystem.activeCount() > 0u) {
+                        fallingLeavesSystem.buildBatchedMesh(fallingLeafVerts, fallingLeafScratchIndices);
+                        fallingLeafIndexCount = static_cast<std::uint32_t>(fallingLeafScratchIndices.size());
+                        fallingLeavesDirtyMask = !fallingLeafVerts.empty()
+                            ? ((1u << static_cast<std::uint32_t>(fallingLeavesVbs.size())) - 1u)
+                            : 0u;
+                    } else {
+                        fallingLeafIndexCount = 0u;
+                        fallingLeavesDirtyMask = 0u;
+                    }
                 }
             }
         }
@@ -9107,17 +9116,23 @@ int main(int argc, char** argv) {
             bodyIn.valid = true;
             grassDeformMask->setBodyDeformInput(bodyIn);
 
-            VkDescriptorImageInfo bodyImgInfo{
-                grassDeformMask->bodySampler(),
-                grassDeformMask->nextBodyImageView(),
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            };
-            VkWriteDescriptorSet bodyWrite{
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-                sceneDescriptorSets[frameIdx], 4, 0, 1,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bodyImgInfo, nullptr, nullptr
-            };
-            vkUpdateDescriptorSets(logicalDevice->handle(), 1, &bodyWrite, 0, nullptr);
+            const VkImageView nextBodyView = grassDeformMask->nextBodyImageView();
+            if (frameIdx >= lastBoundGrassBodyViews.size() || lastBoundGrassBodyViews[frameIdx] != nextBodyView) {
+                VkDescriptorImageInfo bodyImgInfo{
+                    grassDeformMask->bodySampler(),
+                    nextBodyView,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                };
+                VkWriteDescriptorSet bodyWrite{
+                    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                    sceneDescriptorSets[frameIdx], 4, 0, 1,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bodyImgInfo, nullptr, nullptr
+                };
+                vkUpdateDescriptorSets(logicalDevice->handle(), 1, &bodyWrite, 0, nullptr);
+                if (frameIdx < lastBoundGrassBodyViews.size()) {
+                    lastBoundGrassBodyViews[frameIdx] = nextBodyView;
+                }
+            }
         }
 
         static thread_local std::vector<std::pair<float, std::size_t>> smokeSortScratch;
@@ -9274,28 +9289,42 @@ int main(int argc, char** argv) {
             }
             waterSim->setInteractionInput(waterIn);
 
+            const VkImageView nextWaveView = waterSim->previewNextWaveImageView(deltaSeconds, simPaused);
             VkDescriptorImageInfo waveImgInfo{
                 waterSim->waveSampler(),
-                waterSim->previewNextWaveImageView(deltaSeconds, simPaused),
+                nextWaveView,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             };
-            VkWriteDescriptorSet waveWrite{
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-                waterDescriptorSets[frameIdx], 2, 0, 1,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr
-            };
-            vkUpdateDescriptorSets(logicalDevice->handle(), 1, &waveWrite, 0, nullptr);
+            std::array<VkWriteDescriptorSet, 7> waveWrites{};
+            std::uint32_t waveWriteCount = 0u;
+            if (frameIdx >= lastBoundWaterWaveViews.size() || lastBoundWaterWaveViews[frameIdx] != nextWaveView) {
+                waveWrites[waveWriteCount++] = VkWriteDescriptorSet{
+                    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                    waterDescriptorSets[frameIdx], 2, 0, 1,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr
+                };
+                if (frameIdx < lastBoundWaterWaveViews.size()) {
+                    lastBoundWaterWaveViews[frameIdx] = nextWaveView;
+                }
+            }
             for (std::uint32_t f = 0; f < 6u; ++f) {
                 const std::size_t cwIdx = static_cast<std::size_t>(frameIdx) * 6u + f;
                 if (cwIdx < envCubemapWaterDescriptorSets.size() &&
-                    envCubemapWaterDescriptorSets[cwIdx] != VK_NULL_HANDLE) {
-                    VkWriteDescriptorSet cwWrite{
+                    envCubemapWaterDescriptorSets[cwIdx] != VK_NULL_HANDLE &&
+                    (cwIdx >= lastBoundCubemapWaterWaveViews.size() ||
+                     lastBoundCubemapWaterWaveViews[cwIdx] != nextWaveView)) {
+                    waveWrites[waveWriteCount++] = VkWriteDescriptorSet{
                         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                         envCubemapWaterDescriptorSets[cwIdx], 2, 0, 1,
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &waveImgInfo, nullptr, nullptr
                     };
-                    vkUpdateDescriptorSets(logicalDevice->handle(), 1, &cwWrite, 0, nullptr);
+                    if (cwIdx < lastBoundCubemapWaterWaveViews.size()) {
+                        lastBoundCubemapWaterWaveViews[cwIdx] = nextWaveView;
+                    }
                 }
+            }
+            if (waveWriteCount > 0u) {
+                vkUpdateDescriptorSets(logicalDevice->handle(), waveWriteCount, waveWrites.data(), 0, nullptr);
             }
 
             waterDrawData.pipeline = waterPipeline->handle();

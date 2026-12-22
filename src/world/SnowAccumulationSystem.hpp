@@ -263,6 +263,7 @@ private:
     std::vector<float> compaction_;
     std::vector<float> berm_;
     std::vector<float> shelter_;
+    std::vector<float> cleared_relax_scratch_;
     std::vector<float> berm_relax_scratch_;
     std::vector<std::uint8_t> gpu_bytes_;
 

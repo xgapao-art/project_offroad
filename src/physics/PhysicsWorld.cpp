@@ -700,6 +700,8 @@ struct PhysicsWorld::Impl {
     std::mutex tree_contact_mutex;
     std::vector<TreeContactEvent> pending_tree_contacts;
     std::vector<PendingVehicleImpactEvent> pending_damage_impacts;
+    std::vector<TreeContactEvent> scratch_tree_contacts;
+    std::vector<PendingVehicleImpactEvent> scratch_damage_impacts;
     VehicleDamageState damage_state{};
     std::uint32_t damage_next_slot = 0;
 
@@ -938,6 +940,7 @@ struct PhysicsWorld::Impl {
     offroad::world::LagoonIceSystem* ice_system = nullptr;
     offroad::world::SnowAccumulationSystem* snow_system = nullptr;
     std::array<JPH::BodyID, 5> ice_support_pad_ids{};
+    std::array<bool, 5> ice_pad_parked{true, true, true, true, true};
     bool has_pending_ice_break = false;
     std::array<float, 2> pending_ice_break_xz{0.0f, 0.0f};
     WaterPhysicsConfig water_config{};
@@ -1040,9 +1043,11 @@ struct PhysicsWorld::Impl {
             bodyInterface.DestroyBody(chassis_body_id);
             chassis_body_id = JPH::BodyID();
         }
-        for (const JPH::BodyID padId : ice_support_pad_ids) {
-            if (!padId.IsInvalid()) {
+        for (std::size_t i = 0; i < ice_support_pad_ids.size(); ++i) {
+            const JPH::BodyID padId = ice_support_pad_ids[i];
+            if (!padId.IsInvalid() && !ice_pad_parked[i]) {
                 bodyInterface.SetPosition(padId, JPH::RVec3(0.0, -1000.0, 0.0), JPH::EActivation::DontActivate);
+                ice_pad_parked[i] = true;
             }
         }
     }
@@ -1266,12 +1271,14 @@ struct PhysicsWorld::Impl {
             destroyStaticPropColliders();
             destroyDestructibleTrees();
             JPH::BodyInterface& bodyInterface = physics_system->GetBodyInterface();
-            for (JPH::BodyID& padId : ice_support_pad_ids) {
+            for (std::size_t i = 0; i < ice_support_pad_ids.size(); ++i) {
+                JPH::BodyID& padId = ice_support_pad_ids[i];
                 if (!padId.IsInvalid()) {
                     bodyInterface.RemoveBody(padId);
                     bodyInterface.DestroyBody(padId);
                     padId = JPH::BodyID();
                 }
+                ice_pad_parked[i] = true;
             }
             if (!terrain_body_id.IsInvalid()) {
                 bodyInterface.RemoveBody(terrain_body_id);
@@ -3131,14 +3138,16 @@ bool PhysicsWorld::stepFixed(float dt) {
             std::isfinite(wc.max_buoyancy_accel) && wc.max_buoyancy_accel > 0.0f;
 
         if (validWaterCfg) {
-            JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
-            JPH::RVec3 rootPos = JPH::RVec3::sZero();
-            JPH::Quat rootRot = JPH::Quat::sIdentity();
-            bodyInterface.GetPositionAndRotation(impl_->chassis_body_id, rootPos, rootRot);
-            rootRot = rootRot.Normalized();
-
-            const JPH::Vec3 chassisVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
-            const JPH::Vec3 chassisOmega = bodyInterface.GetAngularVelocity(impl_->chassis_body_id);
+            JPH::BodyLockWrite waterLock(impl_->physics_system->GetBodyLockInterface(), impl_->chassis_body_id);
+            if (!waterLock.Succeeded()) {
+                // Body no longer valid
+            } else {
+            JPH::Body& chassisBody = waterLock.GetBody();
+            const bool canApplyWaterForce = chassisBody.IsDynamic() && chassisBody.IsActive();
+            const JPH::RVec3 rootPos = chassisBody.GetPosition();
+            const JPH::Quat rootRot = chassisBody.GetRotation().Normalized();
+            const JPH::Vec3 chassisVel = chassisBody.GetLinearVelocity();
+            const JPH::Vec3 chassisOmega = chassisBody.GetAngularVelocity();
 
             auto inWaterDomain = [&](float x, float z) noexcept -> bool {
                 if (x < wc.world_min_x || x > wc.world_min_x + wc.world_size_x ||
@@ -3206,7 +3215,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                             maxCellBuoyancyForce
                         );
                         totalBuoyancyForceN += buoyMag;
-                        const JPH::Vec3 ptVel = bodyInterface.GetPointVelocity(impl_->chassis_body_id, worldPt);
+                        const JPH::Vec3 ptVel = chassisBody.GetPointVelocity(worldPt);
                         const float ptSpeed = ptVel.Length();
                         JPH::Vec3 dragForce = JPH::Vec3::sZero();
                         if (ptSpeed > 1.0e-4f && std::isfinite(ptSpeed)) {
@@ -3228,24 +3237,17 @@ bool PhysicsWorld::stepFixed(float dt) {
 
                         const JPH::Vec3 totalCellForce = JPH::Vec3(0.0f, buoyMag, 0.0f) + dragForce;
                         impl_->last_force_budget.water_drag_n += dragForce.Length();
-                        bodyInterface.AddForce(
-                            impl_->chassis_body_id,
-                            totalCellForce,
-                            worldPt,
-                            JPH::EActivation::DontActivate
-                        );
+                        if (canApplyWaterForce) {
+                            chassisBody.AddForce(totalCellForce, worldPt);
+                        }
                     }
                 }
             }
 
             const float avgSub = subSum / 18.0f;
-            if (avgSub > 0.0f) {
+            if (avgSub > 0.0f && canApplyWaterForce) {
                 const JPH::Vec3 angDragTorque = chassisOmega * (-wc.angular_drag * waterMassScale * avgSub);
-                bodyInterface.AddTorque(
-                    impl_->chassis_body_id,
-                    angDragTorque,
-                    JPH::EActivation::DontActivate
-                );
+                chassisBody.AddTorque(angDragTorque);
             }
 
             WaterInteractionSample sample{};
@@ -3283,7 +3285,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                         );
                         const float treadSmooth = treadT * treadT * (3.0f - 2.0f * treadT);
                         sample.wheels[wi].submersion = (subW > 0.0f) ? std::max(subW, 0.80f * treadSmooth) : 0.0f;
-                        const JPH::Vec3 wVel = bodyInterface.GetPointVelocity(impl_->chassis_body_id, wPos);
+                        const JPH::Vec3 wVel = chassisBody.GetPointVelocity(wPos);
                         const float wSpeed = wVel.Length();
                         const float horizSpeed = std::hypot(wVel.GetX(), wVel.GetZ());
                         const float spinSpeed = std::abs(wheels[wi]->GetAngularVelocity()) * radius;
@@ -3322,18 +3324,16 @@ bool PhysicsWorld::stepFixed(float dt) {
                                 fWheel += wVel * (-clampedWheelDrag / wSpeed);
                                 impl_->last_force_budget.water_drag_n += clampedWheelDrag;
                             }
-                            bodyInterface.AddForce(
-                                impl_->chassis_body_id,
-                                fWheel,
-                                wPos,
-                                JPH::EActivation::DontActivate
-                            );
+                            if (canApplyWaterForce) {
+                                chassisBody.AddForce(fWheel, wPos);
+                            }
                         }
                     }
                 }
             }
             sample.total_buoyancy_force_n = totalBuoyancyForceN;
             impl_->water_interaction = sample;
+            }
         }
     }
 
@@ -3399,16 +3399,18 @@ bool PhysicsWorld::stepFixed(float dt) {
                         JPH::RVec3(wx, iceSurfaceY - 0.05f - sag, wz),
                         JPH::EActivation::DontActivate
                     );
+                    impl_->ice_pad_parked[wi] = false;
                 }
             } else {
                 impl_->wheel_on_ice[wi] = false;
                 impl_->wheel_submerged[wi] = currentlySubmerged;
-                if (!impl_->ice_support_pad_ids[wi].IsInvalid()) {
+                if (!impl_->ice_support_pad_ids[wi].IsInvalid() && !impl_->ice_pad_parked[wi]) {
                     bodyInterface.SetPosition(
                         impl_->ice_support_pad_ids[wi],
                         JPH::RVec3(0.0, -1000.0, 0.0),
                         JPH::EActivation::DontActivate
                     );
+                    impl_->ice_pad_parked[wi] = true;
                 }
                 if (wasOnIce) {
                     brokeAnyIceThisStep = true;
@@ -3491,12 +3493,16 @@ bool PhysicsWorld::stepFixed(float dt) {
                     flatIceRot,
                     JPH::EActivation::DontActivate
                 );
+                impl_->ice_pad_parked[4] = false;
             } else {
-                bodyInterface.SetPosition(
-                    impl_->ice_support_pad_ids[4],
-                    JPH::RVec3(0.0, -1000.0, 0.0),
-                    JPH::EActivation::DontActivate
-                );
+                if (!impl_->ice_pad_parked[4]) {
+                    bodyInterface.SetPosition(
+                        impl_->ice_support_pad_ids[4],
+                        JPH::RVec3(0.0, -1000.0, 0.0),
+                        JPH::EActivation::DontActivate
+                    );
+                    impl_->ice_pad_parked[4] = true;
+                }
                 const bool movingCenterIntoIce = centerSubmerged && groundSpeed > 0.35f;
                 if ((!centerSubmerged || movingCenterIntoIce) &&
                     centerSample.in_domain &&
@@ -4229,7 +4235,8 @@ bool PhysicsWorld::stepFixed(float dt) {
     }
 
     {
-        std::vector<Impl::PendingVehicleImpactEvent> dmgEvents;
+        auto& dmgEvents = impl_->scratch_damage_impacts;
+        dmgEvents.clear();
         {
             std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
             dmgEvents.swap(impl_->pending_damage_impacts);
@@ -4276,7 +4283,8 @@ bool PhysicsWorld::stepFixed(float dt) {
     }
 
     {
-        std::vector<Impl::TreeContactEvent> contactEvents;
+        auto& contactEvents = impl_->scratch_tree_contacts;
+        contactEvents.clear();
         {
             std::lock_guard<std::mutex> lock(impl_->tree_contact_mutex);
             contactEvents.swap(impl_->pending_tree_contacts);
@@ -5968,6 +5976,7 @@ void PhysicsWorld::setLagoonIceSystem(offroad::world::LagoonIceSystem* iceSystem
             bs.mRestitution = 0.0f;
             if (const JPH::Body* b = bodyInterface.CreateBody(bs)) {
                 impl_->ice_support_pad_ids[i] = b->GetID();
+                impl_->ice_pad_parked[i] = true;
                 bodyInterface.AddBody(b->GetID(), JPH::EActivation::DontActivate);
             }
         }

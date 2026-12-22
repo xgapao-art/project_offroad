@@ -411,9 +411,34 @@ void SnowAccumulationSystem::update(
             const float bermFloorDrop = appliedDh * 0.50f;
             const float smoothBlend = std::clamp(appliedDh / 0.030f, 0.0f, 0.25f);
 
+            const bool hasLagoon = (terrain_ != nullptr && terrain_->config.lagoon.enabled);
+            int lagMinX = 1;
+            int lagMaxX = 0;
+            int lagMinZ = 1;
+            int lagMaxZ = 0;
+            if (hasLagoon) {
+                const auto& lag = terrain_->config.lagoon;
+                lagMinX = std::max(0, static_cast<int>(std::floor((lag.world_min_x - config_.world_min_x) / cellSize)));
+                lagMaxX = std::min(res - 1, static_cast<int>(std::ceil((lag.world_min_x + lag.world_size_x - config_.world_min_x) / cellSize)));
+                lagMinZ = std::max(0, static_cast<int>(std::floor((lag.world_min_z - config_.world_min_z) / cellSize)));
+                lagMaxZ = std::min(res - 1, static_cast<int>(std::ceil((lag.world_min_z + lag.world_size_z - config_.world_min_z) / cellSize)));
+            }
+
             const auto isSheltered = [&](int gx, int gz, std::size_t idx) noexcept -> bool {
                 return gx >= fpMinX && gx <= fpMaxX && gz >= fpMinZ && gz <= fpMaxZ && shelter_[idx] > 0.15f;
             };
+            const auto cellIsOpenWater = [&](int gx, int gz, float cellX, float cellZ) noexcept -> bool {
+                if (!hasLagoon || gx < lagMinX || gx > lagMaxX || gz < lagMinZ || gz > lagMaxZ) {
+                    return false;
+                }
+                bool cellOnIce = false;
+                return isOpenWaterCell(cellX, cellZ, ice_system_, cellOnIce);
+            };
+
+            int nextActiveMinX = res;
+            int nextActiveMinZ = res;
+            int nextActiveMaxX = -1;
+            int nextActiveMaxZ = -1;
 
             for (int gz = active_min_z_; gz <= active_max_z_; ++gz) {
                 const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
@@ -422,26 +447,58 @@ void SnowAccumulationSystem::update(
                         static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
                         static_cast<std::size_t>(gx);
                     if (isSheltered(gx, gz, idx)) {
+                        nextActiveMinX = std::min(nextActiveMinX, gx);
+                        nextActiveMaxX = std::max(nextActiveMaxX, gx);
+                        nextActiveMinZ = std::min(nextActiveMinZ, gz);
+                        nextActiveMaxZ = std::max(nextActiveMaxZ, gz);
                         continue;
                     }
                     const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
-                    bool cellOnIce = false;
-                    if (isOpenWaterCell(cellX, cellZ, ice_system_, cellOnIce)) {
+                    if (cellIsOpenWater(gx, gz, cellX, cellZ)) {
+                        if (cleared_[idx] > 0.0f || compaction_[idx] > 0.0f || berm_[idx] > 0.0f || shelter_[idx] > 0.0f) {
+                            nextActiveMinX = std::min(nextActiveMinX, gx);
+                            nextActiveMaxX = std::max(nextActiveMaxX, gx);
+                            nextActiveMinZ = std::min(nextActiveMinZ, gz);
+                            nextActiveMaxZ = std::max(nextActiveMaxZ, gz);
+                        }
                         continue;
                     }
                     if (cleared_[idx] > 0.0f || compaction_[idx] > 0.0f || berm_[idx] > 0.0f || shelter_[idx] > 0.0f) {
-                        cleared_[idx] = std::max(0.0f, cleared_[idx] * clearExpDecay - clearFloorDrop);
-                        compaction_[idx] = std::max(0.0f, compaction_[idx] - treadBuryStep);
-                        berm_[idx] = std::max(0.0f, berm_[idx] * bermExpDecay - bermFloorDrop);
-                        shelter_[idx] = std::max(0.0f, shelter_[idx] * clearExpDecay);
+                        const float c = std::max(0.0f, cleared_[idx] * clearExpDecay - clearFloorDrop);
+                        const float k = std::max(0.0f, compaction_[idx] - treadBuryStep);
+                        const float b = std::max(0.0f, berm_[idx] * bermExpDecay - bermFloorDrop);
+                        const float s = std::max(0.0f, shelter_[idx] * clearExpDecay);
+                        cleared_[idx] = c;
+                        compaction_[idx] = k;
+                        berm_[idx] = b;
+                        shelter_[idx] = s;
                         updateCellBytes(idx);
                         markDirtyCell(gx, gz);
+                        if (c > 0.0f || k > 0.0f || b > 0.0f || s > 0.0f) {
+                            nextActiveMinX = std::min(nextActiveMinX, gx);
+                            nextActiveMaxX = std::max(nextActiveMaxX, gx);
+                            nextActiveMinZ = std::min(nextActiveMinZ, gz);
+                            nextActiveMaxZ = std::max(nextActiveMaxZ, gz);
+                        }
                     }
                 }
             }
 
-            // Soften sharp furrow walls and berm edges as fresh powder settles across the active region.
-            if (smoothBlend > 1.0e-5f) {
+            if (nextActiveMaxX >= nextActiveMinX) {
+                active_min_x_ = nextActiveMinX;
+                active_max_x_ = nextActiveMaxX;
+                active_min_z_ = nextActiveMinZ;
+                active_max_z_ = nextActiveMaxZ;
+            } else {
+                active_min_x_ = 0;
+                active_min_z_ = 0;
+                active_max_x_ = -1;
+                active_max_z_ = -1;
+            }
+
+            // Soften sharp furrow walls and berm edges as fresh powder settles across the active region
+            // (fused single read pass + single write pass for both cleared_ and berm_).
+            if (smoothBlend > 1.0e-5f && active_max_x_ >= active_min_x_) {
                 const int sMinX = std::max(1, active_min_x_);
                 const int sMaxX = std::min(res - 2, active_max_x_);
                 const int sMinZ = std::max(1, active_min_z_);
@@ -450,6 +507,7 @@ void SnowAccumulationSystem::update(
                     const std::size_t rw = static_cast<std::size_t>(sMaxX - sMinX + 1);
                     const std::size_t rh = static_cast<std::size_t>(sMaxZ - sMinZ + 1);
                     const std::size_t resU = static_cast<std::size_t>(res);
+                    cleared_relax_scratch_.resize(rw * rh);
                     berm_relax_scratch_.resize(rw * rh);
 
                     for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
@@ -458,50 +516,26 @@ void SnowAccumulationSystem::update(
                         for (int gx = sMinX; gx <= sMaxX; ++gx) {
                             const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
                             const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
+                            const std::size_t sIdx = lz * rw + lx;
                             const float c = cleared_[idx];
+                            const float b = berm_[idx];
                             if (isSheltered(gx, gz, idx)) {
-                                berm_relax_scratch_[lz * rw + lx] = c;
+                                cleared_relax_scratch_[sIdx] = c;
+                                berm_relax_scratch_[sIdx] = b;
                                 continue;
                             }
                             const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
-                            bool cellOnIce = false;
-                            if (isOpenWaterCell(cellX, cellZ, ice_system_, cellOnIce)) {
-                                berm_relax_scratch_[lz * rw + lx] = c;
-                                continue;
-                            }
-                            const float avgC = 0.25f * (
-                                cleared_[idx - 1u] + cleared_[idx + 1u] +
-                                cleared_[idx - resU] + cleared_[idx + resU]);
-                            float nextC = c + (avgC - c) * smoothBlend;
-                            if (nextC < 0.0015f) {
-                                nextC = 0.0f;
-                            }
-                            berm_relax_scratch_[lz * rw + lx] = nextC;
-                        }
-                    }
-                    for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
-                        const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
-                        for (int gx = sMinX; gx <= sMaxX; ++gx) {
-                            const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
-                            const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
-                            const float nextC = berm_relax_scratch_[lz * rw + lx];
-                            if (std::abs(nextC - cleared_[idx]) > 1.0e-5f) {
-                                cleared_[idx] = nextC;
-                                updateCellBytes(idx);
-                                markDirtyCell(gx, gz);
-                            }
-                        }
-                    }
-
-                    for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
-                        const std::size_t lz = static_cast<std::size_t>(gz - sMinZ);
-                        for (int gx = sMinX; gx <= sMaxX; ++gx) {
-                            const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
-                            const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
-                            const float b = berm_[idx];
-                            if (isSheltered(gx, gz, idx)) {
-                                berm_relax_scratch_[lz * rw + lx] = b;
-                                continue;
+                            if (cellIsOpenWater(gx, gz, cellX, cellZ)) {
+                                cleared_relax_scratch_[sIdx] = c;
+                            } else {
+                                const float avgC = 0.25f * (
+                                    cleared_[idx - 1u] + cleared_[idx + 1u] +
+                                    cleared_[idx - resU] + cleared_[idx + resU]);
+                                float nextC = c + (avgC - c) * smoothBlend;
+                                if (nextC < 0.0015f) {
+                                    nextC = 0.0f;
+                                }
+                                cleared_relax_scratch_[sIdx] = nextC;
                             }
                             const float avgB = 0.25f * (
                                 berm_[idx - 1u] + berm_[idx + 1u] +
@@ -510,7 +544,7 @@ void SnowAccumulationSystem::update(
                             if (nextB < 0.0015f) {
                                 nextB = 0.0f;
                             }
-                            berm_relax_scratch_[lz * rw + lx] = nextB;
+                            berm_relax_scratch_[sIdx] = nextB;
                         }
                     }
                     for (int gz = sMinZ; gz <= sMaxZ; ++gz) {
@@ -518,8 +552,12 @@ void SnowAccumulationSystem::update(
                         for (int gx = sMinX; gx <= sMaxX; ++gx) {
                             const std::size_t lx = static_cast<std::size_t>(gx - sMinX);
                             const std::size_t idx = static_cast<std::size_t>(gz) * resU + static_cast<std::size_t>(gx);
-                            const float nextB = berm_relax_scratch_[lz * rw + lx];
-                            if (std::abs(nextB - berm_[idx]) > 1.0e-5f) {
+                            const std::size_t sIdx = lz * rw + lx;
+                            const float nextC = cleared_relax_scratch_[sIdx];
+                            const float nextB = berm_relax_scratch_[sIdx];
+                            if (std::abs(nextC - cleared_[idx]) > 1.0e-5f ||
+                                std::abs(nextB - berm_[idx]) > 1.0e-5f) {
+                                cleared_[idx] = nextC;
                                 berm_[idx] = nextB;
                                 updateCellBytes(idx);
                                 markDirtyCell(gx, gz);
@@ -607,6 +645,7 @@ void SnowAccumulationSystem::update(
     // Permanently melt/clear snow on fractured open-water lagoon cells while the lagoon is frozen
     // so refreezing with snow=0.0 leaves a bare-ice furrow instead of popping snow back up.
     if (depth_m_ > 0.004f && ice_system_ != nullptr &&
+        ice_system_->hasFracturedOpenWater() &&
         ice_system_->diagnostics().max_thickness_m > 0.004f &&
         terrain_ != nullptr && terrain_->config.lagoon.enabled) {
         open_water_sync_accum_s_ += dt;

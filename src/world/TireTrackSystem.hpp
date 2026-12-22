@@ -59,6 +59,10 @@ class TireTrackSystem {
 public:
     static constexpr std::size_t kWheelCount = 4;
     static constexpr std::uint32_t kRutGridResolution = 1024;
+    static constexpr std::uint32_t kRutTileSize = 32;
+    static constexpr std::uint32_t kRutTilesPerAxis = kRutGridResolution / kRutTileSize;
+    static constexpr std::size_t kRutTileCount =
+        static_cast<std::size_t>(kRutTilesPerAxis) * static_cast<std::size_t>(kRutTilesPerAxis);
     static constexpr float kRutGridMinX = -80.0f;
     static constexpr float kRutGridMinZ = -80.0f;
     static constexpr float kRutGridSizeM = 160.0f;
@@ -107,6 +111,7 @@ private:
     std::array<WheelTrackState, kWheelCount> wheel_states_{};
     std::vector<TireTrackSegment> pending_segments_{};
     std::vector<std::uint16_t> rut_depth_grid_;
+    std::array<std::uint8_t, kRutTileCount> active_rut_tiles_{};
     bool has_rut_depth_ = false;
     std::size_t total_segments_generated_ = 0;
 };

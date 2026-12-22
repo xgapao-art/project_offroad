@@ -142,6 +142,8 @@ void LagoonIceSystem::reset() noexcept {
     wave_write_idx_ = 0;
     wave_clock_sec_ = 0.0f;
     diagnostics_ = LagoonIceDiagnostics{};
+    has_any_ice_ = false;
+    has_fractured_open_water_ = false;
     breaking_this_step_ = false;
     break_indicator_timer_sec_ = 0.0f;
     rebuildGpuBytes();
@@ -150,6 +152,7 @@ void LagoonIceSystem::reset() noexcept {
 
 void LagoonIceSystem::setUniformThickness(float thicknessM) noexcept {
     const float clean = std::clamp(sanitizeFinite(thicknessM, 0.0f), 0.0f, config_.max_thickness_m);
+    bool anyIce = false;
     for (std::size_t i = 0; i < thickness_m_.size(); ++i) {
         const float depth = water_depth_m_[i];
         if (depth <= 0.001f || clean <= 0.0f) {
@@ -158,8 +161,12 @@ void LagoonIceSystem::setUniformThickness(float thicknessM) noexcept {
         } else {
             thickness_m_[i] = std::min(clean, depth);
             intact_mask_[i] = 1.0f;
+            anyIce = true;
         }
+        refreeze_delay_sec_[i] = 0.0f;
     }
+    has_any_ice_ = anyIce;
+    has_fractured_open_water_ = false;
     rebuildGpuBytes();
     gpu_dirty_ = true;
 }
@@ -255,14 +262,83 @@ WaveSurfaceSample LagoonIceSystem::sampleWaveSurface(
     if (!std::isfinite(worldX) || !std::isfinite(worldZ) || !std::isfinite(timeSec)) {
         return out;
     }
-    constexpr float kEps = 0.08f;
-    out.height_offset_m = evalWaveHeightAt(worldX, worldZ, timeSec, wind);
-    const float hPx = evalWaveHeightAt(worldX + kEps, worldZ, timeSec, wind);
-    const float hMx = evalWaveHeightAt(worldX - kEps, worldZ, timeSec, wind);
-    const float hPz = evalWaveHeightAt(worldX, worldZ + kEps, timeSec, wind);
-    const float hMz = evalWaveHeightAt(worldX, worldZ - kEps, timeSec, wind);
-    out.grad_x = (hPx - hMx) / (2.0f * kEps);
-    out.grad_z = (hPz - hMz) / (2.0f * kEps);
+    const auto s = sampleAt(worldX, worldZ);
+    if (!s.in_domain || s.water_depth_m <= 0.01f) {
+        return out;
+    }
+    const float iceCover = std::clamp((s.thickness_m - 0.004f) / (0.025f - 0.004f), 0.0f, 1.0f) * s.intact_mask;
+    const float openWater = std::max(0.0f, 1.0f - iceCover);
+    if (openWater <= 1.0e-3f) {
+        return out;
+    }
+    const float shoreMask = std::clamp(s.water_depth_m / 0.15f, 0.0f, 1.0f);
+    const float envMask = openWater * shoreMask;
+
+    const float wSpeed = std::max(0.0f, sanitizeFinite(wind.effective_speed_mps, 0.0f));
+    const float wAmp = (0.008f + 0.007f * std::min(wSpeed, 4.0f)) * envMask;
+    const float wx = sanitizeFinite(wind.direction_xz[0], 0.84f);
+    const float wz = sanitizeFinite(wind.direction_xz[1], -0.54f);
+    const float k1x = wx * 1.45f;
+    const float k1z = wz * 1.45f;
+    const float k2x = (wx * 0.86f - wz * 0.50f) * 2.35f;
+    const float k2z = (wx * 0.50f + wz * 0.86f) * 2.35f;
+    const float p1 = (worldX * k1x + worldZ * k1z) - timeSec * (2.2f + 0.35f * wSpeed);
+    const float p2 = (worldX * k2x + worldZ * k2z) - timeSec * (2.9f + 0.45f * wSpeed);
+
+    const float s1 = std::sin(p1);
+    const float c1 = std::cos(p1);
+    const float s2 = std::sin(p2);
+    const float c2 = std::cos(p2);
+
+    float h = wAmp * (0.65f * s1 + 0.35f * s2);
+    float gx = wAmp * (0.65f * c1 * k1x + 0.35f * c2 * k2x);
+    float gz = wAmp * (0.65f * c1 * k1z + 0.35f * c2 * k2z);
+
+    for (const auto& imp : wave_impulses_) {
+        if (!imp.active || imp.amplitude_m <= 1.0e-4f) {
+            continue;
+        }
+        const float age = timeSec - imp.spawn_time_sec;
+        if (age < 0.0f || age > 4.5f) {
+            continue;
+        }
+        const float timeEnv = std::exp(-age * 1.15f);
+        if (timeEnv * imp.amplitude_m <= 5.0e-4f) {
+            continue;
+        }
+        const float frontR = imp.speed_mps * age;
+        const float ringWidth = 1.4f + 0.55f * age;
+        const float maxDist = frontR + 2.8f * ringWidth;
+        const float dx = worldX - imp.pos_x;
+        const float dz = worldZ - imp.pos_z;
+        const float distSq = dx * dx + dz * dz;
+        if (distSq > maxDist * maxDist) {
+            continue;
+        }
+        const float minDist = std::max(0.0f, frontR - 2.8f * ringWidth);
+        if (minDist > 0.0f && distSq < minDist * minDist) {
+            continue;
+        }
+        const float dist = std::sqrt(distSq);
+        const float dr = dist - frontR;
+        const float invRingW2 = 1.0f / (ringWidth * ringWidth);
+        const float env = timeEnv * std::exp(-(dr * dr) * invRingW2);
+        const float phase = dist * imp.freq_rad_per_m - age * imp.speed_mps * imp.freq_rad_per_m;
+        const float sinP = std::sin(phase);
+        const float cosP = std::cos(phase);
+        const float ampScale = imp.amplitude_m * envMask * env;
+        h += ampScale * sinP;
+        if (dist > 1.0e-5f) {
+            const float dfDr = ampScale * (imp.freq_rad_per_m * cosP - (2.0f * dr * invRingW2) * sinP);
+            const float invDist = 1.0f / dist;
+            gx += dfDr * (dx * invDist);
+            gz += dfDr * (dz * invDist);
+        }
+    }
+
+    out.height_offset_m = h;
+    out.grad_x = gx;
+    out.grad_z = gz;
     return out;
 }
 
@@ -290,6 +366,8 @@ void LagoonIceSystem::update(
 
     bool gridChanged = false;
     float maxH = 0.0f;
+    bool anyIceCell = false;
+    bool anyFracturedOpenWater = false;
 
     if (tempC < 0.0f) {
         const float subZero = -tempC;
@@ -305,6 +383,8 @@ void LagoonIceSystem::update(
             }
             if (refreeze_delay_sec_[i] > 0.0f) {
                 refreeze_delay_sec_[i] = std::max(0.0f, refreeze_delay_sec_[i] - dt);
+                anyFracturedOpenWater = true;
+                anyIceCell = true;
                 continue;
             }
             const float targetLocal = std::min(eqThick, depth);
@@ -336,31 +416,59 @@ void LagoonIceSystem::update(
                 intact_mask_[i] = std::min(1.0f, intact_mask_[i] + healRate * dt);
                 gridChanged = true;
             }
+            if (h > 0.0f) {
+                anyIceCell = true;
+            }
+            if (intact_mask_[i] < 0.5f) {
+                anyFracturedOpenWater = true;
+            }
             if (intact_mask_[i] > 0.1f && h > maxH) {
                 maxH = h;
             }
         }
-    } else if (tempC > 0.0f) {
-        const float meltStep = std::max(0.0f, config_.melt_rate_per_deg_sec) * tempC * dt;
-        for (std::size_t i = 0; i < thickness_m_.size(); ++i) {
-            if (thickness_m_[i] > 0.0f) {
-                thickness_m_[i] = std::max(0.0f, thickness_m_[i] - meltStep);
-                if (thickness_m_[i] <= 0.0005f) {
-                    thickness_m_[i] = 0.0f;
-                    intact_mask_[i] = 0.0f;
+        has_any_ice_ = anyIceCell;
+        has_fractured_open_water_ = (maxH > 0.004f) && anyFracturedOpenWater;
+    } else if (has_any_ice_) {
+        if (tempC > 0.0f) {
+            const float meltStep = std::max(0.0f, config_.melt_rate_per_deg_sec) * tempC * dt;
+            for (std::size_t i = 0; i < thickness_m_.size(); ++i) {
+                if (refreeze_delay_sec_[i] > 0.0f) {
+                    refreeze_delay_sec_[i] = std::max(0.0f, refreeze_delay_sec_[i] - dt);
+                    anyIceCell = true;
+                    anyFracturedOpenWater = true;
                 }
-                gridChanged = true;
+                if (thickness_m_[i] > 0.0f) {
+                    thickness_m_[i] = std::max(0.0f, thickness_m_[i] - meltStep);
+                    if (thickness_m_[i] <= 0.0005f) {
+                        thickness_m_[i] = 0.0f;
+                        intact_mask_[i] = 0.0f;
+                    } else {
+                        anyIceCell = true;
+                    }
+                    gridChanged = true;
+                }
+                if (intact_mask_[i] > 0.1f && thickness_m_[i] > maxH) {
+                    maxH = thickness_m_[i];
+                } else if (water_depth_m_[i] > 0.001f && intact_mask_[i] < 0.5f) {
+                    anyFracturedOpenWater = true;
+                }
             }
-            if (intact_mask_[i] > 0.1f && thickness_m_[i] > maxH) {
-                maxH = thickness_m_[i];
+        } else {
+            for (std::size_t i = 0; i < thickness_m_.size(); ++i) {
+                if (thickness_m_[i] > 0.0f || refreeze_delay_sec_[i] > 0.0f) {
+                    anyIceCell = true;
+                }
+                if (intact_mask_[i] > 0.1f && thickness_m_[i] > maxH) {
+                    maxH = thickness_m_[i];
+                } else if (water_depth_m_[i] > 0.001f && intact_mask_[i] < 0.5f) {
+                    anyFracturedOpenWater = true;
+                }
             }
         }
+        has_any_ice_ = anyIceCell;
+        has_fractured_open_water_ = (maxH > 0.004f) && anyFracturedOpenWater;
     } else {
-        for (std::size_t i = 0; i < thickness_m_.size(); ++i) {
-            if (intact_mask_[i] > 0.1f && thickness_m_[i] > maxH) {
-                maxH = thickness_m_[i];
-            }
-        }
+        has_fractured_open_water_ = false;
     }
 
     diagnostics_.max_thickness_m = maxH;
@@ -586,6 +694,7 @@ bool LagoonIceSystem::fractureDisc(
     }
 
     if (anyBroken) {
+        has_fractured_open_water_ = true;
         if (anySignificantBreak) {
             breaking_this_step_ = true;
             break_indicator_timer_sec_ = 0.45f;

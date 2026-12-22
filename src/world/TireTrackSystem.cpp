@@ -91,6 +91,10 @@ void TireTrackSystem::stampRutSegment(
             if (qDepth > cell) {
                 cell = qDepth;
                 has_rut_depth_ = true;
+                const std::size_t tileIdx =
+                    (static_cast<std::size_t>(iz) / kRutTileSize) * kRutTilesPerAxis +
+                    (static_cast<std::size_t>(ix) / kRutTileSize);
+                active_rut_tiles_[tileIdx] = 1u;
             }
         }
     }
@@ -360,16 +364,40 @@ void TireTrackSystem::applySnowfallDecay(float freshSnowMeters) noexcept {
     const float decayScale = std::exp(-freshSnowMeters / 0.075f);
     const float linearDropUnits = (freshSnowMeters / 0.18f) * (0.12f / kRutGridMaxDepthM) * 65535.0f;
     bool anyNonZero = false;
-    for (std::uint16_t& cell : rut_depth_grid_) {
-        if (cell == 0u) {
-            continue;
-        }
-        const float nextVal = static_cast<float>(cell) * decayScale - linearDropUnits;
-        if (nextVal <= 0.5f) {
-            cell = 0u;
-        } else {
-            cell = static_cast<std::uint16_t>(std::lround(nextVal));
-            anyNonZero = true;
+    for (std::uint32_t tz = 0; tz < kRutTilesPerAxis; ++tz) {
+        const std::size_t tileRowOff = static_cast<std::size_t>(tz) * kRutTilesPerAxis;
+        const std::uint32_t z0 = tz * kRutTileSize;
+        const std::uint32_t z1 = z0 + kRutTileSize;
+        for (std::uint32_t tx = 0; tx < kRutTilesPerAxis; ++tx) {
+            const std::size_t tileIdx = tileRowOff + tx;
+            if (active_rut_tiles_[tileIdx] == 0u) {
+                continue;
+            }
+            const std::uint32_t x0 = tx * kRutTileSize;
+            const std::uint32_t x1 = x0 + kRutTileSize;
+            bool tileAnyNonZero = false;
+            for (std::uint32_t iz = z0; iz < z1; ++iz) {
+                const std::size_t rowOff =
+                    static_cast<std::size_t>(iz) * static_cast<std::size_t>(kRutGridResolution);
+                for (std::uint32_t ix = x0; ix < x1; ++ix) {
+                    std::uint16_t& cell = rut_depth_grid_[rowOff + ix];
+                    if (cell == 0u) {
+                        continue;
+                    }
+                    const float nextVal = static_cast<float>(cell) * decayScale - linearDropUnits;
+                    if (nextVal <= 0.5f) {
+                        cell = 0u;
+                    } else {
+                        cell = static_cast<std::uint16_t>(std::lround(nextVal));
+                        tileAnyNonZero = true;
+                    }
+                }
+            }
+            if (!tileAnyNonZero) {
+                active_rut_tiles_[tileIdx] = 0u;
+            } else {
+                anyNonZero = true;
+            }
         }
     }
     has_rut_depth_ = anyNonZero;
@@ -381,6 +409,7 @@ void TireTrackSystem::reset() {
     }
     pending_segments_.clear();
     std::fill(rut_depth_grid_.begin(), rut_depth_grid_.end(), static_cast<std::uint16_t>(0u));
+    active_rut_tiles_.fill(0u);
     has_rut_depth_ = false;
     total_segments_generated_ = 0;
 }
