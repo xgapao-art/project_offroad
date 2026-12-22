@@ -1186,7 +1186,9 @@ void main() {
             }
         }
 
-        float wetNoise = isTrackedBelt ? fbm3D(noisePos * 2.6) : fbm3D(noisePos * 5.5);
+        float wetNoise = (rawWetness > 0.005)
+            ? (isTrackedBelt ? fbm3D(noisePos * 2.6) : fbm3D(noisePos * 5.5))
+            : 0.5;
         float edgeNoise = (wetNoise - 0.5) * (isTrackedBelt ? 0.28 : 0.06);
         float waterlineMask = isRotatingWheel
             ? smoothstep(0.02, 0.12, rawWetness)
@@ -1197,14 +1199,21 @@ void main() {
         effectiveWetness = isEmissiveLit ? 0.0 : (waterlineMask * dryProgress);
 
         // Organic mud clumps + diagonal wheel-flung streaks + soft dust haze (linear progression 0.0..0.95)
-        float clumps = isTrackedBelt ? beltClumps : (fbm3D(noisePos * 14.0) / 0.875);
-        float streaks = isTrackedBelt
-            ? beltStreaks
-            : (fbm3D(vec3(noisePos.x * 22.0, noisePos.y * 28.0 - noisePos.z * 14.0, noisePos.z * 12.0)) / 0.875);
-        float dustFilm = isTrackedBelt ? beltBand : (fbm3D(noisePos * 7.5) / 0.875);
-        float splatterPattern = isTrackedBelt
-            ? (beltBand * 0.52 + beltClumps * 0.34 + beltStreaks * 0.14)
-            : (clumps * 0.55 + streaks * 0.45);
+        // Skip 3x 3-octave 3D FBM evaluations when rawMud is zero (clean/dry vehicle pixels).
+        float clumps = 0.0;
+        float streaks = 0.0;
+        float dustFilm = 0.0;
+        float splatterPattern = 0.0;
+        if (rawMud > 0.005) {
+            clumps = isTrackedBelt ? beltClumps : (fbm3D(noisePos * 14.0) / 0.875);
+            streaks = isTrackedBelt
+                ? beltStreaks
+                : (fbm3D(vec3(noisePos.x * 22.0, noisePos.y * 28.0 - noisePos.z * 14.0, noisePos.z * 12.0)) / 0.875);
+            dustFilm = isTrackedBelt ? beltBand : (fbm3D(noisePos * 7.5) / 0.875);
+            splatterPattern = isTrackedBelt
+                ? (beltBand * 0.52 + beltClumps * 0.34 + beltStreaks * 0.14)
+                : (clumps * 0.55 + streaks * 0.45);
+        }
         float mudThresh = isTrackedBelt
             ? mix(0.80, 0.36, clamp(rawMud, 0.0, 0.95))
             : mix(0.82, 0.14, clamp(rawMud, 0.0, 0.95));
@@ -1568,9 +1577,12 @@ void main() {
         roughness = mix(roughness, mix(0.88, 0.48, scene.snowParams.y), modelSnowMask);
 
         vec3 N = normalize(shadingNormal);
-        vec3 V = normalize(scene.cameraPos.xyz - inWorldPos);
+        vec3 toCam = scene.cameraPos.xyz - inWorldPos;
+        float camDist = length(toCam);
+        vec3 V = toCam / max(camDist, 1.0e-5);
         float NdotV = max(dot(N, V), 0.0);
         vec3 R = reflect(-V, N);
+        float snowAndMudSuppress = clamp(max(mudMask, modelSnowMask * 0.97), 0.0, 0.98);
 
         // 360° dynamic reflection cubemap (mip level driven by material roughness)
         float maxMip = float(max(textureQueryLevels(envCubemapSampler) - 1, 0));
@@ -1578,95 +1590,110 @@ void main() {
         vec3 envCol = textureLod(envCubemapSampler, normalize(R), mipLevel).rgb;
         envCol += sunColor * (pow(max(dot(R, lightDir), 0.0), 16.0) * 0.18 * mix(0.35, 1.0, shadow));
 
-        // Screen-Space Reflection ray marching in view space
-        vec3 rayOriginVS = (scene.view * vec4(inWorldPos, 1.0)).xyz;
-        vec3 rayDirVS = normalize((scene.view * vec4(R, 0.0)).xyz);
-        float dirFade = smoothstep(0.10, -0.25, rayDirVS.z);
-
+        // Screen-Space Reflection ray marching in view space.
+        // Skip raymarching on matte/muddy/snow-covered/rusty/distant pixels where cubemap mip already dominates.
         vec3 ssrCol = envCol;
         float ssrWeight = 0.0;
-        if (dirFade > 0.01) {
-            // Interleaved gradient noise jitter to eliminate ray-march banding
-            float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-            const int kSteps = 28;
-            const float maxDist = 16.0;
-            const float stepSize = maxDist / float(kSteps);
-            float thickness = max(0.38, stepSize * 1.65);
+        bool ssrEligible = (roughness <= 0.62) &&
+                           (snowAndMudSuppress <= 0.72) &&
+                           (camDist <= 22.0) &&
+                           !(isWhiteWheel && rimRustMask > 0.55);
+        if (ssrEligible) {
+            vec3 rayOriginVS = (scene.view * vec4(inWorldPos, 1.0)).xyz;
+            vec3 rayDirVS = normalize((scene.view * vec4(R, 0.0)).xyz);
+            float dirFade = smoothstep(0.10, -0.25, rayDirVS.z);
 
-            float prevT = 0.05;
-            float t = stepSize * (0.35 + 0.65 * ign);
-            bool hit = false;
-            vec2 hitUV = vec2(0.0);
-            float hitT = maxDist;
+            if (dirFade > 0.01) {
+                // Analytical scalar projection/unprojection (scene.proj is diagonal Vulkan perspective)
+                float p00 = scene.proj[0][0];
+                float p11 = scene.proj[1][1];
+                float p22 = scene.proj[2][2];
+                float p23 = scene.proj[2][3];
+                float p32 = scene.proj[3][2];
 
-            for (int i = 0; i < kSteps; ++i) {
-                vec3 sampleVS = rayOriginVS + rayDirVS * t;
-                vec4 clip = scene.proj * vec4(sampleVS, 1.0);
-                if (clip.w <= 1.0e-4) {
-                    break;
-                }
-                vec2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
-                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-                    break;
-                }
-                float rawDepth = texture(sceneDepthSampler, uv).r;
-                if (rawDepth < 0.9999) {
-                    vec4 scenePosVS = scene.invProj * vec4(uv * 2.0 - 1.0, rawDepth, 1.0);
-                    float sceneZ = scenePosVS.z / scenePosVS.w;
-                    float depthDiff = sceneZ - sampleVS.z;
-                    if (depthDiff > 0.0 && depthDiff < thickness) {
-                        // 5-step binary search refinement
-                        float lo = prevT;
-                        float hi = t;
-                        for (int b = 0; b < 5; ++b) {
-                            float mid = 0.5 * (lo + hi);
-                            vec3 midVS = rayOriginVS + rayDirVS * mid;
-                            vec4 midClip = scene.proj * vec4(midVS, 1.0);
-                            vec2 midUV = (midClip.xy / max(midClip.w, 1.0e-4)) * 0.5 + 0.5;
-                            float midDepth = texture(sceneDepthSampler, clamp(midUV, 0.0, 1.0)).r;
-                            vec4 midSceneVS = scene.invProj * vec4(midUV * 2.0 - 1.0, midDepth, 1.0);
-                            float midSceneZ = midSceneVS.z / midSceneVS.w;
-                            if (midSceneZ - midVS.z > 0.0) {
-                                hi = mid;
-                            } else {
-                                lo = mid;
-                            }
-                        }
-                        float finalT = 0.5 * (lo + hi);
-                        vec3 finalVS = rayOriginVS + rayDirVS * finalT;
-                        vec4 finalClip = scene.proj * vec4(finalVS, 1.0);
-                        hitUV = (finalClip.xy / max(finalClip.w, 1.0e-4)) * 0.5 + 0.5;
-                        hitT = finalT;
-                        hit = true;
+                // Interleaved gradient noise jitter to eliminate ray-march banding
+                float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+                const int kSteps = 20;
+                const float maxDist = 16.0;
+                const float stepSize = maxDist / float(kSteps);
+                float thickness = max(0.42, stepSize * 1.65);
+
+                float prevT = 0.05;
+                float t = stepSize * (0.35 + 0.65 * ign);
+                bool hit = false;
+                vec2 hitUV = vec2(0.0);
+                float hitT = maxDist;
+
+                for (int i = 0; i < kSteps; ++i) {
+                    vec3 sampleVS = rayOriginVS + rayDirVS * t;
+                    float clipW = sampleVS.z * p23;
+                    if (clipW <= 1.0e-4) {
                         break;
                     }
+                    float invW = 1.0 / clipW;
+                    vec2 uv = vec2(sampleVS.x * p00, sampleVS.y * p11) * (0.5 * invW) + 0.5;
+                    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+                        break;
+                    }
+                    float rawDepth = texture(sceneDepthSampler, uv).r;
+                    if (rawDepth < 0.9999) {
+                        float sceneZ = p32 / (p23 * rawDepth - p22);
+                        float depthDiff = sceneZ - sampleVS.z;
+                        if (depthDiff > 0.0 && depthDiff < thickness) {
+                            // 4-step binary search refinement (1/16 step precision)
+                            float lo = prevT;
+                            float hi = t;
+                            for (int b = 0; b < 4; ++b) {
+                                float mid = 0.5 * (lo + hi);
+                                vec3 midVS = rayOriginVS + rayDirVS * mid;
+                                float midInvW = 1.0 / max(midVS.z * p23, 1.0e-4);
+                                vec2 midUV = vec2(midVS.x * p00, midVS.y * p11) * (0.5 * midInvW) + 0.5;
+                                float midDepth = texture(sceneDepthSampler, clamp(midUV, 0.0, 1.0)).r;
+                                float midSceneZ = p32 / (p23 * midDepth - p22);
+                                if (midSceneZ - midVS.z > 0.0) {
+                                    hi = mid;
+                                } else {
+                                    lo = mid;
+                                }
+                            }
+                            float finalT = 0.5 * (lo + hi);
+                            vec3 finalVS = rayOriginVS + rayDirVS * finalT;
+                            float finalInvW = 1.0 / max(finalVS.z * p23, 1.0e-4);
+                            hitUV = vec2(finalVS.x * p00, finalVS.y * p11) * (0.5 * finalInvW) + 0.5;
+                            hitT = finalT;
+                            hit = true;
+                            break;
+                        }
+                    }
+                    prevT = t;
+                    t += stepSize;
                 }
-                prevT = t;
-                t += stepSize;
-            }
 
-            if (hit && hitUV.x >= 0.0 && hitUV.x <= 1.0 && hitUV.y >= 0.0 && hitUV.y <= 1.0) {
-                vec2 edgeDist = min(hitUV, 1.0 - hitUV);
-                float edgeFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
-                float distFade = 1.0 - smoothstep(0.45, 1.0, hitT / maxDist);
-                ssrWeight = edgeFade * dirFade * distFade;
+                if (hit && hitUV.x >= 0.0 && hitUV.x <= 1.0 && hitUV.y >= 0.0 && hitUV.y <= 1.0) {
+                    vec2 edgeDist = min(hitUV, 1.0 - hitUV);
+                    float edgeFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
+                    float distFade = 1.0 - smoothstep(0.45, 1.0, hitT / maxDist);
+                    ssrWeight = edgeFade * dirFade * distFade;
 
-                // Compact 5-tap roughness blur
-                float blurRad = roughness * 0.0085 * (0.4 + 0.6 * (hitT / maxDist));
-                vec3 c0 = texture(sceneColorSampler, hitUV).rgb;
-                vec3 c1 = texture(sceneColorSampler, clamp(hitUV + vec2( blurRad, 0.0), 0.001, 0.999)).rgb;
-                vec3 c2 = texture(sceneColorSampler, clamp(hitUV + vec2(-blurRad, 0.0), 0.001, 0.999)).rgb;
-                vec3 c3 = texture(sceneColorSampler, clamp(hitUV + vec2(0.0,  blurRad), 0.001, 0.999)).rgb;
-                vec3 c4 = texture(sceneColorSampler, clamp(hitUV + vec2(0.0, -blurRad), 0.001, 0.999)).rgb;
-                ssrCol = (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
+                    vec3 c0 = texture(sceneColorSampler, hitUV).rgb;
+                    if (roughness < 0.08) {
+                        ssrCol = c0;
+                    } else {
+                        // Compact 5-tap roughness blur
+                        float blurRad = roughness * 0.0085 * (0.4 + 0.6 * (hitT / maxDist));
+                        vec3 c1 = texture(sceneColorSampler, clamp(hitUV + vec2( blurRad, 0.0), 0.001, 0.999)).rgb;
+                        vec3 c2 = texture(sceneColorSampler, clamp(hitUV + vec2(-blurRad, 0.0), 0.001, 0.999)).rgb;
+                        vec3 c3 = texture(sceneColorSampler, clamp(hitUV + vec2(0.0,  blurRad), 0.001, 0.999)).rgb;
+                        vec3 c4 = texture(sceneColorSampler, clamp(hitUV + vec2(0.0, -blurRad), 0.001, 0.999)).rgb;
+                        ssrCol = (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
+                    }
+                }
             }
         }
 
         vec3 finalEnv = mix(envCol, ssrCol, ssrWeight);
         vec3 H = normalize(lightDir + V);
         float NdotH = max(dot(N, H), 0.0);
-
-        float snowAndMudSuppress = clamp(max(mudMask, modelSnowMask * 0.97), 0.0, 0.98);
         if (isWhiteWheel) {
             // Dielectric semi-gloss Limestone white steel paint + matte rust suppression
             float paintMask = (1.0 - rimRustMask) * (1.0 - rimBoltMask * 0.55) * (1.0 - snowAndMudSuppress * 0.90);

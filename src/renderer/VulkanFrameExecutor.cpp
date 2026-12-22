@@ -623,6 +623,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             ops_.cmd_set_scissor(cmd, 0, 1, &shadowScissor);
 
             const VkDeviceSize zeroOffset = 0;
+            VkBuffer boundShadowVb = VK_NULL_HANDLE;
+            VkBuffer boundShadowIb = VK_NULL_HANDLE;
             auto drawShadowBatch = [&](const StaticMeshDrawBatch* batch) {
                 if (batch == nullptr) {
                     return;
@@ -641,8 +643,14 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                         ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetShadowPipeline);
                         boundShadowPipeline = targetShadowPipeline;
                     }
-                    ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
-                    ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                    if (draw.vertex_buffer != boundShadowVb) {
+                        ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+                        boundShadowVb = draw.vertex_buffer;
+                    }
+                    if (draw.index_buffer != boundShadowIb) {
+                        ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                        boundShadowIb = draw.index_buffer;
+                    }
                     ops_.cmd_push_constants(
                         cmd,
                         shadowPass->pipeline_layout,
@@ -856,6 +864,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                 );
                 const VkDeviceSize zeroOffset = 0;
                 VkDescriptorSet boundCubeMatSet = VK_NULL_HANDLE;
+                VkBuffer boundCubeVb = VK_NULL_HANDLE;
+                VkBuffer boundCubeIb = VK_NULL_HANDLE;
                 for (const auto& draw : drawBatch->commands) {
                     if (draw.skip_cubemap ||
                         draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
@@ -888,8 +898,14 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                         );
                         boundCubeMatSet = targetMatSet;
                     }
-                    ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
-                    ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                    if (draw.vertex_buffer != boundCubeVb) {
+                        ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+                        boundCubeVb = draw.vertex_buffer;
+                    }
+                    if (draw.index_buffer != boundCubeIb) {
+                        ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                        boundCubeIb = draw.index_buffer;
+                    }
                     ops_.cmd_push_constants(
                         cmd,
                         drawBatch->pipeline_layout,
@@ -902,56 +918,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                 }
             }
 
-            if (grass != nullptr &&
-                grass->pipeline != VK_NULL_HANDLE &&
-                grass->pipeline_layout != VK_NULL_HANDLE &&
-                grass->vertex_buffer != VK_NULL_HANDLE &&
-                grass->index_buffer != VK_NULL_HANDLE &&
-                grass->instance_buffer != VK_NULL_HANDLE &&
-                !grass->chunk_draws.empty()) {
-                ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grass->pipeline);
-                ops_.cmd_bind_descriptor_sets(
-                    cmd,
-                    VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    grass->pipeline_layout,
-                    0,
-                    1,
-                    &envCubemap->scene_descriptor_sets[face],
-                    0,
-                    nullptr
-                );
-                const std::array<VkBuffer, 2> grassVbs{grass->vertex_buffer, grass->instance_buffer};
-                const std::array<VkDeviceSize, 2> grassOffsets{0, 0};
-                ops_.cmd_bind_vertex_buffers(cmd, 0, 2, grassVbs.data(), grassOffsets.data());
-                ops_.cmd_bind_index_buffer(cmd, grass->index_buffer, 0, VK_INDEX_TYPE_UINT32);
-                ops_.cmd_push_constants(
-                    cmd,
-                    grass->pipeline_layout,
-                    VK_SHADER_STAGE_VERTEX_BIT,
-                    0,
-                    sizeof(GrassPushConstants),
-                    &grass->push_constants
-                );
-                for (const auto& chunkDraw : grass->chunk_draws) {
-                    if (chunkDraw.archetype >= grass->archetype_lods.size() ||
-                        chunkDraw.lod >= grass->archetype_lods[chunkDraw.archetype].size() ||
-                        chunkDraw.instance_count == 0u) {
-                        continue;
-                    }
-                    const auto& lodRange = grass->archetype_lods[chunkDraw.archetype][chunkDraw.lod];
-                    if (lodRange.index_count == 0u) {
-                        continue;
-                    }
-                    ops_.cmd_draw_indexed(
-                        cmd,
-                        lodRange.index_count,
-                        chunkDraw.instance_count,
-                        lodRange.first_index,
-                        0,
-                        chunkDraw.first_instance
-                    );
-                }
-            }
+            // Skip individual sub-pixel grass blades inside the 128x128 reflection cubemap
+            // (terrain already provides the matching green/frosted/snow ground albedo).
 
             if (water != nullptr &&
                 water->pipeline != VK_NULL_HANDLE &&
@@ -1218,6 +1186,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
         const VkDeviceSize zeroOffset = 0;
         VkDescriptorSet boundMatSet = VK_NULL_HANDLE;
+        VkBuffer boundMainVb = VK_NULL_HANDLE;
+        VkBuffer boundMainIb = VK_NULL_HANDLE;
         for (const auto& draw : drawBatch->commands) {
             if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
                 draw.index_count == 0) {
@@ -1246,8 +1216,14 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                 );
                 boundMatSet = targetMatSet;
             }
-            ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
-            ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+            if (draw.vertex_buffer != boundMainVb) {
+                ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+                boundMainVb = draw.vertex_buffer;
+            }
+            if (draw.index_buffer != boundMainIb) {
+                ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                boundMainIb = draw.index_buffer;
+            }
             ops_.cmd_push_constants(
                 cmd,
                 drawBatch->pipeline_layout,
@@ -1462,6 +1438,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
         const VkDeviceSize zeroOffset = 0;
         VkDescriptorSet boundVehMatSet = VK_NULL_HANDLE;
+        VkBuffer boundVehVb = VK_NULL_HANDLE;
+        VkBuffer boundVehIb = VK_NULL_HANDLE;
         for (const auto& draw : vehBatch->commands) {
             if (draw.vertex_buffer == VK_NULL_HANDLE || draw.index_buffer == VK_NULL_HANDLE ||
                 draw.index_count == 0) {
@@ -1490,8 +1468,14 @@ FrameStatus VulkanFrameExecutor::renderFrame(
                 );
                 boundVehMatSet = targetMatSet;
             }
-            ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
-            ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+            if (draw.vertex_buffer != boundVehVb) {
+                ops_.cmd_bind_vertex_buffers(cmd, 0, 1, &draw.vertex_buffer, &zeroOffset);
+                boundVehVb = draw.vertex_buffer;
+            }
+            if (draw.index_buffer != boundVehIb) {
+                ops_.cmd_bind_index_buffer(cmd, draw.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                boundVehIb = draw.index_buffer;
+            }
             ops_.cmd_push_constants(
                 cmd,
                 vehBatch->pipeline_layout,

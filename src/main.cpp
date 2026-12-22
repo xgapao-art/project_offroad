@@ -6309,6 +6309,7 @@ int main(int argc, char** argv) {
             vehicleSnowCover = 0.0f;
             trackFrostCover.fill(0.0f);
             frontSnowState = {};
+            envCubemapInitialized = false;
             exhaustSmokeSystem.reset();
             std::fill(vehicleWetness.grid.begin(), vehicleWetness.grid.end(), 0.0f);
             std::fill(vehicleWetness.mud_grid.begin(), vehicleWetness.mud_grid.end(), 0.0f);
@@ -6366,6 +6367,7 @@ int main(int argc, char** argv) {
             lagoonIceGpu.gpu_initialized = false;
             snowAccumulationSystem.reset();
             snowMaskGpu.gpu_initialized = false;
+            envCubemapInitialized = false;
             vehicleSnowCover = 0.0f;
             trackFrostCover.fill(0.0f);
             frontSnowState = {};
@@ -6511,9 +6513,11 @@ int main(int argc, char** argv) {
                     }
                     physicsWorld->recoverVehicleInPlace();
                     physicsWorld->teleportVehicleTo(tpPos, benchAction->teleport_yaw_rad);
+                    envCubemapInitialized = false;
                 }
                 if (benchAction->set_temperature_c.has_value()) {
                     windSystem.setAirTemperatureC(*benchAction->set_temperature_c);
+                    envCubemapInitialized = false;
                 }
                 if (benchAction->set_precip_level.has_value()) {
                     precipitationSystem.setAutoLevel(*benchAction->set_precip_level);
@@ -6528,6 +6532,7 @@ int main(int argc, char** argv) {
                         lagoonIceSystem.setUniformThickness(*benchAction->set_ice_thickness_m);
                     }
                     lagoonIceGpu.gpu_initialized = false;
+                    envCubemapInitialized = false;
                 }
                 if (benchAction->set_snow_depth_m.has_value()) {
                     snowAccumulationSystem.reset();
@@ -6538,6 +6543,7 @@ int main(int argc, char** argv) {
                         frontSnowState = {};
                     }
                     snowMaskGpu.gpu_initialized = false;
+                    envCubemapInitialized = false;
                 }
                 if (benchAction->clear_tracks) {
                     tireTrackSystem.reset();
@@ -8669,6 +8675,40 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        // Group opaque environment draws by (pipeline, material, VB, IB) to eliminate
+        // tree bark/foliage pipeline ping-pong and redundant clod VB/IB binds across
+        // shadow, cubemap, and main passes.
+        std::stable_sort(
+            drawCommands.begin(),
+            drawCommands.end(),
+            [](const offroad::renderer::StaticMeshDrawCommand& a,
+               const offroad::renderer::StaticMeshDrawCommand& b) noexcept {
+                if (a.pipeline != b.pipeline) return a.pipeline < b.pipeline;
+                if (a.material_descriptor_set != b.material_descriptor_set) {
+                    return a.material_descriptor_set < b.material_descriptor_set;
+                }
+                if (a.vertex_buffer != b.vertex_buffer) return a.vertex_buffer < b.vertex_buffer;
+                return a.index_buffer < b.index_buffer;
+            }
+        );
+        // Group vehicle draws by (glass-after-opaque, pipeline, material, VB, IB)
+        std::stable_sort(
+            vehicleDrawCommands.begin(),
+            vehicleDrawCommands.end(),
+            [](const offroad::renderer::StaticMeshDrawCommand& a,
+               const offroad::renderer::StaticMeshDrawCommand& b) noexcept {
+                const bool aGlass = (a.push_constants.flags[2] == 2u);
+                const bool bGlass = (b.push_constants.flags[2] == 2u);
+                if (aGlass != bGlass) return !aGlass && bGlass;
+                if (a.pipeline != b.pipeline) return a.pipeline < b.pipeline;
+                if (a.material_descriptor_set != b.material_descriptor_set) {
+                    return a.material_descriptor_set < b.material_descriptor_set;
+                }
+                if (a.vertex_buffer != b.vertex_buffer) return a.vertex_buffer < b.vertex_buffer;
+                return a.index_buffer < b.index_buffer;
+            }
+        );
 
         const offroad::renderer::StaticMeshDrawBatch drawBatch{
             meshPipeline->handle(),
