@@ -1,4 +1,6 @@
 #include "app/BenchmarkRunner.hpp"
+#include "app/HudController.hpp"
+#include "app/InputController.hpp"
 #include "app/StartupDiagnostics.hpp"
 #include "assets/AssetModel.hpp"
 #include "assets/GlbLoader.hpp"
@@ -37,6 +39,7 @@
 #include "renderer/VulkanWaterPipeline.hpp"
 #include "renderer/VulkanWaterSim.hpp"
 #include "vehicle/VehicleHierarchy.hpp"
+#include "vehicle/VehicleRoster.hpp"
 #include "vehicle/VehicleSpec.hpp"
 #include "vehicle/WheelTreadBaker.hpp"
 #include "world/DirtClodSystem.hpp"
@@ -1769,17 +1772,24 @@ int main(int argc, char** argv) {
     bool envCubemapInitialized = false;
     std::uint64_t envCubemapFaceCounter = 0;
 
+    offroad::vehicle::VehicleRoster vehicleRoster;
+    if (cli.vehicle_id.has_value()) {
+        if (!vehicleRoster.selectById(*cli.vehicle_id)) {
+            std::cerr << "Warning: unknown --vehicle value '" << *cli.vehicle_id
+                      << "'; defaulting to Defender 90.\n";
+        }
+    }
     constexpr std::uint32_t kVehicleWetnessW = offroad::world::VehicleSurfaceCoatSystem::kWidth;
     constexpr std::uint32_t kVehicleWetnessH = offroad::world::VehicleSurfaceCoatSystem::kHeight;
     constexpr std::uint32_t kVehicleWetnessD = offroad::world::VehicleSurfaceCoatSystem::kDepth;
-    std::array<float, 3> vehicleWetnessMin{-0.96f, -0.03f, -2.05f};
-    std::array<float, 3> vehicleWetnessMax{ 0.96f,  2.02f,  2.12f};
-    std::array<float, 2> chassisBodyHalfExtentsXZ{0.935f, 2.020f};
-    std::array<float, 3> chassisColliderCenterLocal{0.0f, 1.15f, 0.0f};
-    std::array<float, 3> chassisColliderHalfExtents{0.935f, 0.85f, 2.020f};
-    float envProbeHeightOffset = 2.15f;
-    std::array<float, 4> wheelRadiiFromAsset{0.389f, 0.389f, 0.389f, 0.389f};
-    std::array<float, 4> wheelWidthsFromAsset{0.260f, 0.260f, 0.260f, 0.260f};
+    std::array<float, 3> vehicleWetnessMin = vehicleRoster.active().wetness_min;
+    std::array<float, 3> vehicleWetnessMax = vehicleRoster.active().wetness_max;
+    std::array<float, 2> chassisBodyHalfExtentsXZ = vehicleRoster.active().chassis_half_extents_xz;
+    std::array<float, 3> chassisColliderCenterLocal = vehicleRoster.active().collider_center_local;
+    std::array<float, 3> chassisColliderHalfExtents = vehicleRoster.active().collider_half_extents;
+    float envProbeHeightOffset = vehicleRoster.active().env_probe_height_offset;
+    std::array<float, 4> wheelRadiiFromAsset = vehicleRoster.active().wheel_radii;
+    std::array<float, 4> wheelWidthsFromAsset = vehicleRoster.active().wheel_widths;
     offroad::world::VehicleSurfaceCoatSystem vehicleSurfaceCoat;
     struct ScopedVehicleWetness {
         VkDevice device = VK_NULL_HANDLE;
@@ -1936,57 +1946,16 @@ int main(int argc, char** argv) {
     std::vector<UploadedPrimitive> dirtClodPrimitives;
     std::vector<UploadedPrimitive> iceSlabPrimitives;
     MaterialGpuBundle materialBundle;
-    struct VehicleSlot {
-        offroad::vehicle::VehicleSpec spec{};
-        std::optional<offroad::vehicle::VehicleHierarchy> hierarchy;
-        std::vector<UploadedPrimitive> primitives;
-        std::array<std::optional<std::size_t>, 4> wheel_node_indices{};
-        std::optional<std::size_t> rear_frame_node_index{};
-        std::optional<std::size_t> track_left_node{};
-        std::optional<std::size_t> track_right_node{};
-        std::array<std::optional<std::size_t>, 2> sprocket_nodes{};
-        std::array<std::array<float, 3>, 2> sprocket_local_pos{};
-        std::array<std::optional<std::size_t>, 2> idler_nodes{};
-        std::array<std::array<float, 3>, 2> idler_local_pos{};
-        std::array<std::optional<std::size_t>, 12> track_road_wheel_nodes{};
-        std::array<std::array<float, 3>, 12> track_road_wheel_local_pos{};
-        std::array<std::array<float, 3>, 4> wheel_local_bbox_centers{};
-        std::array<float, 4> wheel_radii{0.389f, 0.389f, 0.389f, 0.389f};
-        std::array<float, 4> wheel_widths{0.260f, 0.260f, 0.260f, 0.260f};
-        offroad::physics::VehicleSuspensionConfig phys_config{};
-        std::array<float, 3> wetness_min{-0.96f, -0.03f, -2.10f};
-        std::array<float, 3> wetness_max{0.96f, 2.02f, 2.10f};
-        std::array<float, 3> collider_center_local{0.0f, 1.15f, 0.0f};
-        std::array<float, 3> collider_half_extents{0.935f, 0.85f, 2.020f};
-        std::array<float, 2> chassis_half_extents_xz{0.935f, 2.020f};
-        std::array<float, 3> exhaust_local_pos{-0.62f, 0.31f, 1.96f};
-        std::array<float, 3> exhaust_local_dir{-0.12f, -0.18f, 0.976f};
-        float env_probe_height_offset = 2.15f;
-        float wheel_min_local_y = 0.0f;
-        offroad::vehicle::BakedWheelTreadMap tread_map{};
-        std::filesystem::path asset_path;
-        std::size_t node_count = 0;
-        std::size_t mesh_count = 0;
-        std::size_t material_count = 0;
+    std::array<std::vector<UploadedPrimitive>, offroad::vehicle::VehicleRoster::kVehicleCount> vehicleSlotPrimitives{};
+    auto activeSlot = [&]() -> offroad::vehicle::VehicleRosterEntry& { return vehicleRoster.active(); };
+    auto activeSlotPrimitives = [&]() -> const std::vector<UploadedPrimitive>& {
+        return vehicleSlotPrimitives[vehicleRoster.activeIndex()];
     };
-    std::array<VehicleSlot, 3> vehicleSlots{};
-    std::size_t activeVehicleSlotIdx = 0;
-    if (cli.vehicle_id.has_value()) {
-        if (const auto parsedKind = offroad::vehicle::parseVehicleKind(*cli.vehicle_id)) {
-            activeVehicleSlotIdx = static_cast<std::size_t>(*parsedKind);
-        } else {
-            std::cerr << "Warning: unknown --vehicle value '" << *cli.vehicle_id
-                      << "'; defaulting to Defender 90.\n";
-        }
-    }
-    auto activeSlot = [&]() -> VehicleSlot& { return vehicleSlots[activeVehicleSlotIdx]; };
     auto activeVehicle = [&]() -> offroad::vehicle::VehicleHierarchy* {
-        return vehicleSlots[activeVehicleSlotIdx].hierarchy
-            ? &(*vehicleSlots[activeVehicleSlotIdx].hierarchy)
-            : nullptr;
+        return vehicleRoster.activeHierarchy();
     };
     std::optional<offroad::physics::PhysicsWorld> physicsWorld;
-    float frontBumperBottomYM = 0.360f;
+    float frontBumperBottomYM = vehicleRoster.active().spec.front_bumper_bottom_y;
     std::optional<offroad::audio::AudioSystem> audioSystem;
     std::array<std::optional<std::size_t>, 4> vehicleWheelNodeIndices{};
     std::optional<std::size_t> vehicleRearFrameNodeIndex{};
@@ -2000,7 +1969,7 @@ int main(int argc, char** argv) {
     std::array<std::array<float, 3>, 12> vehicleTrackRoadWheelLocalPos{};
     std::array<std::array<float, 3>, 4> vehicleWheelLocalBboxCenter{};
     auto syncActiveSlotVisuals = [&]() {
-        const VehicleSlot& slot = activeSlot();
+        const auto& slot = activeSlot();
         frontBumperBottomYM = slot.spec.front_bumper_bottom_y;
         chassisBodyHalfExtentsXZ = slot.chassis_half_extents_xz;
         chassisColliderCenterLocal = slot.collider_center_local;
@@ -4062,203 +4031,25 @@ int main(int argc, char** argv) {
             waterIndexCount = static_cast<std::uint32_t>(waterMesh->indices.size());
         }
 
-        for (std::size_t slotIdx = 0; slotIdx < vehicleSlots.size(); ++slotIdx) {
-            VehicleSlot& slot = vehicleSlots[slotIdx];
-            slot.spec = offroad::vehicle::vehicleSpecForKind(
-                static_cast<offroad::vehicle::VehicleKind>(slotIdx)
-            );
-            slot.asset_path = resolveBaseRelativePath(std::filesystem::path(slot.spec.asset_relative_path));
+        for (std::size_t slotIdx = 0; slotIdx < vehicleRoster.size(); ++slotIdx) {
+            auto& slot = vehicleRoster.entry(slotIdx);
+            const auto vehicleAssetPath = resolveBaseRelativePath(std::filesystem::path(slot.spec.asset_relative_path));
             std::string vehicleAssetError;
             auto loadedVehicleAsset = offroad::assets::loadAssetFromFile(
-                slot.asset_path,
+                vehicleAssetPath,
                 vehicleAssetError
             );
             if (!loadedVehicleAsset) {
-                std::cerr << "Error loading vehicle asset '" << slot.asset_path << "': "
+                std::cerr << "Error loading vehicle asset '" << vehicleAssetPath << "': "
                           << vehicleAssetError << '\n';
                 return 1;
             }
-            slot.node_count = loadedVehicleAsset->nodes.size();
-            slot.mesh_count = loadedVehicleAsset->meshes.size();
-            slot.material_count = loadedVehicleAsset->materials.size();
-            slot.hierarchy.emplace(std::move(*loadedVehicleAsset));
-            slot.hierarchy->setRootPosition({0.0f, 0.0f, 0.0f});
-            slot.hierarchy->updateWorldTransforms();
-
-            slot.chassis_half_extents_xz = {
-                slot.spec.snow_footprint_half_x_m,
-                slot.spec.snow_footprint_half_z_m
-            };
-            slot.exhaust_local_pos = slot.spec.exhaust_local_pos;
-            slot.exhaust_local_dir = slot.spec.exhaust_local_dir;
-            slot.wheel_radii.fill(slot.spec.wheel_radius_m);
-            slot.wheel_widths.fill(slot.spec.wheel_width_m);
-
-            offroad::assets::BoundingBox chassisVisBounds{};
-            offroad::assets::BoundingBox fullBodyBounds{};
+            offroad::vehicle::VehicleRoster::populateEntryFromLoadedAsset(
+                slot,
+                std::move(*loadedVehicleAsset),
+                vehicleAssetPath
+            );
             const auto& vAsset = slot.hierarchy->asset();
-            for (std::size_t ni = 0; ni < vAsset.nodes.size(); ++ni) {
-                const auto& node = vAsset.nodes[ni];
-                if (node.isCollisionOnly() || isSocketNodeName(node.name) ||
-                    !node.mesh_index.has_value() || *node.mesh_index >= vAsset.meshes.size()) {
-                    continue;
-                }
-                const bool isMainWheel = (node.name.rfind("Wheel_", 0) == 0);
-                const bool isSpareWheel = (node.name == "Spare_Wheel");
-                if (isMainWheel) {
-                    continue;
-                }
-                const auto& worldMat = slot.hierarchy->nodeWorldMatrix(ni);
-                const auto& mesh = vAsset.meshes[*node.mesh_index];
-                for (const auto& prim : mesh.primitives) {
-                    if (!prim.bounds.valid) {
-                        continue;
-                    }
-                    const float pMin[3]{
-                        prim.bounds.min[0] + worldMat[12],
-                        prim.bounds.min[1] + worldMat[13],
-                        prim.bounds.min[2] + worldMat[14]
-                    };
-                    const float pMax[3]{
-                        prim.bounds.max[0] + worldMat[12],
-                        prim.bounds.max[1] + worldMat[13],
-                        prim.bounds.max[2] + worldMat[14]
-                    };
-                    auto expandBox = [&](offroad::assets::BoundingBox& b) {
-                        if (!b.valid) {
-                            b.valid = true;
-                            for (int a = 0; a < 3; ++a) {
-                                b.min[a] = pMin[a];
-                                b.max[a] = pMax[a];
-                            }
-                        } else {
-                            for (int a = 0; a < 3; ++a) {
-                                b.min[a] = std::min(b.min[a], pMin[a]);
-                                b.max[a] = std::max(b.max[a], pMax[a]);
-                            }
-                        }
-                    };
-                    expandBox(fullBodyBounds);
-                    if (!isSpareWheel) {
-                        expandBox(chassisVisBounds);
-                    }
-                }
-            }
-            if (chassisVisBounds.valid) {
-                const float colMinY = std::max(chassisVisBounds.min[1], slot.spec.underbody_clearance_m);
-                const float colMaxY = std::max(colMinY + 0.40f, chassisVisBounds.max[1]);
-                slot.collider_center_local = {
-                    0.5f * (chassisVisBounds.min[0] + chassisVisBounds.max[0]),
-                    0.5f * (colMinY + colMaxY),
-                    0.5f * (chassisVisBounds.min[2] + chassisVisBounds.max[2])
-                };
-                slot.collider_half_extents = {
-                    std::max(0.25f, 0.5f * (chassisVisBounds.max[0] - chassisVisBounds.min[0])),
-                    std::max(0.25f, 0.5f * (colMaxY - colMinY)),
-                    std::max(0.50f, 0.5f * (chassisVisBounds.max[2] - chassisVisBounds.min[2]))
-                };
-                slot.env_probe_height_offset = chassisVisBounds.max[1] + 0.15f;
-            }
-            if (fullBodyBounds.valid) {
-                slot.wetness_min = {
-                    fullBodyBounds.min[0] - 0.03f,
-                    -0.03f,
-                    fullBodyBounds.min[2] - 0.03f
-                };
-                slot.wetness_max = {
-                    fullBodyBounds.max[0] + 0.03f,
-                    fullBodyBounds.max[1] + 0.02f,
-                    fullBodyBounds.max[2] + 0.03f
-                };
-            }
-            if (const auto sockOpt = slot.hierarchy->findNodeIndex("SOCKET_Exhaust"); sockOpt.has_value()) {
-                const auto& sockMat = slot.hierarchy->nodeWorldMatrix(*sockOpt);
-                slot.exhaust_local_pos = {sockMat[12], sockMat[13], sockMat[14]};
-                const float dl = std::sqrt(
-                    sockMat[8] * sockMat[8] + sockMat[9] * sockMat[9] + sockMat[10] * sockMat[10]
-                );
-                if (dl > 1.0e-5f) {
-                    slot.exhaust_local_dir = {sockMat[8] / dl, sockMat[9] / dl, sockMat[10] / dl};
-                }
-            }
-            slot.wheel_min_local_y = slot.hierarchy->computeMainWheelsMinY().value_or(0.0f);
-            slot.wheel_node_indices = {
-                slot.hierarchy->findNodeIndex("Wheel_FL"),
-                slot.hierarchy->findNodeIndex("Wheel_FR"),
-                slot.hierarchy->findNodeIndex("Wheel_RL"),
-                slot.hierarchy->findNodeIndex("Wheel_RR")
-            };
-            slot.rear_frame_node_index = slot.hierarchy->findNodeIndex("Frame_Rear");
-            if (slot.spec.is_tracked) {
-                slot.track_left_node = slot.hierarchy->findNodeIndex("Track_L");
-                slot.track_right_node = slot.hierarchy->findNodeIndex("Track_R");
-                const char* sprocketNames[2]{"Sprocket_L", "Sprocket_R"};
-                const char* idlerNames[2]{"Idler_L", "Idler_R"};
-                for (std::size_t s = 0; s < 2; ++s) {
-                    slot.sprocket_nodes[s] = slot.hierarchy->findNodeIndex(sprocketNames[s]);
-                    if (slot.sprocket_nodes[s].has_value()) {
-                        const auto& wm = slot.hierarchy->nodeWorldMatrix(*slot.sprocket_nodes[s]);
-                        slot.sprocket_local_pos[s] = {wm[12], wm[13], wm[14]};
-                    }
-                    slot.idler_nodes[s] = slot.hierarchy->findNodeIndex(idlerNames[s]);
-                    if (slot.idler_nodes[s].has_value()) {
-                        const auto& wm = slot.hierarchy->nodeWorldMatrix(*slot.idler_nodes[s]);
-                        slot.idler_local_pos[s] = {wm[12], wm[13], wm[14]};
-                    }
-                }
-                const char* roadWheelNames[12]{
-                    "Wheel_L0", "Wheel_L1", "Wheel_L2", "Wheel_L3", "Wheel_L4", "Wheel_L5",
-                    "Wheel_R0", "Wheel_R1", "Wheel_R2", "Wheel_R3", "Wheel_R4", "Wheel_R5"
-                };
-                for (std::size_t rw = 0; rw < 12; ++rw) {
-                    slot.track_road_wheel_nodes[rw] = slot.hierarchy->findNodeIndex(roadWheelNames[rw]);
-                    if (slot.track_road_wheel_nodes[rw].has_value()) {
-                        const auto& wm = slot.hierarchy->nodeWorldMatrix(*slot.track_road_wheel_nodes[rw]);
-                        slot.track_road_wheel_local_pos[rw] = {wm[12], wm[13], wm[14]};
-                    }
-                }
-            }
-            for (std::size_t w = 0; w < slot.wheel_node_indices.size(); ++w) {
-                if (slot.wheel_node_indices[w].has_value()) {
-                    const auto& node = vAsset.nodes[*slot.wheel_node_indices[w]];
-                    if (node.mesh_index.has_value() && *node.mesh_index < vAsset.meshes.size()) {
-                        const auto& mesh = vAsset.meshes[*node.mesh_index];
-                        bool hasBounds = false;
-                        float mn[3]{0.0f, 0.0f, 0.0f};
-                        float mx[3]{0.0f, 0.0f, 0.0f};
-                        for (const auto& prim : mesh.primitives) {
-                            if (!prim.bounds.valid) continue;
-                            if (!hasBounds) {
-                                for (int a = 0; a < 3; ++a) {
-                                    mn[a] = prim.bounds.min[a];
-                                    mx[a] = prim.bounds.max[a];
-                                }
-                                hasBounds = true;
-                            } else {
-                                for (int a = 0; a < 3; ++a) {
-                                    mn[a] = std::min(mn[a], prim.bounds.min[a]);
-                                    mx[a] = std::max(mx[a], prim.bounds.max[a]);
-                                }
-                            }
-                        }
-                        if (hasBounds) {
-                            slot.wheel_local_bbox_centers[w] = {
-                                (mn[0] + mx[0]) * 0.5f,
-                                (mn[1] + mx[1]) * 0.5f,
-                                (mn[2] + mx[2]) * 0.5f
-                            };
-                            const float derivedWidth = mx[0] - mn[0];
-                            const float derivedRadius = 0.5f * std::max(mx[1] - mn[1], mx[2] - mn[2]);
-                            if (derivedWidth > 0.05f) {
-                                slot.wheel_widths[w] = derivedWidth;
-                            }
-                            if (derivedRadius > 0.05f) {
-                                slot.wheel_radii[w] = derivedRadius;
-                            }
-                        }
-                    }
-                }
-            }
             slot.phys_config = offroad::vehicle::buildVehicleSuspensionConfig(
                 slot.spec,
                 vAsset,
@@ -4296,7 +4087,7 @@ int main(int argc, char** argv) {
             const VkDeviceSize layerBytes = static_cast<VkDeviceSize>(kTW) * kTH;
             std::vector<std::uint8_t> combinedPixels(static_cast<std::size_t>(layerBytes) * kLayers, 0u);
             for (std::uint32_t li = 0; li < kLayers; ++li) {
-                const auto& px = vehicleSlots[li].tread_map.pixels;
+                const auto& px = vehicleRoster.entry(li).tread_map.pixels;
                 if (px.size() == layerBytes) {
                     std::copy(px.begin(), px.end(), combinedPixels.begin() + static_cast<std::ptrdiff_t>(li * layerBytes));
                 }
@@ -4446,7 +4237,8 @@ int main(int argc, char** argv) {
         constexpr float kVehicleStartZ = 4.0f;
         constexpr float kInitialDropHeight = 1.5f;
         const float terrainHeightAtVehicle = terrainData->sampleHeight(kVehicleStartX, kVehicleStartZ);
-        for (auto& slot : vehicleSlots) {
+        for (std::size_t slotIdx = 0; slotIdx < vehicleRoster.size(); ++slotIdx) {
+            auto& slot = vehicleRoster.entry(slotIdx);
             slot.phys_config.chassis.initial_position = {
                 kVehicleStartX,
                 terrainHeightAtVehicle - slot.wheel_min_local_y + kInitialDropHeight,
@@ -4621,8 +4413,8 @@ int main(int argc, char** argv) {
         }
 
         std::size_t vehiclePrimitiveCount = 0;
-        for (std::size_t slotIdx = 0; slotIdx < vehicleSlots.size(); ++slotIdx) {
-            VehicleSlot& slot = vehicleSlots[slotIdx];
+        for (std::size_t slotIdx = 0; slotIdx < vehicleRoster.size(); ++slotIdx) {
+            auto& slot = vehicleRoster.entry(slotIdx);
             std::string matUploadErr;
             if (!uploadVehicleMaterialSets(*logicalDevice, *commandPool, slot.hierarchy->asset(), materialBundle, matUploadErr)) {
                 std::cerr << "Error uploading vehicle PBR textures for '" << slot.spec.display_name
@@ -4635,7 +4427,7 @@ int main(int argc, char** argv) {
                     *logicalDevice,
                     *commandPool,
                     *slot.hierarchy,
-                    slot.primitives,
+                    vehicleSlotPrimitives[slotIdx],
                     slotPrimCount,
                     vehicleUploadError,
                     cli.vehicle_host_visible,
@@ -4645,7 +4437,7 @@ int main(int argc, char** argv) {
                           << vehicleUploadError << '\n';
                 return 1;
             }
-            if (slotIdx == activeVehicleSlotIdx) {
+            if (slotIdx == vehicleRoster.activeIndex()) {
                 vehiclePrimitiveCount = slotPrimCount;
             }
         }
@@ -4732,7 +4524,7 @@ int main(int argc, char** argv) {
             }
 
             auto checkVehiclePrim = [&](const char* tag, std::size_t idx) {
-                const auto& slotPrims = activeSlot().primitives;
+                const auto& slotPrims = activeSlotPrimitives();
                 if (idx >= expectedVehiclePrims.size() || idx >= slotPrims.size() || !vHier) {
                     return;
                 }
@@ -5114,542 +4906,59 @@ int main(int argc, char** argv) {
     applyCameraConfigForSpec(activeSlot().spec);
     auto lastFrameTime = std::chrono::steady_clock::now();
     offroad::renderer::FpsCounter fpsCounter;
-    constexpr std::size_t kMaxOverlayVertices = 262144;
-    std::vector<offroad::renderer::OverlayVertex> overlayVertices(kMaxOverlayVertices);
-    std::array<char, 4096> overlayTextBuf{};
-    std::size_t overlayVertexCount = 0;
-    std::uint64_t overlayRevision = 1u;
+    offroad::app::HudController hudController(cli.benchmark_mode ? false : true);
+    offroad::app::InputController inputController;
     std::array<std::uint64_t, offroad::renderer::kDefaultFramesInFlight> uploadedOverlayRevision{0u, 0u};
     std::array<VkImageView, offroad::renderer::kDefaultFramesInFlight> lastBoundGrassBodyViews{VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::array<VkImageView, offroad::renderer::kDefaultFramesInFlight> lastBoundWaterWaveViews{VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::array<VkImageView, offroad::renderer::kDefaultFramesInFlight * 6u> lastBoundCubemapWaterWaveViews{};
     lastBoundCubemapWaterWaveViews.fill(VK_NULL_HANDLE);
-    std::uint32_t lastOverlayFps = std::numeric_limits<std::uint32_t>::max();
-    bool lastOverlayHasSample = false;
-    bool lastOverlayPaused = true;
-    constexpr bool kDefaultShowSuspensionDiagnostics = true;
-    bool showSuspensionDiagnostics = cli.benchmark_mode ? false : kDefaultShowSuspensionDiagnostics;
-    bool lastOverlayDiag = showSuspensionDiagnostics;
-    bool lastOverlayPlacement = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
-    auto lastOverlayCamMode = camera.mode();
-    auto lastDiagRefreshTime = std::chrono::steady_clock::now();
-    constexpr auto kDiagRefreshInterval = std::chrono::milliseconds(125);
-    int lastHudGear = 0;
-    std::uint32_t lastHudSpeedKmh = 0;
-    bool lastHudParkingBrake = false;
-    bool lastHudLowRange = false;
-    bool lastHudFourWheelDrive = false;
-    bool lastHudDiffLocks = false;
-    long lastHudTempTenths = 100;
-    offroad::world::PrecipitationMode lastHudPrecipMode = offroad::world::PrecipitationMode::Auto;
-    int lastHudPrecipLevel = 0;
-    int lastHudPrecipKindTag = 0;
-    bool prevShiftDown = false;
-    std::uint32_t lastHudViewportW = 0;
-    std::uint32_t lastHudViewportH = 0;
 
-    auto rebuildOverlayVertices = [&](bool hasSample, std::uint32_t fpsValue, bool isPaused, bool showDiag, bool showPlacement) {
-        const char* simStatus = isPaused ? "SIMULATION PAUSED" : "SIMULATION RUNNING";
-        int written = hasSample
-            ? std::snprintf(
-                overlayTextBuf.data(),
-                overlayTextBuf.size(),
-                "GPU: %s\nFPS: %u\n%s | CAM: %s (C)",
-                selectedGpuName.c_str(),
-                fpsValue,
-                simStatus,
-                camera.modeLabel()
-            )
-            : std::snprintf(
-                overlayTextBuf.data(),
-                overlayTextBuf.size(),
-                "GPU: %s\nFPS: --\n%s | CAM: %s (C)",
-                selectedGpuName.c_str(),
-                simStatus,
-                camera.modeLabel()
-            );
-        std::size_t textLen = (written > 0)
-            ? std::min(static_cast<std::size_t>(written), overlayTextBuf.size() - 1)
-            : 0;
-
-        if (showPlacement && physicsWorld && textLen + 1 < overlayTextBuf.size()) {
-            const auto pos = physicsWorld->chassisPosition();
-            const int placeWritten = std::snprintf(
-                overlayTextBuf.data() + textLen,
-                overlayTextBuf.size() - textLen,
-                "\n\nVEHICLE PLACEMENT MODE (F4)\n"
-                "KP4/KP6: X | KP8/KP2: Z | KP7/KP9: Y | KP1/KP3: Yaw\n"
-                "POS X=%.2fm Y=%.2fm Z=%.2fm",
-                pos[0], pos[1], pos[2]
-            );
-            if (placeWritten > 0) {
-                textLen = std::min(
-                    textLen + static_cast<std::size_t>(placeWritten),
-                    overlayTextBuf.size() - 1
-                );
-            }
-        }
-
-        if (showDiag && physicsWorld) {
-            const auto t = physicsWorld->vehicleTelemetry();
-            if (t.valid && textLen + 1 < overlayTextBuf.size()) {
-                std::array<char, 24> longSlopeBuf{};
-                std::array<char, 24> latSlopeBuf{};
-                if (t.terrain_slope.longitudinal_valid) {
-                    std::snprintf(longSlopeBuf.data(), longSlopeBuf.size(), "%+.1fdeg", t.terrain_slope.longitudinal_deg);
-                } else {
-                    std::snprintf(longSlopeBuf.data(), longSlopeBuf.size(), "N/A");
-                }
-                if (t.terrain_slope.lateral_valid) {
-                    std::snprintf(latSlopeBuf.data(), latSlopeBuf.size(), "%+.1fdeg", t.terrain_slope.lateral_deg);
-                } else {
-                    std::snprintf(latSlopeBuf.data(), latSlopeBuf.size(), "N/A");
-                }
-                std::array<char, 8> gearBuf{};
-                if (t.current_gear < 0) {
-                    std::snprintf(gearBuf.data(), gearBuf.size(), t.low_range_enabled ? "LR" : "R");
-                } else if (t.current_gear == 0) {
-                    std::snprintf(gearBuf.data(), gearBuf.size(), "N");
-                } else if (t.low_range_enabled) {
-                    std::snprintf(gearBuf.data(), gearBuf.size(), "L1");
-                } else {
-                    std::snprintf(gearBuf.data(), gearBuf.size(), "D%d", t.current_gear);
-                }
-                std::array<char, 16> comHeightBuf{};
-                if (t.com_height_valid) {
-                    std::snprintf(comHeightBuf.data(), comHeightBuf.size(), "%.2fm", t.com_height_above_ground_m);
-                } else {
-                    std::snprintf(comHeightBuf.data(), comHeightBuf.size(), "N/A");
-                }
-
-                std::array<char, 32> iceStateBuf{};
-                if (lagoonIceSystem.diagnostics().ice_entrapment > 0.05f) {
-                    const int pct = static_cast<int>(std::lround(lagoonIceSystem.diagnostics().ice_entrapment * 100.0f));
-                    std::snprintf(iceStateBuf.data(), iceStateBuf.size(), "FROZEN IN ICE (%d%%)", pct);
-                } else {
-                    const char* st =
-                        (lagoonIceSystem.diagnostics().state == offroad::world::LagoonIceState::Breaking) ? "BREAKING" :
-                        (lagoonIceSystem.diagnostics().state == offroad::world::LagoonIceState::SafeIce) ? "SAFE ICE" :
-                        (lagoonIceSystem.diagnostics().state == offroad::world::LagoonIceState::ThinIce) ? "THIN ICE" :
-                        "OPEN WATER";
-                    std::snprintf(iceStateBuf.data(), iceStateBuf.size(), "%s", st);
-                }
-
-                const auto& precipDiag = precipitationSystem.diagnostics();
-                const char* precipModeStr =
-                    (precipDiag.mode == offroad::world::PrecipitationMode::Hail) ? "HAIL" : "AUTO";
-                const auto& snowDiag = snowAccumulationSystem.diagnostics();
-                const char* snowStateStr =
-                    (snowDiag.state == offroad::world::SnowSurfaceState::Melting) ? "MELTING" :
-                    (snowDiag.state == offroad::world::SnowSurfaceState::Wet) ? "WET" :
-                    (snowDiag.state == offroad::world::SnowSurfaceState::Dry) ? "DRY" : "CLEAR";
-
-                const auto dtState = physicsWorld->drivetrainState();
-                auto formatSlip = [](float s, std::span<char> buf) -> const char* {
-                    if (s > 1.0e6f) {
-                        std::snprintf(buf.data(), buf.size(), "INF");
-                    } else {
-                        std::snprintf(buf.data(), buf.size(), "%.2f", s);
-                    }
-                    return buf.data();
-                };
-                std::array<char, 16> slipCenterBuf{};
-                std::array<char, 16> slipFrontBuf{};
-                std::array<char, 16> slipRearBuf{};
-
-                std::array<char, 48> artBuf{};
-                if (t.is_articulated) {
-                    std::snprintf(
-                        artBuf.data(),
-                        artBuf.size(),
-                        " | ART yaw=%+.1fd roll=%+.1fd",
-                        t.articulation_yaw_deg,
-                        t.articulation_roll_deg
-                    );
-                }
-                std::array<char, 96> trackBuf{};
-                if (t.is_tracked) {
-                    unsigned groundedTrackWheels = 0u;
-                    for (std::size_t tw = 0; tw < t.track_wheel_count && tw < 12; ++tw) {
-                        if (t.track_wheel_contact[tw]) ++groundedTrackWheels;
-                    }
-                    std::snprintf(
-                        trackBuf.data(),
-                        trackBuf.size(),
-                        "\nTRACK: L v=%+.2fm/s r=%+.2f d=%+.1fm | R v=%+.2fm/s r=%+.2f d=%+.1fm | %u/12",
-                        t.track_linear_vel_mps[0], t.track_ratio[0], t.track_scroll_dist_m[0],
-                        t.track_linear_vel_mps[1], t.track_ratio[1], t.track_scroll_dist_m[1],
-                        groundedTrackWheels
-                    );
-                }
-                const int diagWritten = std::snprintf(
-                    overlayTextBuf.data() + textLen,
-                    overlayTextBuf.size() - textLen,
-                    "\n\nDIAGNOSTICS (F3)\n"
-                    "%s len=%.3fm comp=%3.0f%% F=%6.0fN w=%+5.1fr/s sink=%.2fm %s\n"
-                    "%s len=%.3fm comp=%3.0f%% F=%6.0fN w=%+5.1fr/s sink=%.2fm %s\n"
-                    "%s len=%.3fm comp=%3.0f%% F=%6.0fN w=%+5.1fr/s sink=%.2fm %s\n"
-                    "%s len=%.3fm comp=%3.0f%% F=%6.0fN w=%+5.1fr/s sink=%.2fm %s\n"
-                    "SLIP FL(%.2f,%.1fd) FR(%.2f,%.1fd) RL(%.2f,%.1fd) RR(%.2f,%.1fd)\n"
-                    "CHASSIS v=%.2fm/s vy=%+.2fm/s | pitch=%+.1fd roll=%+.1fd rRate=%+.1fd/s%s\n"
-                    "DYN: comH=%s latA=%+.2fm/s2 (%+.2fg) | SLOPE long=%s lat=%s\n"
-                    "DRIVE thr=%.2f brk=%.2f hb=%.0f gear=%s rpm=%.0f | %s DIFF=%s\n"
-                    "FORCES: drv=%+.1fkN grav=%+.1fkN sandRR=%.1fkN rut=%.1fkN belly=%.1fkN plow=%.1fkN\n"
-                    "TORQUE: %.1f/%.1f slip(C=%s F=%s R=%s) | STEER in=%+.2f FL=%+.1fd FR=%+.1fd\n"
-                    "GRASS chunks=%u tufts=%u tris=%u LOD(%u/%u/%u)\n"
-                    "WIND dir=(%+.2f,%+.2f) base=%.2fm/s gust=%.2fm/s eff=%.2fm/s\n"
-                    "ICE: max=%.1fcm under=%.1fcm cap=%.0fkg %s\n"
-                    "PRECIP: mode=%s lvl=%d rain=%.2f snow=%.2f hail=%.2f n=%u drift=(%+.2f,%+.2f)m/s\n"
-                    "SNOW: depth=%.1fcm cap=%.1fcm pile=%.2fm3 wet=%.0f%% under=%.1fcm wheels=%u/4 %s%s%s%s",
-                    t.wheels[0].label, t.wheels[0].suspension_length_m, t.wheels[0].compression_norm * 100.0f,
-                    t.wheels[0].spring_force_n, t.wheels[0].angular_velocity_rad_s, t.wheels[0].wheel_sinkage_m, t.wheels[0].has_contact ? "HIT" : "AIR",
-                    t.wheels[1].label, t.wheels[1].suspension_length_m, t.wheels[1].compression_norm * 100.0f,
-                    t.wheels[1].spring_force_n, t.wheels[1].angular_velocity_rad_s, t.wheels[1].wheel_sinkage_m, t.wheels[1].has_contact ? "HIT" : "AIR",
-                    t.wheels[2].label, t.wheels[2].suspension_length_m, t.wheels[2].compression_norm * 100.0f,
-                    t.wheels[2].spring_force_n, t.wheels[2].angular_velocity_rad_s, t.wheels[2].wheel_sinkage_m, t.wheels[2].has_contact ? "HIT" : "AIR",
-                    t.wheels[3].label, t.wheels[3].suspension_length_m, t.wheels[3].compression_norm * 100.0f,
-                    t.wheels[3].spring_force_n, t.wheels[3].angular_velocity_rad_s, t.wheels[3].wheel_sinkage_m, t.wheels[3].has_contact ? "HIT" : "AIR",
-                    t.wheels[0].longitudinal_slip, t.wheels[0].lateral_slip_deg,
-                    t.wheels[1].longitudinal_slip, t.wheels[1].lateral_slip_deg,
-                    t.wheels[2].longitudinal_slip, t.wheels[2].lateral_slip_deg,
-                    t.wheels[3].longitudinal_slip, t.wheels[3].lateral_slip_deg,
-                    t.chassis_speed_mps, t.chassis_vertical_velocity_mps,
-                    t.chassis_pitch_deg, t.chassis_roll_deg, t.roll_angular_velocity_deg_s,
-                    artBuf.data(),
-                    comHeightBuf.data(), t.lateral_acceleration_mps2, t.lateral_acceleration_g,
-                    longSlopeBuf.data(), latSlopeBuf.data(),
-                    t.throttle_input, t.brake_input, t.hand_brake_input, gearBuf.data(), t.engine_rpm,
-                    t.low_range_enabled ? "4L" : (dtState.four_wheel_drive ? "4H" : "2H"),
-                    dtState.diff_locks_enabled ? "LOCKED" : "OPEN",
-                    t.force_budget.tire_drive_force_n * 0.001f,
-                    t.force_budget.gravity_parallel_n * 0.001f,
-                    t.force_budget.sand_rolling_drag_n * 0.001f,
-                    t.force_budget.rut_wall_drag_n * 0.001f,
-                    t.force_budget.belly_drag_n * 0.001f,
-                    t.force_budget.plow_drag_n * 0.001f,
-                    dtState.front_torque_ratio,
-                    dtState.rear_torque_ratio,
-                    formatSlip(dtState.center_limited_slip_ratio, slipCenterBuf),
-                    formatSlip(dtState.front_limited_slip_ratio, slipFrontBuf),
-                    formatSlip(dtState.rear_limited_slip_ratio, slipRearBuf),
-                    t.steering_input, t.wheels[0].steer_angle_deg, t.wheels[1].steer_angle_deg,
-                    grassCullStats.visible_chunks, grassCullStats.visible_tufts, grassCullStats.visible_triangles,
-                    grassCullStats.lod0_chunks, grassCullStats.lod1_chunks, grassCullStats.lod2_chunks,
-                    windSystem.state().direction_xz[0], windSystem.state().direction_xz[1],
-                    windSystem.state().base_speed_mps, windSystem.state().gust_strength_mps,
-                    windSystem.state().effective_speed_mps,
-                    lagoonIceSystem.diagnostics().max_thickness_m * 100.0f,
-                    lagoonIceSystem.diagnostics().under_vehicle_thickness_m * 100.0f,
-                    lagoonIceSystem.diagnostics().under_vehicle_capacity_kg,
-                    iceStateBuf.data(),
-                    precipModeStr, precipDiag.intensity_level,
-                    precipDiag.rain_weight, precipDiag.snow_weight, precipDiag.hail_weight,
-                    precipDiag.active_particles,
-                    precipDiag.wind_drift_xz_mps[0], precipDiag.wind_drift_xz_mps[1],
-                    snowDiag.snow_depth_m * 100.0f,
-                    snowDiag.accum_cap_m * 100.0f,
-                    snowDiag.bumper_pile_m3,
-                    snowDiag.snow_wetness * 100.0f,
-                    snowDiag.snow_under_vehicle_m * 100.0f,
-                    snowDiag.under_wheel_count,
-                    snowStateStr,
-                    snowDiag.actively_plowing ? " PLOW" : "",
-                    snowDiag.underbody_stuck ? " STUCK/BELLY" : "",
-                    trackBuf.data()
-                );
-                if (diagWritten > 0) {
-                    textLen = std::min(
-                        textLen + static_cast<std::size_t>(diagWritten),
-                        overlayTextBuf.size() - 1
-                    );
-                }
-                if (physicsWorld->destructibleTreeCount() > 0 && textLen + 64 < overlayTextBuf.size()) {
-                    const auto treePoses = physicsWorld->destructibleTreePoses();
-                    std::size_t standingCount = 0;
-                    std::size_t activeDisturbed = 0;
-                    float minIntegrity = 1.0f;
-                    for (const auto& tp : treePoses) {
-                        if (tp.state == offroad::physics::DestructibleTreeState::Standing) {
-                            ++standingCount;
-                        }
-                        if (tp.state != offroad::physics::DestructibleTreeState::Standing ||
-                            tp.root_integrity < 0.999f) {
-                            ++activeDisturbed;
-                        }
-                        minIntegrity = std::min(minIntegrity, tp.root_integrity);
-                    }
-                    if (activeDisturbed > 0) {
-                        const int treeWritten = std::snprintf(
-                            overlayTextBuf.data() + textLen,
-                            overlayTextBuf.size() - textLen,
-                            "\nTREE: standing=%zu/%zu minRoot=%.0f%%",
-                            standingCount,
-                            treePoses.size(),
-                            minIntegrity * 100.0f
-                        );
-                        if (treeWritten > 0) {
-                            textLen = std::min(
-                                textLen + static_cast<std::size_t>(treeWritten),
-                                overlayTextBuf.size() - 1
-                            );
-                        }
-                    }
-                }
-                if (physicsWorld) {
-                    const auto dmg = physicsWorld->vehicleDamageState();
-                    int flatCount = 0;
-                    int bentCount = 0;
-                    if (!activeSlot().spec.is_tracked) {
-                        for (const auto& wd : dmg.wheels) {
-                            if (wd.tire_deflation > 0.15f) {
-                                ++flatCount;
-                            }
-                            if (std::abs(wd.bent_camber_rad) > 0.02f || std::abs(wd.bent_toe_rad) > 0.02f) {
-                                ++bentCount;
-                            }
-                        }
-                    }
-                    const char* wreckTag = dmg.front_wheels_jammed
-                        ? " | WRECKED (ENGINE DEAD)"
-                        : (dmg.engine_disabled ? " | ENGINE DEAD" : "");
-                    const int dmgWritten = activeSlot().spec.is_tracked
-                        ? std::snprintf(
-                            overlayTextBuf.data() + textLen,
-                            overlayTextBuf.size() - textLen,
-                            "\nDMG: hits=%u dent=%.0f%% F=%.0f%% R=%.0f%% L=%.0f%% Rg=%.0f%% | TRK L=%.0f%% R=%.0f%%%s",
-                            dmg.impact_count,
-                            dmg.maxImpactStrength() * 100.0f,
-                            dmg.zone_front * 100.0f,
-                            dmg.zone_rear * 100.0f,
-                            dmg.zone_left * 100.0f,
-                            dmg.zone_right * 100.0f,
-                            dmg.track_damage[0] * 100.0f,
-                            dmg.track_damage[1] * 100.0f,
-                            wreckTag
-                        )
-                        : std::snprintf(
-                            overlayTextBuf.data() + textLen,
-                            overlayTextBuf.size() - textLen,
-                            "\nDMG: hits=%u dent=%.0f%% F=%.0f%% R=%.0f%% L=%.0f%% Rg=%.0f%% | WHL flat=%d bent=%d%s",
-                            dmg.impact_count,
-                            dmg.maxImpactStrength() * 100.0f,
-                            dmg.zone_front * 100.0f,
-                            dmg.zone_rear * 100.0f,
-                            dmg.zone_left * 100.0f,
-                            dmg.zone_right * 100.0f,
-                            flatCount,
-                            bentCount,
-                            wreckTag
-                        );
-                    if (dmgWritten > 0) {
-                        textLen = std::min(
-                            textLen + static_cast<std::size_t>(dmgWritten),
-                            overlayTextBuf.size() - 1
-                        );
-                    }
-                }
-            }
-        }
-
-        const auto hudExtent = swapchain->extent();
-        offroad::renderer::OverlayTextStyle overlayStyle{};
-        if (showDiag) {
-            overlayStyle.pixel_scale = std::clamp(static_cast<float>(hudExtent.height) / 300.0f, 3.2f, 5.0f);
-            overlayStyle.shadow_offset_px = 2.0f;
-            overlayStyle.text_color = {0.96f, 0.98f, 1.00f, 1.0f};
-            overlayStyle.backdrop_color = {0.04f, 0.05f, 0.07f, 0.76f};
-            overlayStyle.backdrop_padding_px = 14.0f;
-        }
-        overlayVertexCount = offroad::renderer::buildOverlayTextVertices(
-            std::string_view(overlayTextBuf.data(), textLen),
-            overlayStyle,
-            overlayVertices
-        );
-        int hudGear = 0;
-        float hudSpeedMps = 0.0f;
-        bool hudParkingBrake = false;
-        bool hudLowRange = false;
-        bool hudFourWheelDrive = false;
-        bool hudDiffLocks = false;
-        if (physicsWorld) {
-            hudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
-            hudLowRange = physicsWorld->isLowRange();
-            hudFourWheelDrive = physicsWorld->isFourWheelDrive();
-            hudDiffLocks = physicsWorld->isDiffLocksEnabled();
-            const auto vtHud = physicsWorld->vehicleTelemetry();
-            if (vtHud.valid) {
-                hudGear = vtHud.current_gear;
-                hudSpeedMps = vtHud.chassis_speed_mps;
-            }
-        }
-        offroad::renderer::appendVehicleInstrumentHudVertices(
-            hudGear,
-            hudSpeedMps,
-            static_cast<float>(hudExtent.width),
-            static_cast<float>(hudExtent.height),
-            overlayVertices,
-            overlayVertexCount,
-            hudParkingBrake,
-            hudLowRange,
-            hudFourWheelDrive,
-            hudDiffLocks
-        );
-        if (physicsWorld) {
-            const auto dmg = physicsWorld->vehicleDamageState();
-            offroad::renderer::VehicleDamageHudState dmgHud{};
-            dmgHud.is_tracked = activeSlot().spec.is_tracked;
-            dmgHud.zone_front = dmg.zone_front;
-            dmgHud.zone_rear = dmg.zone_rear;
-            dmgHud.zone_left = dmg.zone_left;
-            dmgHud.zone_right = dmg.zone_right;
-            dmgHud.track_damage = dmg.track_damage;
-            dmgHud.engine_health = dmg.engine_health;
-            dmgHud.engine_disabled = dmg.engine_disabled;
-            for (std::size_t wi = 0; wi < 4; ++wi) {
-                dmgHud.wheel_health[wi] = dmg.wheels[wi].health;
-                dmgHud.wheel_deflation[wi] = dmg.wheels[wi].tire_deflation;
-                dmgHud.wheel_bent[wi] = std::abs(dmg.wheels[wi].bent_camber_rad) > 0.03f ||
-                                        std::abs(dmg.wheels[wi].bent_toe_rad) > 0.03f;
-            }
-            offroad::renderer::appendVehicleDamageHudVertices(
-                dmgHud,
-                static_cast<float>(hudExtent.width),
-                static_cast<float>(hudExtent.height),
-                overlayVertices,
-                overlayVertexCount
-            );
-        }
-        const float curAirTempC = windSystem.state().air_temperature_c;
-        offroad::renderer::appendAmbientTemperatureHudVertices(
-            curAirTempC,
-            static_cast<float>(hudExtent.width),
-            static_cast<float>(hudExtent.height),
-            overlayVertices,
-            overlayVertexCount
-        );
-        const auto& hudPrecip = precipitationSystem.diagnostics();
-        offroad::renderer::appendPrecipitationHudVertices(
-            hudPrecip.mode,
-            hudPrecip.intensity,
-            hudPrecip.rain_weight,
-            hudPrecip.snow_weight,
-            hudPrecip.hail_weight,
-            static_cast<float>(hudExtent.width),
-            static_cast<float>(hudExtent.height),
-            overlayVertices,
-            overlayVertexCount
-        );
-        lastHudGear = hudGear;
-        lastHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(hudSpeedMps);
-        lastHudParkingBrake = hudParkingBrake;
-        lastHudLowRange = hudLowRange;
-        lastHudFourWheelDrive = hudFourWheelDrive;
-        lastHudDiffLocks = hudDiffLocks;
-        lastHudTempTenths = std::lround(curAirTempC * 10.0f);
-        lastHudPrecipMode = hudPrecip.mode;
-        lastHudPrecipLevel = hudPrecip.intensity_level;
-        lastHudPrecipKindTag = (hudPrecip.intensity <= 1.0e-4f) ? 0
-            : (hudPrecip.mode == offroad::world::PrecipitationMode::Hail || hudPrecip.hail_weight >= 0.5f) ? 4
-            : (hudPrecip.rain_weight > 0.15f && hudPrecip.snow_weight > 0.15f) ? 2
-            : (hudPrecip.snow_weight >= hudPrecip.rain_weight) ? 3
-            : 1;
-        lastHudViewportW = hudExtent.width;
-        lastHudViewportH = hudExtent.height;
-        lastOverlayHasSample = hasSample;
-        lastOverlayFps = fpsValue;
-        lastOverlayPaused = isPaused;
-        lastOverlayDiag = showDiag;
-        lastOverlayPlacement = showPlacement;
-        lastOverlayCamMode = camera.mode();
-        ++overlayRevision;
-    };
-    std::size_t lastBenchOverlayPhase = std::numeric_limits<std::size_t>::max();
-    auto rebuildBenchmarkOverlayVertices = [&](
-        const offroad::app::BenchmarkFrameAction* action,
-        bool hasSample,
-        std::uint32_t fpsValue
-    ) {
-        std::array<char, 16> fpsBuf{};
-        if (hasSample) {
-            std::snprintf(fpsBuf.data(), fpsBuf.size(), "%u", fpsValue);
-        } else {
-            std::snprintf(fpsBuf.data(), fpsBuf.size(), "--");
-        }
-        int written = 0;
-        if (!action) {
-            written = std::snprintf(
-                overlayTextBuf.data(),
-                overlayTextBuf.size(),
-                "BENCHMARK [INIT] | %s FPS | ESC to abort",
-                fpsBuf.data()
-            );
-        } else if (!action->is_measured) {
-            const std::uint32_t wFrame = std::min(
-                action->phase_frame + 1u,
-                offroad::app::BenchmarkRunner::kWarmupFrames
-            );
-            written = std::snprintf(
-                overlayTextBuf.data(),
-                overlayTextBuf.size(),
-                "BENCHMARK [WARMUP] %u/%u | %s FPS | ESC to abort",
-                wFrame,
-                offroad::app::BenchmarkRunner::kWarmupFrames,
-                fpsBuf.data()
-            );
-        } else {
-            const std::uint32_t mFrame = (action->global_frame >= offroad::app::BenchmarkRunner::kWarmupFrames)
-                ? std::min(
-                    action->global_frame - offroad::app::BenchmarkRunner::kWarmupFrames + 1u,
-                    offroad::app::BenchmarkRunner::kMeasuredFrames
-                )
-                : 0u;
-            written = std::snprintf(
-                overlayTextBuf.data(),
-                overlayTextBuf.size(),
-                "BENCHMARK [%zu/%zu] %s | %u/%u | %s FPS | ESC to abort",
-                action->phase_index,
-                offroad::app::BenchmarkRunner::kMeasuredPhaseCount,
-                action->phase_name,
-                mFrame,
-                offroad::app::BenchmarkRunner::kMeasuredFrames,
-                fpsBuf.data()
-            );
-        }
-        const std::size_t textLen = (written > 0)
-            ? std::min(static_cast<std::size_t>(written), overlayTextBuf.size() - 1)
-            : 0;
-        const auto hudExtent = swapchain->extent();
-        offroad::renderer::OverlayTextStyle benchStyle{};
-        benchStyle.origin_x = 14.0f;
-        benchStyle.origin_y = 14.0f;
-        benchStyle.pixel_scale = std::clamp(static_cast<float>(hudExtent.height) / 540.0f, 1.8f, 2.6f);
-        benchStyle.shadow_offset_px = 1.0f;
-        benchStyle.text_color = {0.95f, 0.97f, 1.00f, 0.94f};
-        benchStyle.shadow_color = {0.0f, 0.0f, 0.0f, 0.70f};
-        benchStyle.backdrop_color = {0.03f, 0.04f, 0.06f, 0.62f};
-        benchStyle.backdrop_padding_px = 8.0f;
-        overlayVertexCount = offroad::renderer::buildOverlayTextVertices(
-            std::string_view(overlayTextBuf.data(), textLen),
-            benchStyle,
-            overlayVertices
-        );
-        lastHudViewportW = hudExtent.width;
-        lastHudViewportH = hudExtent.height;
-        lastOverlayHasSample = hasSample;
-        lastOverlayFps = fpsValue;
-        lastBenchOverlayPhase = action ? action->phase_index : std::numeric_limits<std::size_t>::max();
-        ++overlayRevision;
-    };
     if (cli.benchmark_mode) {
-        rebuildBenchmarkOverlayVertices(nullptr, false, 0);
+        offroad::app::HudBenchmarkUpdateInput initBenchHud{};
+        initBenchHud.viewport_width = swapchain->extent().width;
+        initBenchHud.viewport_height = swapchain->extent().height;
+        initBenchHud.now = std::chrono::steady_clock::now();
+        hudController.updateBenchmark(initBenchHud, true);
     } else {
-        rebuildOverlayVertices(
-            false,
-            0,
-            physicsWorld ? physicsWorld->isPaused() : true,
-            showSuspensionDiagnostics,
-            lastOverlayPlacement
-        );
+        offroad::app::HudNormalUpdateInput initHud{};
+        initHud.gpu_name = selectedGpuName;
+        initHud.is_paused = physicsWorld ? physicsWorld->isPaused() : true;
+        initHud.placement_mode_active = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
+        initHud.camera_mode = camera.mode();
+        initHud.camera_mode_label = camera.modeLabel();
+        initHud.viewport_width = swapchain->extent().width;
+        initHud.viewport_height = swapchain->extent().height;
+        initHud.now = std::chrono::steady_clock::now();
+        initHud.is_tracked = activeSlot().spec.is_tracked;
+        initHud.has_physics_world = physicsWorld.has_value();
+        offroad::physics::VehicleTelemetry initTelem{};
+        offroad::physics::DrivetrainState initDt{};
+        offroad::physics::VehicleDamageState initDmg{};
+        std::vector<offroad::physics::DestructibleTreePose> initTrees;
+        if (physicsWorld) {
+            initHud.chassis_position = physicsWorld->chassisPosition();
+            initHud.hand_brake_input = physicsWorld->handBrakeInput();
+            initHud.low_range = physicsWorld->isLowRange();
+            initHud.four_wheel_drive = physicsWorld->isFourWheelDrive();
+            initHud.diff_locks = physicsWorld->isDiffLocksEnabled();
+            initTelem = physicsWorld->vehicleTelemetry();
+            initDt = physicsWorld->drivetrainState();
+            initDmg = physicsWorld->vehicleDamageState();
+            if (physicsWorld->destructibleTreeCount() > 0) {
+                initTrees = physicsWorld->destructibleTreePoses();
+            }
+            initHud.telemetry = &initTelem;
+            initHud.drivetrain = &initDt;
+            initHud.damage = &initDmg;
+            initHud.tree_poses = initTrees;
+        }
+        initHud.grass_stats = grassCullStats;
+        initHud.wind_state = windSystem.state();
+        initHud.ice_diag = lagoonIceSystem.diagnostics();
+        initHud.precip_diag = precipitationSystem.diagnostics();
+        initHud.snow_diag = snowAccumulationSystem.diagnostics();
+        hudController.updateNormal(initHud, true);
     }
     bool loggedInitialVehicleDraws = false;
     std::uint32_t tracedFrames = 0;
@@ -5665,9 +4974,6 @@ int main(int argc, char** argv) {
     float vehicleSnowCover = 0.0f;
     std::array<float, 2> trackFrostCover{0.0f, 0.0f};
     offroad::world::VehicleFrontSnowState frontSnowState{};
-    float lmbDragAccumPx = 0.0f;
-    bool wasLmbMouseLookDown = false;
-    bool wasRmbZoomDown = false;
     float lagoonWakeWaveTimerSec = 0.0f;
     float brakeLightIntensity = 0.0f;
     float reverseLightIntensity = 0.0f;
@@ -5854,41 +5160,25 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        if (benchmarkRunner.has_value()) {
-            if (window->consumeEscapeKeyRequested()) {
-                benchmarkAborted = true;
-                break;
-            }
-            // Suppress manual gameplay toggles/inputs during benchmark runs.
-            (void)window->consumePauseToggleRequested();
-            (void)window->consumeDiagnosticOverlayToggleRequested();
-            (void)window->consumePlacementModeToggleRequested();
-            (void)window->consumeCameraModeToggleRequested();
-            (void)window->consumeFramePacingDiagToggleRequested();
-            (void)window->consumeHandbrakeToggleRequested();
-            (void)window->consumeFourWheelDriveToggleRequested();
-            (void)window->consumeDiffLockToggleRequested();
-            (void)window->consumeVehicleRecoverRequested();
-            (void)window->consumeVehicleSwitchRequested();
-            (void)window->consumeSceneResetRequested();
-            (void)window->consumePrecipitationKeyRequested();
-        } else {
-            (void)window->consumeEscapeKeyRequested();
+        const auto toggleActions = inputController.pollWindowToggles(*window, benchmarkRunner.has_value());
+        if (toggleActions.benchmark_abort) {
+            benchmarkAborted = true;
+            break;
         }
 
-        if (window->consumePauseToggleRequested() && physicsWorld) {
+        if (toggleActions.toggle_pause && physicsWorld) {
             physicsWorld->togglePaused();
         }
-        if (window->consumeDiagnosticOverlayToggleRequested()) {
-            showSuspensionDiagnostics = !showSuspensionDiagnostics;
+        if (toggleActions.toggle_diagnostic_overlay) {
+            hudController.toggleDiagnostics();
         }
-        if (window->consumePlacementModeToggleRequested() && physicsWorld) {
+        if (toggleActions.toggle_placement_mode && physicsWorld) {
             physicsWorld->togglePlacementMode();
         }
-        if (window->consumeCameraModeToggleRequested()) {
+        if (toggleActions.toggle_camera_mode) {
             camera.toggleMode();
         }
-        if (window->consumeFramePacingDiagToggleRequested()) {
+        if (toggleActions.toggle_frame_pacing_diag) {
             framePacingDiagEnabled = !framePacingDiagEnabled;
             framePacingTracker.reset();
             frameExecutor->setTimingEnabled(framePacingDiagEnabled);
@@ -5896,24 +5186,24 @@ int main(int argc, char** argv) {
                       << (framePacingDiagEnabled ? "ENABLED" : "DISABLED")
                       << " (press F8 to toggle)\n";
         }
-        if (window->consumeHandbrakeToggleRequested() && physicsWorld) {
+        if (toggleActions.toggle_handbrake && physicsWorld) {
             if (!physicsWorld->hasStartedSimulation()) {
                 physicsWorld->setPaused(false);
             } else if (!physicsWorld->isPaused()) {
                 physicsWorld->toggleHandBrake();
             }
         }
-        if (window->consumeFourWheelDriveToggleRequested() && physicsWorld) {
+        if (toggleActions.toggle_four_wheel_drive && physicsWorld) {
             if (!activeSlot().spec.is_tracked) {
                 physicsWorld->toggleFourWheelDrive();
             }
         }
-        if (window->consumeDiffLockToggleRequested() && physicsWorld) {
+        if (toggleActions.toggle_diff_lock && physicsWorld) {
             if (!activeSlot().spec.is_tracked) {
                 physicsWorld->toggleDiffLocks();
             }
         }
-        if (window->consumeVehicleRecoverRequested() && physicsWorld && physicsWorld->hasChassisBody()) {
+        if (toggleActions.recover_vehicle && physicsWorld && physicsWorld->hasChassisBody()) {
             physicsWorld->recoverVehicleInPlace();
             if (auto* vHier = activeVehicle()) {
                 vHier->setRootMatrix(physicsWorld->chassisWorldMatrix());
@@ -5933,8 +5223,7 @@ int main(int argc, char** argv) {
         static bool savedWheeled4wd = false;
         static bool savedWheeledDiffLock = false;
         static bool savedWheeledLowRange = false;
-        if (window->consumeVehicleSwitchRequested() && physicsWorld) {
-            const std::size_t nextIdx = (activeVehicleSlotIdx + 1) % vehicleSlots.size();
+        if (toggleActions.switch_vehicle && physicsWorld) {
             const bool prevWasTracked = activeSlot().spec.is_tracked;
             const bool wasPaused = physicsWorld->isPaused();
             if (!prevWasTracked) {
@@ -5956,8 +5245,8 @@ int main(int argc, char** argv) {
                     yawRad = std::atan2(-fwdX, -fwdZ);
                 }
             }
-            activeVehicleSlotIdx = nextIdx;
-            const VehicleSlot& nextSlot = activeSlot();
+            (void)vehicleRoster.cycleNext();
+            const auto& nextSlot = activeSlot();
             float groundY = loadedTerrainData ? loadedTerrainData->sampleHeight(spawnX, spawnZ) : 0.0f;
             if (waterLagoonConfig.enabled) {
                 const auto iceS = lagoonIceSystem.sampleAt(spawnX, spawnZ);
@@ -6008,7 +5297,7 @@ int main(int argc, char** argv) {
             std::cout << "Switched active vehicle to: " << nextSlot.spec.display_name << '\n';
         }
         bool sceneReset = false;
-        if (window->consumeSceneResetRequested() && physicsWorld) {
+        if (toggleActions.reset_scene && physicsWorld) {
             std::string resetError;
             if (!physicsWorld->resetScene(resetError)) {
                 std::cerr << "Scene reset failed: " << resetError << '\n';
@@ -6058,8 +5347,8 @@ int main(int argc, char** argv) {
             reverseLightIntensity = 0.0f;
             vehicleSurfaceCoat.reset();
             camera.reset();
-            prevShiftDown = false;
-            showSuspensionDiagnostics = kDefaultShowSuspensionDiagnostics;
+            inputController.reset();
+            hudController.resetDiagnosticsToDefault();
             if (auto* vHier = activeVehicle(); vHier && physicsWorld->hasChassisBody()) {
                 vHier->clearNodeWorldMatrixOverrides();
                 vHier->setRootMatrix(physicsWorld->chassisWorldMatrix());
@@ -6090,7 +5379,7 @@ int main(int argc, char** argv) {
             physicsWorld->setSnowAccumulationSystem(&snowAccumulationSystem);
             sceneReset = true;
         }
-        if (const auto precipKey = window->consumePrecipitationKeyRequested()) {
+        if (const auto precipKey = toggleActions.precipitation_key) {
             if (*precipKey >= 0 && *precipKey <= 4) {
                 precipitationSystem.setAutoLevel(*precipKey);
             } else if (*precipKey == 5) {
@@ -6395,118 +5684,57 @@ int main(int argc, char** argv) {
             );
         }
 
-        offroad::renderer::FreeFlyCameraInput cameraInput;
-        float steeringTarget = 0.0f;
-        float driveTarget = 0.0f;
+        const auto continuousInput = inputController.pollWindowContinuous(
+            *window,
+            benchAction.has_value(),
+            camera.mode()
+        );
+        offroad::renderer::FreeFlyCameraInput cameraInput = continuousInput.camera_input;
+        float steeringTarget = continuousInput.steering_target;
+        float driveTarget = continuousInput.drive_target;
         bool placementMoved = false;
-        const auto [mouseDeltaX, mouseDeltaY] = window->consumeMouseDelta();
-        const float mouseZoomDeltaY = window->consumeMouseZoomDeltaY();
         if (benchAction.has_value()) {
             steeringTarget = benchAction->steering_target;
             driveTarget = benchAction->drive_target;
-        } else if (window->isFocused()) {
-            const bool* keys = SDL_GetKeyboardState(nullptr);
-            if (keys) {
+        } else {
+            if (continuousInput.update_temperature_active) {
                 windSystem.updateTemperatureInput(
-                    keys[SDL_SCANCODE_KP_PLUS],
-                    keys[SDL_SCANCODE_KP_MINUS],
+                    continuousInput.temp_increase_held,
+                    continuousInput.temp_decrease_held,
                     deltaSeconds
                 );
-                const bool freeFlyActive = (camera.mode() == offroad::renderer::CameraMode::FreeFly);
-                if (freeFlyActive) {
-                    cameraInput.move_forward = keys[SDL_SCANCODE_UP];
-                    cameraInput.move_backward = keys[SDL_SCANCODE_DOWN];
-                    cameraInput.strafe_left = keys[SDL_SCANCODE_LEFT];
-                    cameraInput.strafe_right = keys[SDL_SCANCODE_RIGHT];
-                    cameraInput.speed_boost = keys[SDL_SCANCODE_LSHIFT];
-                }
-                const bool freeFlyCameraMoving = freeFlyActive &&
-                    (cameraInput.move_forward || cameraInput.move_backward ||
-                     cameraInput.strafe_left || cameraInput.strafe_right);
-                const bool shiftDown = (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) ||
-                                       ((SDL_GetModState() & SDL_KMOD_SHIFT) != 0);
-                if (shiftDown && !prevShiftDown && !freeFlyCameraMoving && physicsWorld) {
-                    physicsWorld->toggleLowRange();
-                }
-                prevShiftDown = shiftDown;
-
-                const bool steerLeft = keys[SDL_SCANCODE_A];
-                const bool steerRight = keys[SDL_SCANCODE_D];
-                steeringTarget = (steerRight ? 1.0f : 0.0f) - (steerLeft ? 1.0f : 0.0f);
-
-                const bool driveForward = keys[SDL_SCANCODE_W];
-                const bool driveReverseOrBrake = keys[SDL_SCANCODE_S];
-                driveTarget = (driveForward ? 1.0f : 0.0f) - (driveReverseOrBrake ? 1.0f : 0.0f);
-
-                if (physicsWorld && physicsWorld->isPlacementModeActive() && deltaSeconds > 0.0f) {
-                    const float moveX =
-                        (keys[SDL_SCANCODE_KP_6] ? 1.0f : 0.0f) -
-                        (keys[SDL_SCANCODE_KP_4] ? 1.0f : 0.0f);
-                    const float moveY =
-                        (keys[SDL_SCANCODE_KP_7] ? 1.0f : 0.0f) -
-                        (keys[SDL_SCANCODE_KP_9] ? 1.0f : 0.0f);
-                    const float moveZ =
-                        (keys[SDL_SCANCODE_KP_2] ? 1.0f : 0.0f) -
-                        (keys[SDL_SCANCODE_KP_8] ? 1.0f : 0.0f);
-                    const float lenSq = moveX * moveX + moveY * moveY + moveZ * moveZ;
-                    if (lenSq > 0.0f) {
-                        const float scale =
-                            (physicsWorld->preSimulationMoveSpeedMps() * deltaSeconds) /
-                            std::sqrt(lenSq);
-                        placementMoved = physicsWorld->translateVehiclePreSimulation({
-                            moveX * scale,
-                            moveY * scale,
-                            moveZ * scale
-                        });
-                    }
-                    const float yawDir =
-                        (keys[SDL_SCANCODE_KP_1] ? 1.0f : 0.0f) -
-                        (keys[SDL_SCANCODE_KP_3] ? 1.0f : 0.0f);
-                    if (yawDir != 0.0f) {
-                        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-                        const float deltaYawRad =
-                            yawDir * physicsWorld->preSimulationYawSpeedDegPerSec() * kDegToRad * deltaSeconds;
-                        placementMoved = physicsWorld->rotateVehicleYawPreSimulation(deltaYawRad) || placementMoved;
-                    }
-                }
-            }
-            const bool lmbDown = window->isMouseLookActive();
-            if (lmbDown) {
-                if (!wasLmbMouseLookDown) {
-                    lmbDragAccumPx = 0.0f;
-                }
-                if (camera.mode() != offroad::renderer::CameraMode::FreeFly) {
-                    // Detach from follow/side/top-down modes only after a deliberate drag (>= 4 px),
-                    // leaving stationary clicks on the current camera mode.
-                    lmbDragAccumPx += std::hypot(mouseDeltaX, mouseDeltaY);
-                    if (lmbDragAccumPx >= 4.0f) {
-                        camera.setMode(offroad::renderer::CameraMode::FreeFly);
-                        lmbDragAccumPx = 0.0f;
-                        // Avoid a first-frame look spike on the handoff frame; subsequent frames drag smoothly.
-                        cameraInput.look_delta_x = 0.0f;
-                        cameraInput.look_delta_y = 0.0f;
-                    }
-                } else {
-                    cameraInput.look_delta_x = mouseDeltaX;
-                    cameraInput.look_delta_y = mouseDeltaY;
-                }
             } else {
-                lmbDragAccumPx = 0.0f;
+                windSystem.updateTemperatureInput(false, false, 0.0f);
             }
-            wasLmbMouseLookDown = lmbDown;
-            const bool rmbDown = window->isMouseZoomActive();
-            if (rmbDown) {
-                // Skip first-frame dy on button-down to avoid an initial jump.
-                if (wasRmbZoomDown) {
-                    cameraInput.zoom_delta_y = mouseZoomDeltaY;
+            if (continuousInput.toggle_low_range && physicsWorld) {
+                physicsWorld->toggleLowRange();
+            }
+            if (continuousInput.detach_to_free_fly) {
+                camera.setMode(offroad::renderer::CameraMode::FreeFly);
+            }
+            if (physicsWorld && physicsWorld->isPlacementModeActive() && deltaSeconds > 0.0f) {
+                const float moveX = continuousInput.placement_move_dir[0];
+                const float moveY = continuousInput.placement_move_dir[1];
+                const float moveZ = continuousInput.placement_move_dir[2];
+                const float lenSq = moveX * moveX + moveY * moveY + moveZ * moveZ;
+                if (lenSq > 0.0f) {
+                    const float scale =
+                        (physicsWorld->preSimulationMoveSpeedMps() * deltaSeconds) /
+                        std::sqrt(lenSq);
+                    placementMoved = physicsWorld->translateVehiclePreSimulation({
+                        moveX * scale,
+                        moveY * scale,
+                        moveZ * scale
+                    });
+                }
+                const float yawDir = continuousInput.placement_yaw_dir;
+                if (yawDir != 0.0f) {
+                    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+                    const float deltaYawRad =
+                        yawDir * physicsWorld->preSimulationYawSpeedDegPerSec() * kDegToRad * deltaSeconds;
+                    placementMoved = physicsWorld->rotateVehicleYawPreSimulation(deltaYawRad) || placementMoved;
                 }
             }
-            wasRmbZoomDown = rmbDown;
-        } else {
-            lmbDragAccumPx = 0.0f;
-            wasLmbMouseLookDown = false;
-            wasRmbZoomDown = false;
-            windSystem.updateTemperatureInput(false, false, 0.0f);
         }
 
         bool simSteppedThisFrame = false;
@@ -7329,7 +6557,7 @@ int main(int argc, char** argv) {
                 sceneUniforms.tree_frost_params[0] = std::clamp((1.0f - ws.air_temperature_c) / 9.0f, 0.0f, 1.0f);
             }
             for (std::size_t li = 0; li < 3; ++li) {
-                const auto& tm = vehicleSlots[li].tread_map;
+                const auto& tm = vehicleRoster.entry(li).tread_map;
                 sceneUniforms.tread_params[li][0] = 1.0f / std::max(0.25f, tm.circumference_m);
                 sceneUniforms.tread_params[li][1] = std::max(0.10f, tm.tread_width_m);
                 sceneUniforms.tread_params[li][2] = std::max(0.10f, tm.outer_radius_m);
@@ -7548,7 +6776,7 @@ int main(int argc, char** argv) {
             appendPrimitiveDraw(prim, nullptr, false);
         }
         if (const auto* vHier = activeVehicle()) {
-            for (const auto& prim : activeSlot().primitives) {
+            for (const auto& prim : activeSlotPrimitives()) {
                 if (prim.vehicle_node_index.has_value()) {
                     appendPrimitiveDraw(prim, vHier, true);
                 }
@@ -7966,7 +7194,7 @@ int main(int argc, char** argv) {
         if (!loggedInitialVehicleDraws && activeVehicle()) {
             loggedInitialVehicleDraws = true;
             const auto* vHier = activeVehicle();
-            const auto& slotPrims = activeSlot().primitives;
+            const auto& slotPrims = activeSlotPrimitives();
             std::cout << "Initial Vehicle Draw Commands (pipeline="
                       << reinterpret_cast<std::uintptr_t>(drawBatch.pipeline) << "):\n";
             std::size_t drawOrdinal = 0;
@@ -8021,87 +7249,55 @@ int main(int argc, char** argv) {
 
         if (benchmarkRunner.has_value()) {
             const auto curHudExtent = swapchain->extent();
-            const std::size_t curBenchPhase = benchAction
-                ? benchAction->phase_index
-                : std::numeric_limits<std::size_t>::max();
-            const bool benchIntervalElapsed = (now - lastDiagRefreshTime) >= kDiagRefreshInterval;
-            if (curBenchPhase != lastBenchOverlayPhase ||
-                fpsCounter.hasSample() != lastOverlayHasSample ||
-                (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps) ||
-                curHudExtent.width != lastHudViewportW ||
-                curHudExtent.height != lastHudViewportH ||
-                benchIntervalElapsed) {
-                rebuildBenchmarkOverlayVertices(
-                    benchAction ? &*benchAction : nullptr,
-                    fpsCounter.hasSample(),
-                    fpsCounter.fps()
-                );
-                lastDiagRefreshTime = now;
-            }
+            offroad::app::HudBenchmarkUpdateInput benchHudIn{};
+            benchHudIn.action = benchAction ? &*benchAction : nullptr;
+            benchHudIn.has_fps_sample = fpsCounter.hasSample();
+            benchHudIn.fps_value = fpsCounter.fps();
+            benchHudIn.viewport_width = curHudExtent.width;
+            benchHudIn.viewport_height = curHudExtent.height;
+            benchHudIn.now = now;
+            (void)hudController.updateBenchmark(benchHudIn);
         } else {
-            const bool physicsPaused = physicsWorld ? physicsWorld->isPaused() : true;
-            const bool placementModeActive = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
-            const bool diagIntervalElapsed = showSuspensionDiagnostics &&
-                ((now - lastDiagRefreshTime) >= kDiagRefreshInterval);
-            int curHudGear = 0;
-            std::uint32_t curHudSpeedKmh = 0;
-            bool curHudParkingBrake = false;
-            bool curHudLowRange = false;
-            bool curHudFourWheelDrive = false;
-            bool curHudDiffLocks = false;
-            if (physicsWorld) {
-                curHudParkingBrake = physicsWorld->handBrakeInput() >= 0.5f;
-                curHudLowRange = physicsWorld->isLowRange();
-                curHudFourWheelDrive = physicsWorld->isFourWheelDrive();
-                curHudDiffLocks = physicsWorld->isDiffLocksEnabled();
-                const auto& vtHud = cachedTelemetry;
-                if (vtHud.valid) {
-                    curHudGear = vtHud.current_gear;
-                    curHudSpeedKmh = offroad::renderer::speedMpsToKmhRounded(vtHud.chassis_speed_mps);
-                }
-            }
             const auto curHudExtent = swapchain->extent();
-            const long curHudTempTenths = std::lround(windSystem.state().air_temperature_c * 10.0f);
-            const auto& curHudPrecip = precipitationSystem.diagnostics();
-            const int curHudPrecipKindTag = (curHudPrecip.intensity <= 1.0e-4f) ? 0
-                : (curHudPrecip.mode == offroad::world::PrecipitationMode::Hail || curHudPrecip.hail_weight >= 0.5f) ? 4
-                : (curHudPrecip.rain_weight > 0.15f && curHudPrecip.snow_weight > 0.15f) ? 2
-                : (curHudPrecip.snow_weight >= curHudPrecip.rain_weight) ? 3
-                : 1;
-            const bool hudChanged =
-                curHudGear != lastHudGear ||
-                curHudSpeedKmh != lastHudSpeedKmh ||
-                curHudParkingBrake != lastHudParkingBrake ||
-                curHudLowRange != lastHudLowRange ||
-                curHudFourWheelDrive != lastHudFourWheelDrive ||
-                curHudDiffLocks != lastHudDiffLocks ||
-                curHudTempTenths != lastHudTempTenths ||
-                curHudPrecip.mode != lastHudPrecipMode ||
-                curHudPrecip.intensity_level != lastHudPrecipLevel ||
-                curHudPrecipKindTag != lastHudPrecipKindTag ||
-                curHudExtent.width != lastHudViewportW ||
-                curHudExtent.height != lastHudViewportH;
-            if (fpsCounter.hasSample() != lastOverlayHasSample ||
-                (fpsCounter.hasSample() && fpsCounter.fps() != lastOverlayFps) ||
-                physicsPaused != lastOverlayPaused ||
-                showSuspensionDiagnostics != lastOverlayDiag ||
-                placementModeActive != lastOverlayPlacement ||
-                camera.mode() != lastOverlayCamMode ||
-                placementMoved ||
-                sceneReset ||
-                hudChanged ||
-                diagIntervalElapsed) {
-                rebuildOverlayVertices(
-                    fpsCounter.hasSample(),
-                    fpsCounter.fps(),
-                    physicsPaused,
-                    showSuspensionDiagnostics,
-                    placementModeActive
-                );
-                lastDiagRefreshTime = now;
+            offroad::app::HudNormalUpdateInput hudIn{};
+            hudIn.gpu_name = selectedGpuName;
+            hudIn.has_fps_sample = fpsCounter.hasSample();
+            hudIn.fps_value = fpsCounter.fps();
+            hudIn.is_paused = physicsWorld ? physicsWorld->isPaused() : true;
+            hudIn.placement_mode_active = physicsWorld ? physicsWorld->isPlacementModeActive() : false;
+            hudIn.placement_moved = placementMoved;
+            hudIn.scene_reset = sceneReset;
+            hudIn.camera_mode = camera.mode();
+            hudIn.camera_mode_label = camera.modeLabel();
+            hudIn.viewport_width = curHudExtent.width;
+            hudIn.viewport_height = curHudExtent.height;
+            hudIn.now = now;
+            hudIn.is_tracked = activeSlot().spec.is_tracked;
+            hudIn.has_physics_world = physicsWorld.has_value();
+            offroad::physics::DrivetrainState hudDt{};
+            offroad::physics::VehicleDamageState hudDmg{};
+            if (physicsWorld) {
+                hudIn.chassis_position = physicsWorld->chassisPosition();
+                hudIn.hand_brake_input = physicsWorld->handBrakeInput();
+                hudIn.low_range = physicsWorld->isLowRange();
+                hudIn.four_wheel_drive = physicsWorld->isFourWheelDrive();
+                hudIn.diff_locks = physicsWorld->isDiffLocksEnabled();
+                hudIn.telemetry = &cachedTelemetry;
+                hudDt = physicsWorld->drivetrainState();
+                hudDmg = physicsWorld->vehicleDamageState();
+                hudIn.drivetrain = &hudDt;
+                hudIn.damage = &hudDmg;
+                hudIn.tree_poses = cachedTreePoses;
             }
+            hudIn.grass_stats = grassCullStats;
+            hudIn.wind_state = windSystem.state();
+            hudIn.ice_diag = lagoonIceSystem.diagnostics();
+            hudIn.precip_diag = precipitationSystem.diagnostics();
+            hudIn.snow_diag = snowAccumulationSystem.diagnostics();
+            (void)hudController.updateNormal(hudIn);
         }
 
+        const std::uint64_t overlayRevision = hudController.revision();
         const bool skipOverlayUpload =
             (frameIdx < uploadedOverlayRevision.size() &&
              uploadedOverlayRevision[frameIdx] == overlayRevision);
@@ -8112,10 +7308,7 @@ int main(int argc, char** argv) {
             overlayPipeline->handle(),
             overlayPipeline->layout(),
             overlayVertexBuffers,
-            std::span<const offroad::renderer::OverlayVertex>(
-                overlayVertices.data(),
-                overlayVertexCount
-            ),
+            hudController.vertices(),
             skipOverlayUpload
         };
 
@@ -8415,9 +7608,9 @@ int main(int argc, char** argv) {
             waterDrawData.push_constants.wind_params[1] = windSt.direction_xz[1];
             waterDrawData.push_constants.wind_params[2] = windSt.effective_speed_mps;
             waterDrawData.push_constants.wind_params[3] =
-                (vehicleSlots[2].tread_map.uv_repeats_per_m > 0.05f)
-                    ? vehicleSlots[2].tread_map.uv_repeats_per_m
-                    : (1.0f / std::max(0.25f, vehicleSlots[2].tread_map.circumference_m));
+                (vehicleRoster.entry(2).tread_map.uv_repeats_per_m > 0.05f)
+                    ? vehicleRoster.entry(2).tread_map.uv_repeats_per_m
+                    : (1.0f / std::max(0.25f, vehicleRoster.entry(2).tread_map.circumference_m));
             waterDrawData.push_constants.wind_ripple_offset[0] = windSt.water_ripple_offset_xz[0];
             waterDrawData.push_constants.wind_ripple_offset[1] = windSt.water_ripple_offset_xz[1];
             waterDrawData.push_constants.wind_ripple_offset[2] = snowAccumulationSystem.depthMeters();

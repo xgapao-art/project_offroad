@@ -856,6 +856,51 @@ add_test(
     COMMAND vehicle_surface_coat_tests
 )
 
+add_executable(hud_controller_tests
+    hud_controller_test.cpp
+)
+
+target_link_libraries(hud_controller_tests
+    PRIVATE
+        project_offroad_app
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "App.HudController"
+    COMMAND hud_controller_tests
+)
+
+add_executable(input_controller_tests
+    input_controller_test.cpp
+)
+
+target_link_libraries(input_controller_tests
+    PRIVATE
+        project_offroad_app
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "App.InputController"
+    COMMAND input_controller_tests
+)
+
+add_executable(vehicle_roster_tests
+    vehicle_roster_test.cpp
+)
+
+target_link_libraries(vehicle_roster_tests
+    PRIVATE
+        project_offroad_vehicle
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Vehicle.VehicleRoster"
+    COMMAND vehicle_roster_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

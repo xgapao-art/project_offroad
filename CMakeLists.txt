@@ -307,6 +307,8 @@ target_link_libraries(project_offroad_world
 add_library(project_offroad_vehicle STATIC
     src/vehicle/VehicleHierarchy.cpp
     src/vehicle/VehicleHierarchy.hpp
+    src/vehicle/VehicleRoster.cpp
+    src/vehicle/VehicleRoster.hpp
     src/vehicle/VehicleSpec.cpp
     src/vehicle/VehicleSpec.hpp
     src/vehicle/WheelTreadBaker.cpp
@@ -444,6 +446,10 @@ target_link_libraries(project_offroad_renderer
 add_library(project_offroad_app STATIC
     src/app/BenchmarkRunner.cpp
     src/app/BenchmarkRunner.hpp
+    src/app/HudController.cpp
+    src/app/HudController.hpp
+    src/app/InputController.cpp
+    src/app/InputController.hpp
     src/app/StartupDiagnostics.cpp
     src/app/StartupDiagnostics.hpp
 )
@@ -459,6 +465,7 @@ target_link_libraries(project_offroad_app
         project_offroad_renderer
     PRIVATE
         nlohmann_json::nlohmann_json
+        SDL3::SDL3
         project_offroad_warnings
 )
 
