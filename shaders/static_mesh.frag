@@ -713,6 +713,19 @@ void main() {
         float clodGrain = fbm3D(inLocalPos * 5.5 + inBaseColor.rgb * 19.0);
         float clodSpeck = noise3D(inLocalPos * 16.0);
         baseAlbedo *= mix(0.76, 1.20, clodGrain * 0.75 + clodSpeck * 0.25);
+    } else if (pc.flags.z == 10u) {
+        // Fractured lagoon ice chunks: translucent glacial blue-cyan fractured sides,
+        // crisp frosted pale-blue top faces, crystalline internal variation, and optional snow dusting.
+        float crystalNoise = fbm3D(inLocalPos * 4.8 + inWorldPos * 1.35);
+        float crackSpeck = noise3D(inLocalPos * 14.0 + inWorldPos * 3.0);
+        float topFace = smoothstep(0.35, 0.85, geomNormal.y);
+        float edgeRim = smoothstep(0.28, 0.52, length(inLocalPos.xz));
+        vec3 deepIceCore = vec3(0.36, 0.56, 0.68);
+        vec3 frostedIceTop = vec3(0.74, 0.85, 0.93);
+        vec3 iceCol = mix(deepIceCore, frostedIceTop, clamp(topFace * 0.65 + edgeRim * 0.28 + crystalNoise * 0.22, 0.0, 1.0));
+        iceCol = mix(iceCol, vec3(0.88, 0.94, 0.98), smoothstep(0.62, 0.88, crackSpeck) * 0.35);
+        float snowDust = smoothstep(0.015, 0.14, scene.snowParams.x) * topFace * smoothstep(0.28, 0.72, crystalNoise);
+        baseAlbedo = mix(iceCol, vec3(0.92, 0.95, 0.98), snowDust * 0.72);
     } else {
         if (hasBaseTex && pc.flags.z != 3u) {
             baseAlbedo *= texture(baseColorMap, inTexCoord0).rgb;
@@ -1408,7 +1421,7 @@ void main() {
     float modelSnowMask = 0.0;
 #if ENABLE_PROPS || ENABLE_VEHICLE
     bool isIntactDirtClod = (pc.flags.z == 5u && (pc.flags.w & 0x1u) == 0u);
-    bool snowEligibleObj = (pc.flags.z != 5u) || isIntactDirtClod;
+    bool snowEligibleObj = (pc.flags.z != 5u && pc.flags.z != 10u) || isIntactDirtClod;
     float grillePack = (pc.emissiveColor.w > 0.5) ? scene.vehicleBoundsMin.w : 0.0;
     float hoodWave = (pc.emissiveColor.w > 0.5) ? scene.wheelCenterLocal[0].w : 0.0;
     float windshieldDust = (pc.emissiveColor.w > 0.5) ? scene.wheelCenterLocal[1].w : 0.0;
@@ -1606,6 +1619,23 @@ void main() {
         vec3 Hm = normalize(lightDir + Vm);
         float NdotHm = max(dot(shadingNormal, Hm), 0.0);
         lit += sunColor * (pow(NdotHm, 28.0) * 0.14 * terrainMudSlipGloss * ndotl * shadow);
+    }
+#endif
+
+#if ENABLE_PROPS
+    if (pc.flags.z == 10u) {
+        // Wet fractured ice Fresnel sky reflection + crisp sun specular glint + subtle subsurface edge lift
+        vec3 Vi = normalize(scene.cameraPos.xyz - inWorldPos);
+        vec3 Hi = normalize(lightDir + Vi);
+        float NdotVi = max(dot(shadingNormal, Vi), 0.0);
+        float NdotHi = max(dot(shadingNormal, Hi), 0.0);
+        float iceFresnel = 0.04 + 0.96 * pow(1.0 - NdotVi, 4.0);
+        vec3 iceSkyRefl = mix(vec3(0.32, 0.46, 0.58), vec3(0.70, 0.82, 0.92), clamp(shadingNormal.y * 0.5 + 0.5, 0.0, 1.0));
+        float sunGlint = pow(NdotHi, 96.0) * shadow * 0.85;
+        float rimScatter = (1.0 - abs(geomNormal.y)) * (0.14 + 0.16 * max(dot(Vi, -lightDir), 0.0));
+        lit = mix(lit, iceSkyRefl, iceFresnel * 0.52)
+            + vec3(0.45, 0.72, 0.88) * rimScatter * (0.45 + 0.55 * shadow)
+            + sunColor * sunGlint;
     }
 #endif
 

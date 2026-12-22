@@ -120,23 +120,6 @@ float foamPattern(vec2 worldXZ, float t) {
     return clamp(fbmMacro * 0.48 + bubbleMix * 0.38 + microGrain * 0.14, 0.0, 1.0);
 }
 
-float windRippleHeight(vec2 worldXZ, vec2 wDir, vec2 rippleOffset) {
-    // Three directional octaves rotated +/-11 to +/-21 deg relative to wind direction
-    vec2 d1 = vec2(wDir.x * 0.9511 - wDir.y * (-0.3090), wDir.x * (-0.3090) + wDir.y * 0.9511); // -18 deg
-    vec2 p1 = worldXZ - rippleOffset * 0.95;
-    vec2 c1 = vec2(dot(p1, d1) * 5.2, dot(p1, vec2(-d1.y, d1.x)) * 2.1);
-
-    vec2 d2 = vec2(wDir.x * 0.9336 - wDir.y * 0.3584, wDir.x * 0.3584 + wDir.y * 0.9336); // +21 deg
-    vec2 p2 = worldXZ - rippleOffset * 1.15;
-    vec2 c2 = vec2(dot(p2, d2) * 11.5, dot(p2, vec2(-d2.y, d2.x)) * 4.8);
-
-    vec2 d3 = vec2(wDir.x * 0.9816 - wDir.y * (-0.1908), wDir.x * (-0.1908) + wDir.y * 0.9816); // -11 deg
-    vec2 p3 = worldXZ - rippleOffset * 1.35;
-    vec2 c3 = vec2(dot(p3, d3) * 24.0, dot(p3, vec2(-d3.y, d3.x)) * 11.0);
-
-    return valueNoise(c1) * 0.55 + valueNoise(c2) * 0.30 + valueNoise(c3) * 0.15;
-}
-
 void computeTrackTangentTensorWater(
     float c, float l, float r, float t, float b,
     float lt, float rt, float lb, float rb,
@@ -403,7 +386,7 @@ void applySnowAndTrackOnIce(
     iceAlbedo = mix(iceAlbedo, snowCol, effSnowMask);
 }
 
-vec2 windRippleGradient(vec2 worldXZ, float depth) {
+vec2 windRippleGradient(vec2 worldXZ, float depth, float camDist) {
     float windSpeed = max(0.0, pc.windParams.z);
     if (windSpeed <= 0.001) {
         return vec2(0.0);
@@ -411,19 +394,53 @@ vec2 windRippleGradient(vec2 worldXZ, float depth) {
     float dirLen = length(pc.windParams.xy);
     vec2 wDir = (dirLen > 1.0e-4) ? (pc.windParams.xy / dirLen) : vec2(1.0, 0.0);
     float shoreDamp = smoothstep(0.0, 0.12, depth);
-    // Soft response curve and restrained amplitude so wind ripples stay subtle
-    float windAmp = smoothstep(0.0, 3.8, windSpeed) * shoreDamp;
+    // Responsive low-wind curve so calm breezes (~1 m/s) still break up distant ponds
+    // while keeping strong gusts (~3.5-4 m/s) restrained and natural.
+    float windAmp = smoothstep(0.0, 0.35, windSpeed)
+                  * (0.42 + 0.58 * smoothstep(0.0, 3.6, windSpeed))
+                  * shoreDamp;
     if (windAmp <= 1.0e-4) {
         return vec2(0.0);
     }
 
     vec2 rippleOffset = pc.windRippleOffset.xy;
-    const float eps = 0.015;
-    float hC = windRippleHeight(worldXZ, wDir, rippleOffset);
-    float hX = windRippleHeight(worldXZ + vec2(eps, 0.0), wDir, rippleOffset);
-    float hZ = windRippleHeight(worldXZ + vec2(0.0, eps), wDir, rippleOffset);
-    vec2 grad = vec2(hC - hX, hC - hZ) / eps;
-    return grad * (0.020 * windAmp);
+    vec2 gradXZ = vec2(0.0);
+
+    // Octave 0: broad breeze wavelets (+13 deg) that stay readable on distant ponds without aliasing
+    vec2 d0 = vec2(wDir.x * 0.9744 - wDir.y * 0.2250, wDir.x * 0.2250 + wDir.y * 0.9744);
+    vec2 n0 = vec2(-d0.y, d0.x);
+    vec2 p0 = worldXZ - rippleOffset * 0.70;
+    vec3 v0 = valueNoise2DGradWater(vec2(dot(p0, d0) * 1.85, dot(p0, n0) * 0.85));
+    gradXZ += (d0 * (v0.y * 1.85) + n0 * (v0.z * 0.85)) * 0.50;
+
+    // Octave 1: medium wind ripples (-18 deg)
+    vec2 d1 = vec2(wDir.x * 0.9511 - wDir.y * (-0.3090), wDir.x * (-0.3090) + wDir.y * 0.9511);
+    vec2 n1 = vec2(-d1.y, d1.x);
+    vec2 p1 = worldXZ - rippleOffset * 0.95;
+    vec3 v1 = valueNoise2DGradWater(vec2(dot(p1, d1) * 4.8, dot(p1, n1) * 2.0));
+    gradXZ += (d1 * (v1.y * 4.8) + n1 * (v1.z * 2.0)) * 0.35;
+
+    // Octave 2: mid-fine capillary wavelets (+21 deg, smoothly distance-faded)
+    float midFade = 1.0 - smoothstep(35.0, 110.0, camDist);
+    if (midFade > 0.005) {
+        vec2 d2 = vec2(wDir.x * 0.9336 - wDir.y * 0.3584, wDir.x * 0.3584 + wDir.y * 0.9336);
+        vec2 n2 = vec2(-d2.y, d2.x);
+        vec2 p2 = worldXZ - rippleOffset * 1.15;
+        vec3 v2 = valueNoise2DGradWater(vec2(dot(p2, d2) * 10.8, dot(p2, n2) * 4.6));
+        gradXZ += (d2 * (v2.y * 10.8) + n2 * (v2.z * 4.6)) * (0.22 * midFade);
+    }
+
+    // Octave 3: fine close-up capillary texture (-11 deg, smoothly distance-faded)
+    float fineFade = 1.0 - smoothstep(14.0, 55.0, camDist);
+    if (fineFade > 0.005) {
+        vec2 d3 = vec2(wDir.x * 0.9816 - wDir.y * (-0.1908), wDir.x * (-0.1908) + wDir.y * 0.9816);
+        vec2 n3 = vec2(-d3.y, d3.x);
+        vec2 p3 = worldXZ - rippleOffset * 1.35;
+        vec3 v3 = valueNoise2DGradWater(vec2(dot(p3, d3) * 22.0, dot(p3, n3) * 10.0));
+        gradXZ += (d3 * (v3.y * 22.0) + n3 * (v3.z * 10.0)) * (0.12 * fineFade);
+    }
+
+    return -gradXZ * (0.030 * windAmp);
 }
 
 vec2 bubbleRippleGradient(vec2 worldXZ, float bubbleTime, float depth) {
@@ -539,7 +556,9 @@ void main() {
     float iceAlpha = mix(0.76, 0.98, thickT) * shoreAlpha;
 
     vec3 lightDir = normalize(pc.sunDir.xyz);
-    vec3 viewDir = normalize(pc.cameraPos.xyz - inWorldPos);
+    vec3 camVec = pc.cameraPos.xyz - inWorldPos;
+    float camDist = length(camVec);
+    vec3 viewDir = camVec / max(camDist, 1.0e-5);
     vec3 halfVec = normalize(lightDir + viewDir);
 
     // When static_mesh renders the unified snow blanket (>= 6.5 cm), water.frag sits cleanly underneath
@@ -572,14 +591,22 @@ void main() {
         vec2 windGrad = vec2(0.0);
         vec2 bubbleGrad = vec2(0.0);
         if (waveDamp > 0.001) {
-            windGrad = windRippleGradient(inWorldPos.xz, depth) * waveDamp;
+            windGrad = windRippleGradient(inWorldPos.xz, depth, camDist) * waveDamp;
             bubbleGrad = bubbleRippleGradient(inWorldPos.xz, pc.domainAndTime.w, depth) * waveDamp;
         }
 
+        // Soft-knee slope boost preserves crisp propagating wake rings outside the coarse vertex wave
+        // without over-darkening steep bow waves right next to the hull.
+        vec2 simWaveGrad = vec2(
+            (hL - hR) / (2.0 * worldStepX),
+            (hB - hT) / (2.0 * worldStepZ)
+        ) * waveDamp;
+        simWaveGrad *= (1.0 + 0.70 / (1.0 + length(simWaveGrad) * 2.5));
+
         vec3 n = normalize(vec3(
-            ((hL - hR) / (2.0 * worldStepX)) * waveDamp + windGrad.x + bubbleGrad.x,
+            simWaveGrad.x + windGrad.x + bubbleGrad.x,
             1.0,
-            ((hB - hT) / (2.0 * worldStepZ)) * waveDamp + windGrad.y + bubbleGrad.y
+            simWaveGrad.y + windGrad.y + bubbleGrad.y
         ));
 
         ndotl = max(dot(n, lightDir), 0.0);

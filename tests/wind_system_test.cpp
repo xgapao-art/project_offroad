@@ -211,6 +211,26 @@ void testAirTemperatureTapHoldClampAndReset() {
           "Scene reset restores temperature to 10.0 C");
 }
 
+void testWaterRippleOffsetAdvancesContinuously() {
+    offroad::world::WindSystem wind;
+    wind.setGustOverrideMps(2.0f);
+    float prevX = wind.state().water_ripple_offset_xz[0];
+    float prevZ = wind.state().water_ripple_offset_xz[1];
+    float totalDist = 0.0f;
+    for (int i = 0; i < 1080; ++i) { // 18 s at 60 Hz (covers benchmark Phase 3 t=12..18s)
+        wind.update(1.0f / 60.0f);
+        const auto& st = wind.state();
+        check(st.effective_speed_mps >= 0.70f,
+              "Ambient breeze speed stays non-zero during open-water window");
+        const float dx = st.water_ripple_offset_xz[0] - prevX;
+        const float dz = st.water_ripple_offset_xz[1] - prevZ;
+        totalDist += std::hypot(dx, dz);
+        prevX = st.water_ripple_offset_xz[0];
+        prevZ = st.water_ripple_offset_xz[1];
+    }
+    check(totalDist > 2.0f, "Water ripple phase offset advances steadily over 18 s");
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +240,7 @@ int main() {
     testPauseFreezeAndSmoothResume();
     testAsymmetricPlantAttackAndRecovery();
     testAirTemperatureTapHoldClampAndReset();
+    testWaterRippleOffsetAdvancesContinuously();
 
     if (gFailures == 0) {
         std::cout << "ALL WIND SYSTEM TESTS PASSED\n";

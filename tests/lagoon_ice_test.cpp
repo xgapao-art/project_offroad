@@ -552,6 +552,26 @@ int main() {
     assert(!iceFastPath.hasFracturedOpenWater());
     assert(iceFastPath.fractureDisc(deepX, deepZ, 1.2f, 0.0f, -1.0f, 2.0f, 1900.0f));
     assert(iceFastPath.hasFracturedOpenWater());
+
+    // Floating ice chunks keep readable 3D thickness and positive freeboard above waterline
+    // even as current_scale_factor shrinks during their lifetime.
+    WindState calmWind{};
+    calmWind.effective_speed_mps = 0.0f;
+    for (int step = 0; step < 30; ++step) {
+        iceFastPath.update(-5.0f, 0.05f, calmWind);
+    }
+    bool checkedFloatingChunk = false;
+    for (const auto& c : iceFastPath.chunks()) {
+        if (!c.active || c.current_scale_factor < 0.25f) {
+            continue;
+        }
+        assert(c.base_scale[1] >= 0.055f);
+        const float topY = c.pos[1] + 0.5f * c.base_scale[1] * c.current_scale_factor;
+        assert(topY > lagoon.water_level_y);
+        checkedFloatingChunk = true;
+    }
+    assert(checkedFloatingChunk);
+
     for (int i = 0; i < 60; ++i) {
         iceFastPath.update(25.0f, 0.1f, waveWind);
     }

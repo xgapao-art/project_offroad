@@ -7114,9 +7114,9 @@ int main(int argc, char** argv) {
                     cmd.push_constants.base_color[0] = 0.80f;
                     cmd.push_constants.base_color[1] = 0.88f;
                     cmd.push_constants.base_color[2] = 0.94f;
-                    cmd.push_constants.base_color[3] = 0.22f;
-                    cmd.push_constants.flags[2] = 5u;
-                    cmd.push_constants.flags[3] = 1u;
+                    cmd.push_constants.base_color[3] = 1.00f;
+                    cmd.push_constants.flags[2] = 10u;
+                    cmd.push_constants.flags[3] = 0u;
                     std::memcpy(cmd.shadow_push_constants.light_mvp, lightMvp.data(), sizeof(cmd.shadow_push_constants.light_mvp));
                     drawCommands.push_back(cmd);
                 }

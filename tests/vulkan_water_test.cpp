@@ -125,6 +125,11 @@ void testWaterPipelineAndConfig() {
     CHECK(simCfg.world_size_x == 80.0f);
     CHECK(simCfg.world_size_z == 50.0f);
     CHECK(simCfg.water_level_y == -0.35f);
+    CHECK(simCfg.resolution == 512u);
+    CHECK(simCfg.wave_speed_mps > 1.0f);
+    CHECK(simCfg.damping > 0.0f && simCfg.damping < 0.2f);
+    // Exact 2-substep alignment with 60 Hz benchmark fixed step keeps ping-pong wave views deterministic.
+    CHECK(2.0f * simCfg.fixed_timestep_sec == (1.0f / 60.0f));
 
     CHECK(!offroad::renderer::VulkanWaterSim::create(
         VK_NULL_HANDLE, fakeDevice(), dummySpv, dummySpv, simCfg, error

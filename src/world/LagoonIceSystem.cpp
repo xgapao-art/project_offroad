@@ -508,7 +508,8 @@ void LagoonIceSystem::update(
         if (mobility > 0.001f) {
             const WaveSurfaceSample wave = sampleWaveSurface(c.pos[0], c.pos[2], wave_clock_sec_, wind);
 
-            const float draft = std::clamp(c.base_scale[1] * 0.35f, 0.01f, 0.04f);
+            const float effectiveHalfH = 0.5f * c.base_scale[1] * c.current_scale_factor;
+            const float draft = effectiveHalfH * 0.22f;
             const float targetY = config_.water_level_y - draft + wave.height_offset_m * mobility;
             const float area = std::max(0.15f, c.base_scale[0] * c.base_scale[2]);
             const float inertiaScale = std::clamp(0.40f / area, 0.65f, 1.35f);
@@ -782,7 +783,7 @@ void LagoonIceSystem::spawnChunk(
     };
     const float slabW = 0.38f + 0.42f * r1;
     const float slabL = 0.38f + 0.42f * r2;
-    const float slabH = std::clamp(thicknessM, 0.035f, 0.12f);
+    const float slabH = std::clamp(thicknessM * 1.15f, 0.055f, 0.12f);
     c.base_scale = {slabW, slabH, slabL};
     c.rotation_rad = {(r0 - 0.5f) * 0.24f, r3 * 6.283185f, (r1 - 0.5f) * 0.24f};
     c.angular_vel_rad_s = {(r2 - 0.5f) * 1.4f, (r3 - 0.5f) * 1.6f, (r0 - 0.5f) * 1.4f};
