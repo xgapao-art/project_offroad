@@ -5,7 +5,7 @@
     "gpu_selection": "automatic",
     "preferred_gpu_uuid": "",
     "vsync": true,
-    "validation_layers": true
+    "validation_layers": false
   },
 
   "display": {

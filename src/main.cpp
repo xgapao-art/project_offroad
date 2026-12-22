@@ -81,6 +81,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3044,10 +3045,21 @@ int main(int argc, char** argv) {
     }
 
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
+    const int configuredMaxFps = (!benchmarkRunner.has_value() && result.config.performance.max_fps > 0)
+        ? result.config.performance.max_fps
+        : 0;
+    const auto targetFrameDuration = (configuredMaxFps > 0)
+        ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double>(1.0 / static_cast<double>(configuredMaxFps))
+          )
+        : std::chrono::steady_clock::duration::zero();
+    std::chrono::steady_clock::time_point nextFrameDeadline{};
+    bool hasNextFrameDeadline = false;
     while (!window->shouldClose()) {
         const auto benchFrameStart = std::chrono::steady_clock::now();
         offroad::app::BenchmarkCpuSample benchCpuSample{};
         if (window->isMinimized()) {
+            hasNextFrameDeadline = false;
             window->waitAndProcessEvents();
             continue;
         }
@@ -5795,6 +5807,7 @@ int main(int argc, char** argv) {
                 recreatePending = true;
                 break;
             case offroad::renderer::FrameStatus::SwapchainOutOfDate:
+                hasNextFrameDeadline = false;
                 swapchainUsable = false;
                 recreatePending = true;
                 if (currentSize.first != static_cast<int>(renderContext->swapchain().extent().width) ||
@@ -5811,6 +5824,37 @@ int main(int argc, char** argv) {
 
         if (benchmarkRunner.has_value() && benchmarkRunner->isFinished()) {
             break;
+        }
+
+        if (configuredMaxFps > 0 &&
+            (status == offroad::renderer::FrameStatus::Rendered ||
+             status == offroad::renderer::FrameStatus::SwapchainSuboptimal)) {
+            constexpr auto kSpinReserve = std::chrono::microseconds(2000);
+            constexpr auto kSleepSafetyMargin = std::chrono::microseconds(1500);
+            const auto now = std::chrono::steady_clock::now();
+            if (!hasNextFrameDeadline) {
+                nextFrameDeadline = now + targetFrameDuration;
+                hasNextFrameDeadline = true;
+            } else {
+                // Advance cumulatively, but reset if we fell more than 1 frame behind to avoid catch-up bursts.
+                nextFrameDeadline += targetFrameDuration;
+                if (now - nextFrameDeadline > targetFrameDuration) {
+                    nextFrameDeadline = now;
+                }
+            }
+            if (nextFrameDeadline > now) {
+                while (true) {
+                    const auto rem = nextFrameDeadline - std::chrono::steady_clock::now();
+                    if (rem <= std::chrono::steady_clock::duration::zero()) {
+                        break;
+                    }
+                    if (rem > kSpinReserve) {
+                        std::this_thread::sleep_for(rem - kSleepSafetyMargin);
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+            }
         }
     }
 

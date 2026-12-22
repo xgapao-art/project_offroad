@@ -85,18 +85,18 @@ bool selectPresentMode(
     };
 
     if (vsync) {
+        if (hasMode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
+            outMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+            return true;
+        }
         if (hasMode(VK_PRESENT_MODE_FIFO_KHR)) {
             outMode = VK_PRESENT_MODE_FIFO_KHR;
             return true;
         }
         warnings.emplace_back(
-            "VK_PRESENT_MODE_FIFO_KHR was not reported despite Vulkan guarantee; "
+            "Neither FIFO_RELAXED nor FIFO present mode was reported despite Vulkan guarantee; "
             "using fallback present mode."
         );
-        if (hasMode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
-            outMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
-            return true;
-        }
         outMode = modes[0];
         return true;
     }
@@ -155,6 +155,9 @@ bool selectImageCount(
     std::uint32_t desired = capabilities.minImageCount;
     if (desired < std::numeric_limits<std::uint32_t>::max()) {
         desired += 1;
+    }
+    if (desired < 3u) {
+        desired = 3u;
     }
 
     if (capabilities.maxImageCount != 0 && desired > capabilities.maxImageCount) {

@@ -19,7 +19,7 @@ struct GraphicsConfig {
     GpuSelection gpu_selection = GpuSelection::Automatic;
     std::string preferred_gpu_uuid;
     bool vsync = true;
-    bool validation_layers = true;
+    bool validation_layers = false;
 };
 
 struct DisplayConfig {

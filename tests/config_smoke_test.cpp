@@ -77,7 +77,7 @@ void testFirstRunInitialization(const std::filesystem::path& defaults) {
     CHECK(result.config.graphics.gpu_selection == GpuSelection::Automatic);
     CHECK(result.config.graphics.preferred_gpu_uuid.empty());
     CHECK(result.config.graphics.vsync == true);
-    CHECK(result.config.graphics.validation_layers == true);
+    CHECK(result.config.graphics.validation_layers == false);
     CHECK(result.config.display.width == 1600);
     CHECK(result.config.display.height == 900);
     CHECK(result.config.display.fullscreen == false);
