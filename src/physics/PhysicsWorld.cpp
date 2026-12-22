@@ -3138,6 +3138,16 @@ bool PhysicsWorld::stepFixed(float dt) {
             std::isfinite(wc.max_buoyancy_accel) && wc.max_buoyancy_accel > 0.0f;
 
         if (validWaterCfg) {
+            // Gather wheel world positions BEFORE acquiring BodyLockWrite on chassis_body_id.
+            // When a wheel has bent camber/toe damage, getWheelWorldTransform() queries
+            // GetBodyInterface().GetRotation(ownerBody), which takes a shared body lock and
+            // would deadlock (EDEADLK -> SIGABRT) if called while waterLock is held.
+            std::array<JPH::RVec3, 4> wheelWorldPos{};
+            const std::size_t wheelTotal = impl_->vehicle_constraint ? impl_->totalWheelCount() : 0u;
+            for (std::size_t wi = 0; wi < 4 && wi < wheelTotal; ++wi) {
+                wheelWorldPos[wi] = impl_->getWheelWorldTransform(wi).GetTranslation();
+            }
+
             JPH::BodyLockWrite waterLock(impl_->physics_system->GetBodyLockInterface(), impl_->chassis_body_id);
             if (!waterLock.Succeeded()) {
                 // Body no longer valid
@@ -3260,15 +3270,13 @@ bool PhysicsWorld::stepFixed(float dt) {
             sample.chassis_speed_mps = std::isfinite(chassisVel.Length()) ? chassisVel.Length() : 0.0f;
 
             if (impl_->vehicle_constraint) {
-                const std::size_t wheelTotal = impl_->totalWheelCount();
                 std::array<JPH::Wheel*, 4> wheels{
                     impl_->getWheelPtr(0), impl_->getWheelPtr(1),
                     impl_->getWheelPtr(2), impl_->getWheelPtr(3)
                 };
                 const float wheelMassShare = impl_->chassis_mass_kg / 4.0f;
                 for (std::size_t wi = 0; wi < 4 && wi < wheelTotal; ++wi) {
-                    const JPH::RMat44 wMat = impl_->getWheelWorldTransform(wi);
-                    const JPH::RVec3 wPos = wMat.GetTranslation();
+                    const JPH::RVec3 wPos = wheelWorldPos[wi];
                     const float wx = static_cast<float>(wPos.GetX());
                     const float wy = static_cast<float>(wPos.GetY());
                     const float wz = static_cast<float>(wPos.GetZ());

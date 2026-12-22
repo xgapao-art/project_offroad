@@ -1768,6 +1768,17 @@ void testVehicleDamageBoulderImpactAndReset() {
     CHECK(!cleanDmg.engine_disabled);
 
     // Hard high-speed frontal crash straight into the boulder at (6.0, -15.0)
+    // Enable water physics simultaneously to guard against nested BodyLockWrite + BodyLockRead
+    // deadlock (SIGABRT) when getWheelWorldTransform() runs on bent wheels inside stepFixed().
+    WaterPhysicsConfig wCfg{};
+    wCfg.enabled = true;
+    wCfg.water_level_y = -0.25f;
+    wCfg.world_min_x = -50.0f;
+    wCfg.world_min_z = -50.0f;
+    wCfg.world_size_x = 100.0f;
+    wCfg.world_size_z = 100.0f;
+    pw->setWaterPhysicsConfig(wCfg);
+
     pw->setFourWheelDrive(true);
     pw->setDriveTarget(1.0f);
     for (int i = 0; i < 360; ++i) {
@@ -1780,6 +1791,18 @@ void testVehicleDamageBoulderImpactAndReset() {
     CHECK(hitDmg.engine_disabled);
     CHECK(hitDmg.engine_health < 0.5f);
     CHECK(pw->vehicleTelemetry().engine_rpm == 0.0f);
+    bool anyWheelBent = false;
+    for (const auto& wd : hitDmg.wheels) {
+        if (std::abs(wd.bent_camber_rad) > 1.0e-4f || std::abs(wd.bent_toe_rad) > 1.0e-4f) {
+            anyWheelBent = true;
+        }
+    }
+    CHECK(anyWheelBent);
+    // Continue stepping with water enabled and bent wheel(s) to confirm no lock deadlock/abort.
+    for (int i = 0; i < 15; ++i) {
+        CHECK(pw->stepFixed(1.0f / 60.0f));
+    }
+    CHECK(pw->waterInteractionSample().valid);
 
     // Phase 1A regression: setSnowAccumulationSystem() must NOT silently reset vehicle damage
     pw->setSnowAccumulationSystem(nullptr);
