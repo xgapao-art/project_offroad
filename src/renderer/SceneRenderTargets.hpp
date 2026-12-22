@@ -18,6 +18,15 @@ class VulkanCommandPool;
 class VulkanDevice;
 class VulkanSwapchain;
 
+struct SceneColorTarget {
+    VkDevice device = VK_NULL_HANDLE;
+    VkExtent2D extent{};
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
 struct SsrTargets {
     VkDevice device = VK_NULL_HANDLE;
     VkExtent2D extent{};
@@ -73,11 +82,28 @@ public:
     [[nodiscard]]
     bool createDepthImage(
         const VulkanDevice& device,
+        VkExtent2D extent,
+        std::string& error
+    );
+
+    [[nodiscard]]
+    bool createDepthImage(
+        const VulkanDevice& device,
         const VulkanSwapchain& swapchain,
         std::string& error
     );
 
     void destroyDepthImage() noexcept;
+
+    [[nodiscard]]
+    bool recreateSceneColorTarget(
+        const VulkanDevice& device,
+        VkExtent2D extent,
+        VkFormat format,
+        std::string& error
+    );
+
+    void destroySceneColorTarget() noexcept;
 
     [[nodiscard]]
     bool createShadowMap(
@@ -121,6 +147,12 @@ public:
 
     [[nodiscard]]
     bool hasDepthImage() const noexcept { return depth_image_.has_value(); }
+
+    [[nodiscard]]
+    bool hasSceneColorTarget() const noexcept { return scene_color_.image != VK_NULL_HANDLE; }
+
+    [[nodiscard]]
+    const SceneColorTarget& sceneColor() const noexcept { return scene_color_; }
 
     [[nodiscard]]
     bool hasShadowMap() const noexcept { return shadow_map_.has_value(); }
@@ -167,6 +199,7 @@ public:
 private:
     std::optional<VulkanDepthImage> depth_image_;
     std::optional<VulkanShadowMap> shadow_map_;
+    SceneColorTarget scene_color_{};
     SsrTargets ssr_{};
     EnvCubemapTargets env_cubemap_{};
 };

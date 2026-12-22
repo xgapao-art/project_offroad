@@ -10,7 +10,9 @@
 #include "renderer/VulkanTrackMask.hpp"
 #include "renderer/VulkanWaterSim.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 
 namespace offroad::renderer {
@@ -1045,6 +1047,16 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     }
     markGpuTimestamp(4u, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
+    const bool useOffscreenScene =
+        inputs.scene_color_image != VK_NULL_HANDLE &&
+        inputs.scene_color_view != VK_NULL_HANDLE &&
+        inputs.scene_color_extent.width > 0 &&
+        inputs.scene_color_extent.height > 0 &&
+        ops_.cmd_blit_image != nullptr;
+    const VkImage sceneColorImage = useOffscreenScene ? inputs.scene_color_image : images[imageIndex];
+    const VkImageView sceneColorView = useOffscreenScene ? inputs.scene_color_view : imageViews[imageIndex];
+    const VkExtent2D sceneExtent = useOffscreenScene ? inputs.scene_color_extent : extent;
+
     VkImageMemoryBarrier toColorBarrier{};
     toColorBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     toColorBarrier.srcAccessMask = 0;
@@ -1053,7 +1065,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
     toColorBarrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     toColorBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toColorBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toColorBarrier.image = images[imageIndex];
+    toColorBarrier.image = sceneColorImage;
     toColorBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     toColorBarrier.subresourceRange.baseMipLevel = 0;
     toColorBarrier.subresourceRange.levelCount = 1;
@@ -1072,7 +1084,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
     VkRenderingAttachmentInfo colorAttachment{};
     colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    colorAttachment.imageView = imageViews[imageIndex];
+    colorAttachment.imageView = sceneColorView;
     colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1120,7 +1132,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
 
     VkRenderingInfo renderingInfo{};
     renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    renderingInfo.renderArea = VkRect2D{{0, 0}, extent};
+    renderingInfo.renderArea = VkRect2D{{0, 0}, sceneExtent};
     renderingInfo.layerCount = 1;
     renderingInfo.colorAttachmentCount = 1;
     renderingInfo.pColorAttachments = &colorAttachment;
@@ -1150,13 +1162,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         VkViewport viewport{};
         viewport.x = 0.0f;
         viewport.y = 0.0f;
-        viewport.width = static_cast<float>(extent.width);
-        viewport.height = static_cast<float>(extent.height);
+        viewport.width = static_cast<float>(sceneExtent.width);
+        viewport.height = static_cast<float>(sceneExtent.height);
         viewport.minDepth = 0.0f;
         viewport.maxDepth = 1.0f;
         ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
 
-        VkRect2D scissor{{0, 0}, extent};
+        VkRect2D scissor{{0, 0}, sceneExtent};
         ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
 
         const VkDeviceSize zeroOffset = 0;
@@ -1236,13 +1248,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             VkViewport viewport{};
             viewport.x = 0.0f;
             viewport.y = 0.0f;
-            viewport.width = static_cast<float>(extent.width);
-            viewport.height = static_cast<float>(extent.height);
+            viewport.width = static_cast<float>(sceneExtent.width);
+            viewport.height = static_cast<float>(sceneExtent.height);
             viewport.minDepth = 0.0f;
             viewport.maxDepth = 1.0f;
             ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
 
-            VkRect2D scissor{{0, 0}, extent};
+            VkRect2D scissor{{0, 0}, sceneExtent};
             ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
         }
 
@@ -1307,7 +1319,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         };
 
         std::array<VkImageMemoryBarrier, 4> preCopyBarriers{
-            makeBarrier(images[imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+            makeBarrier(sceneColorImage, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
             makeBarrier(ssr->color_image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1329,8 +1341,8 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         );
 
         const VkExtent2D copyExt{
-            std::min(extent.width, ssr->extent.width),
-            std::min(extent.height, ssr->extent.height)
+            std::min(sceneExtent.width, ssr->extent.width),
+            std::min(sceneExtent.height, ssr->extent.height)
         };
         VkImageCopy colorCopy{};
         colorCopy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1338,7 +1350,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         colorCopy.extent = {copyExt.width, copyExt.height, 1};
         ops_.cmd_copy_image(
             cmd,
-            images[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            sceneColorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             ssr->color_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &colorCopy
         );
@@ -1355,7 +1367,7 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         );
 
         std::array<VkImageMemoryBarrier, 4> postCopyBarriers{
-            makeBarrier(images[imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+            makeBarrier(sceneColorImage, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_ACCESS_TRANSFER_READ_BIT,
                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
@@ -1404,12 +1416,12 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         VkViewport viewport{};
         viewport.x = 0.0f;
         viewport.y = 0.0f;
-        viewport.width = static_cast<float>(extent.width);
-        viewport.height = static_cast<float>(extent.height);
+        viewport.width = static_cast<float>(sceneExtent.width);
+        viewport.height = static_cast<float>(sceneExtent.height);
         viewport.minDepth = 0.0f;
         viewport.maxDepth = 1.0f;
         ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
-        VkRect2D scissor{{0, 0}, extent};
+        VkRect2D scissor{{0, 0}, sceneExtent};
         ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
 
         const VkDeviceSize zeroOffset = 0;
@@ -1487,13 +1499,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             VkViewport viewport{};
             viewport.x = 0.0f;
             viewport.y = 0.0f;
-            viewport.width = static_cast<float>(extent.width);
-            viewport.height = static_cast<float>(extent.height);
+            viewport.width = static_cast<float>(sceneExtent.width);
+            viewport.height = static_cast<float>(sceneExtent.height);
             viewport.minDepth = 0.0f;
             viewport.maxDepth = 1.0f;
             ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
 
-            VkRect2D scissor{{0, 0}, extent};
+            VkRect2D scissor{{0, 0}, sceneExtent};
             ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
         }
         const VkDeviceSize zeroOffset = 0;
@@ -1517,13 +1529,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             VkViewport viewport{};
             viewport.x = 0.0f;
             viewport.y = 0.0f;
-            viewport.width = static_cast<float>(extent.width);
-            viewport.height = static_cast<float>(extent.height);
+            viewport.width = static_cast<float>(sceneExtent.width);
+            viewport.height = static_cast<float>(sceneExtent.height);
             viewport.minDepth = 0.0f;
             viewport.maxDepth = 1.0f;
             ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
 
-            VkRect2D scissor{{0, 0}, extent};
+            VkRect2D scissor{{0, 0}, sceneExtent};
             ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
         }
 
@@ -1555,13 +1567,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             VkViewport viewport{};
             viewport.x = 0.0f;
             viewport.y = 0.0f;
-            viewport.width = static_cast<float>(extent.width);
-            viewport.height = static_cast<float>(extent.height);
+            viewport.width = static_cast<float>(sceneExtent.width);
+            viewport.height = static_cast<float>(sceneExtent.height);
             viewport.minDepth = 0.0f;
             viewport.maxDepth = 1.0f;
             ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
 
-            VkRect2D scissor{{0, 0}, extent};
+            VkRect2D scissor{{0, 0}, sceneExtent};
             ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
         }
 
@@ -1593,13 +1605,13 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             VkViewport viewport{};
             viewport.x = 0.0f;
             viewport.y = 0.0f;
-            viewport.width = static_cast<float>(extent.width);
-            viewport.height = static_cast<float>(extent.height);
+            viewport.width = static_cast<float>(sceneExtent.width);
+            viewport.height = static_cast<float>(sceneExtent.height);
             viewport.minDepth = 0.0f;
             viewport.maxDepth = 1.0f;
             ops_.cmd_set_viewport(cmd, 0, 1, &viewport);
 
-            VkRect2D scissor{{0, 0}, extent};
+            VkRect2D scissor{{0, 0}, sceneExtent};
             ops_.cmd_set_scissor(cmd, 0, 1, &scissor);
         }
 
@@ -1624,10 +1636,163 @@ FrameStatus VulkanFrameExecutor::renderFrame(
         );
     }
 
+    if (useOffscreenScene) {
+        ops_.cmd_end_rendering(cmd);
+
+        std::array<VkImageMemoryBarrier, 2> preBlitBarriers{};
+        preBlitBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        preBlitBarriers[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        preBlitBarriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        preBlitBarriers[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        preBlitBarriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        preBlitBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBlitBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBlitBarriers[0].image = sceneColorImage;
+        preBlitBarriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        preBlitBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        preBlitBarriers[1].srcAccessMask = 0;
+        preBlitBarriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        preBlitBarriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        preBlitBarriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        preBlitBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBlitBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBlitBarriers[1].image = images[imageIndex];
+        preBlitBarriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr,
+            static_cast<std::uint32_t>(preBlitBarriers.size()), preBlitBarriers.data()
+        );
+
+        const double srcAspect = static_cast<double>(sceneExtent.width) / static_cast<double>(sceneExtent.height);
+        const double dstAspect = static_cast<double>(extent.width) / static_cast<double>(extent.height);
+        std::int32_t dstX0 = 0;
+        std::int32_t dstY0 = 0;
+        std::int32_t dstX1 = static_cast<std::int32_t>(extent.width);
+        std::int32_t dstY1 = static_cast<std::int32_t>(extent.height);
+        if (srcAspect > dstAspect) {
+            const std::int32_t fitH = std::max(
+                1,
+                static_cast<std::int32_t>(std::lround(static_cast<double>(extent.width) / srcAspect))
+            );
+            dstY0 = (static_cast<std::int32_t>(extent.height) - fitH) / 2;
+            dstY1 = dstY0 + fitH;
+        } else if (srcAspect < dstAspect) {
+            const std::int32_t fitW = std::max(
+                1,
+                static_cast<std::int32_t>(std::lround(static_cast<double>(extent.height) * srcAspect))
+            );
+            dstX0 = (static_cast<std::int32_t>(extent.width) - fitW) / 2;
+            dstX1 = dstX0 + fitW;
+        }
+
+        const bool isLetterboxed =
+            dstX0 != 0 || dstY0 != 0 ||
+            dstX1 != static_cast<std::int32_t>(extent.width) ||
+            dstY1 != static_cast<std::int32_t>(extent.height);
+        if (isLetterboxed && ops_.cmd_clear_color_image != nullptr) {
+            const VkClearColorValue blackClear{{0.0f, 0.0f, 0.0f, 1.0f}};
+            const VkImageSubresourceRange fullColorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ops_.cmd_clear_color_image(
+                cmd,
+                images[imageIndex],
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                &blackClear,
+                1,
+                &fullColorRange
+            );
+            VkImageMemoryBarrier clearToBlitBarrier{};
+            clearToBlitBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            clearToBlitBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            clearToBlitBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            clearToBlitBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            clearToBlitBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            clearToBlitBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clearToBlitBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clearToBlitBarrier.image = images[imageIndex];
+            clearToBlitBarrier.subresourceRange = fullColorRange;
+            ops_.cmd_pipeline_barrier(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, nullptr, 0, nullptr,
+                1, &clearToBlitBarrier
+            );
+        }
+
+        VkImageBlit blitRegion{};
+        blitRegion.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blitRegion.srcOffsets[0] = {0, 0, 0};
+        blitRegion.srcOffsets[1] = {
+            static_cast<std::int32_t>(sceneExtent.width),
+            static_cast<std::int32_t>(sceneExtent.height),
+            1
+        };
+        blitRegion.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blitRegion.dstOffsets[0] = {dstX0, dstY0, 0};
+        blitRegion.dstOffsets[1] = {dstX1, dstY1, 1};
+        ops_.cmd_blit_image(
+            cmd,
+            sceneColorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            images[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1, &blitRegion,
+            VK_FILTER_LINEAR
+        );
+
+        VkImageMemoryBarrier postBlitToUiBarrier{};
+        postBlitToUiBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        postBlitToUiBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        postBlitToUiBarrier.dstAccessMask =
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        postBlitToUiBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        postBlitToUiBarrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        postBlitToUiBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postBlitToUiBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postBlitToUiBarrier.image = images[imageIndex];
+        postBlitToUiBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ops_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 0, nullptr, 0, nullptr,
+            1, &postBlitToUiBarrier
+        );
+
+        VkRenderingAttachmentInfo uiColorAttachment{};
+        uiColorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        uiColorAttachment.imageView = imageViews[imageIndex];
+        uiColorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        uiColorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        uiColorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingInfo uiRenderingInfo{};
+        uiRenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        uiRenderingInfo.renderArea = VkRect2D{{0, 0}, extent};
+        uiRenderingInfo.layerCount = 1;
+        uiRenderingInfo.colorAttachmentCount = 1;
+        uiRenderingInfo.pColorAttachments = &uiColorAttachment;
+        ops_.cmd_begin_rendering(cmd, &uiRenderingInfo);
+
+        VkViewport uiViewport{};
+        uiViewport.x = 0.0f;
+        uiViewport.y = 0.0f;
+        uiViewport.width = static_cast<float>(extent.width);
+        uiViewport.height = static_cast<float>(extent.height);
+        uiViewport.minDepth = 0.0f;
+        uiViewport.maxDepth = 1.0f;
+        ops_.cmd_set_viewport(cmd, 0, 1, &uiViewport);
+        VkRect2D uiScissor{{0, 0}, extent};
+        ops_.cmd_set_scissor(cmd, 0, 1, &uiScissor);
+    }
+
     if (hasOverlayDraw) {
         ops_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay->pipeline);
 
-        if (drawBatch == nullptr || drawBatch->commands.empty()) {
+        if (drawBatch == nullptr || drawBatch->commands.empty() || useOffscreenScene) {
             VkViewport viewport{};
             viewport.x = 0.0f;
             viewport.y = 0.0f;
@@ -1664,6 +1829,10 @@ FrameStatus VulkanFrameExecutor::renderFrame(
             0,
             0
         );
+    }
+
+    if (inputs.record_imgui != nullptr) {
+        inputs.record_imgui(cmd, inputs.record_imgui_user_data);
     }
 
     ops_.cmd_end_rendering(cmd);

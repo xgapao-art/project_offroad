@@ -1,12 +1,14 @@
 #include "app/BenchmarkRunner.hpp"
 #include "app/HudController.hpp"
 #include "app/InputController.hpp"
+#include "app/MainMenuUi.hpp"
 #include "app/StartupDiagnostics.hpp"
 #include "assets/AssetModel.hpp"
 #include "assets/GlbLoader.hpp"
 #include "audio/AudioSystem.hpp"
 #include "core/CliOptions.hpp"
 #include "core/Config.hpp"
+#include "core/Localization.hpp"
 #include "physics/PhysicsWorld.hpp"
 #include "platform/Window.hpp"
 #include "renderer/FpsCounter.hpp"
@@ -220,7 +222,7 @@ int main(int argc, char** argv) {
         : offroad::renderer::GpuSelectionSource::UserConfig;
     renderCtxInfo.drawable_width = initialWindowDiag.pixel_width;
     renderCtxInfo.drawable_height = initialWindowDiag.pixel_height;
-    renderCtxInfo.prefer_immediate_present = cli.benchmark_mode;
+    renderCtxInfo.prefer_immediate_present = true;
     renderCtxInfo.frames_in_flight = offroad::renderer::kDefaultFramesInFlight;
 
     offroad::renderer::RenderContextInitDiagnostics renderCtxDiag{};
@@ -608,11 +610,34 @@ int main(int argc, char** argv) {
     const auto trackMaskVertShaderPath = resolveShaderPath("track_mask.vert.spv");
     const auto trackMaskFragShaderPath = resolveShaderPath("track_mask.frag.spv");
     const auto trackProfileFragShaderPath = resolveShaderPath("track_profile.frag.spv");
+    const VkExtent2D initialSwapExtent = renderContext->swapchain().extent();
+    const bool initialUseOffscreenScene =
+        result.config.display.fullscreen &&
+        result.config.display.width > 0 && result.config.display.height > 0 &&
+        (static_cast<std::uint32_t>(result.config.display.width) < initialSwapExtent.width ||
+         static_cast<std::uint32_t>(result.config.display.height) < initialSwapExtent.height);
+    const VkExtent2D initialSceneExtent = initialUseOffscreenScene
+        ? VkExtent2D{
+              std::min(static_cast<std::uint32_t>(result.config.display.width), initialSwapExtent.width),
+              std::min(static_cast<std::uint32_t>(result.config.display.height), initialSwapExtent.height)
+          }
+        : initialSwapExtent;
     {
         std::string depthError;
-        if (!sceneTargets.createDepthImage(*logicalDevice, renderContext->swapchain(), depthError)) {
+        if (!sceneTargets.createDepthImage(*logicalDevice, initialSceneExtent, depthError)) {
             std::cerr << "Error: " << depthError << '\n';
             return 1;
+        }
+        if (initialUseOffscreenScene) {
+            std::string sceneColorError;
+            if (!sceneTargets.recreateSceneColorTarget(
+                    *logicalDevice,
+                    initialSceneExtent,
+                    renderContext->swapchain().imageFormat(),
+                    sceneColorError)) {
+                std::cerr << "Error: " << sceneColorError << '\n';
+                return 1;
+            }
         }
 
         std::string shadowError;
@@ -964,7 +989,7 @@ int main(int argc, char** argv) {
             if (!sceneTargets.recreateSsrTargets(
                     *logicalDevice,
                     *commandPool,
-                    renderContext->swapchain().extent(),
+                    initialSceneExtent,
                     renderContext->swapchain().imageFormat(),
                     sceneTargets.depthImage()->format(),
                     sceneDescriptorSets,
@@ -2377,6 +2402,7 @@ int main(int argc, char** argv) {
             audioConfig.clip_paths.sustained_load_wav = resolveBaseRelativePath(
                 std::filesystem::path("assets") / "audio" / "diesel_sustained_load_loop.wav"
             );
+            audioConfig.start_muted = !cli.benchmark_mode;
 
             std::string audioError;
             audioSystem = offroad::audio::AudioSystem::create(audioConfig, audioError);
@@ -2555,6 +2581,15 @@ int main(int argc, char** argv) {
 
         offroad::renderer::SwapchainRecreateResult recreateRes{};
         std::string recreateErr;
+        const VkExtent2D renderExtentOverride =
+            (result.config.display.fullscreen &&
+             result.config.display.width > 0 &&
+             result.config.display.height > 0)
+                ? VkExtent2D{
+                      static_cast<std::uint32_t>(result.config.display.width),
+                      static_cast<std::uint32_t>(result.config.display.height)
+                  }
+                : VkExtent2D{0u, 0u};
         const bool recreated = renderContext->recreateSwapchain(
             drawableWidth,
             drawableHeight,
@@ -2562,7 +2597,8 @@ int main(int argc, char** argv) {
             sceneDescriptorSets,
             envCubemapDescriptorSets,
             recreateRes,
-            recreateErr
+            recreateErr,
+            renderExtentOverride
         );
         for (const auto& warning : recreateRes.presentation_warnings) {
             std::cerr << "Vulkan presentation warning: " << warning << '\n';
@@ -2810,7 +2846,7 @@ int main(int argc, char** argv) {
     applyCameraConfigForSpec(activeSlot().spec);
     auto lastFrameTime = std::chrono::steady_clock::now();
     offroad::renderer::FpsCounter fpsCounter;
-    offroad::app::HudController hudController(cli.benchmark_mode ? false : true);
+    offroad::app::HudController hudController(cli.frame_pacing_diag);
     offroad::app::InputController inputController;
     std::array<std::uint64_t, offroad::renderer::kDefaultFramesInFlight> uploadedOverlayRevision{0u, 0u};
     std::array<VkImageView, offroad::renderer::kDefaultFramesInFlight> lastBoundGrassBodyViews{VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -2872,6 +2908,60 @@ int main(int argc, char** argv) {
     if (framePacingDiagEnabled) {
         std::cout << "[FramePacing] diagnostics ENABLED (press F8 to toggle)\n";
     }
+
+    offroad::core::Localization localization;
+    {
+        std::vector<std::string> locWarnings;
+        const std::filesystem::path langDir = resolveBaseRelativePath("config/lang");
+        localization.load(langDir, result.config.language, &locWarnings);
+        for (const auto& w : locWarnings) {
+            std::cerr << "Localization warning: " << w << '\n';
+        }
+    }
+
+    offroad::app::MainMenuUi mainMenuUi;
+    {
+        offroad::app::MainMenuVulkanInitInfo menuInit{};
+        menuInit.window = window->nativeHandle();
+        menuInit.instance = renderContext->instance().handle();
+        menuInit.physical_device = renderContext->device().physicalDevice();
+        menuInit.device = renderContext->device().handle();
+        menuInit.graphics_queue_family = renderContext->device().graphicsQueueFamily();
+        menuInit.graphics_queue = renderContext->device().graphicsQueue();
+        menuInit.min_image_count = static_cast<std::uint32_t>(renderContext->swapchain().images().size());
+        menuInit.image_count = static_cast<std::uint32_t>(renderContext->swapchain().images().size());
+        menuInit.color_format = renderContext->swapchain().imageFormat();
+        menuInit.depth_format = sceneTargets.depthImage()
+            ? sceneTargets.depthImage()->format()
+            : VK_FORMAT_D32_SFLOAT;
+        menuInit.fonts_dir = resolveBaseRelativePath("assets/fonts");
+        std::string menuErr;
+        if (!mainMenuUi.init(menuInit, menuErr)) {
+            std::cerr << "MainMenuUi init failed: " << menuErr << '\n';
+            return 1;
+        }
+    }
+    offroad::app::AppState appState = cli.benchmark_mode
+        ? offroad::app::AppState::Playing
+        : offroad::app::AppState::MainMenu;
+    offroad::app::AppState settingsReturnState = offroad::app::AppState::MainMenu;
+    bool restartRequestedFromMenu = false;
+    struct RawMenuEventCtx {
+        offroad::app::MainMenuUi* ui = nullptr;
+        offroad::app::AppState* state = nullptr;
+    } rawMenuEventCtx{&mainMenuUi, &appState};
+    window->setRawEventCallback(
+        [](const SDL_Event& ev, void* ud) {
+            auto* ctx = static_cast<RawMenuEventCtx*>(ud);
+            if (ctx->state != nullptr && *ctx->state != offroad::app::AppState::Playing &&
+                ctx->ui != nullptr) {
+                ctx->ui->processSdlEvent(ev);
+            }
+        },
+        &rawMenuEventCtx
+    );
+    window->setSuppressGameplayInput(appState != offroad::app::AppState::Playing);
+    bool exitRequestedFromMenu = false;
     std::vector<offroad::renderer::StaticMeshDrawCommand> drawCommands;
     std::vector<offroad::renderer::StaticMeshDrawCommand> vehicleDrawCommands;
     drawCommands.reserve(uploadedPrimitives.size());
@@ -3045,10 +3135,10 @@ int main(int argc, char** argv) {
     }
 
     const VkClearColorValue clearColor{{0.08f, 0.12f, 0.18f, 1.0f}};
-    const int configuredMaxFps = (!benchmarkRunner.has_value() && result.config.performance.max_fps > 0)
+    int configuredMaxFps = (!benchmarkRunner.has_value() && result.config.performance.max_fps > 0)
         ? result.config.performance.max_fps
         : 0;
-    const auto targetFrameDuration = (configuredMaxFps > 0)
+    auto targetFrameDuration = (configuredMaxFps > 0)
         ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(
               std::chrono::duration<double>(1.0 / static_cast<double>(configuredMaxFps))
           )
@@ -3080,9 +3170,30 @@ int main(int argc, char** argv) {
             benchmarkAborted = true;
             break;
         }
+        if (!benchmarkRunner.has_value() &&
+            appState == offroad::app::AppState::Playing &&
+            toggleActions.escape_key) {
+            appState = offroad::app::AppState::Paused;
+            mainMenuUi.enterMenuState(offroad::app::AppState::Paused);
+            window->setSuppressGameplayInput(true);
+            if (physicsWorld) {
+                physicsWorld->setPaused(true);
+            }
+            if (audioSystem) {
+                offroad::audio::AudioTelemetry muted{};
+                muted.valid = false;
+                muted.engine_running = false;
+                muted.paused = true;
+                muted.master_gain = 0.0f;
+                (void)audioSystem->publishTelemetry(muted);
+            }
+        }
 
         if (toggleActions.toggle_pause && physicsWorld) {
             physicsWorld->togglePaused();
+        }
+        if (toggleActions.toggle_controls_overlay) {
+            hudController.toggleControls();
         }
         if (toggleActions.toggle_diagnostic_overlay) {
             hudController.toggleDiagnostics();
@@ -3212,7 +3323,9 @@ int main(int argc, char** argv) {
             std::cout << "Switched active vehicle to: " << nextSlot.spec.display_name << '\n';
         }
         bool sceneReset = false;
-        if (toggleActions.reset_scene && physicsWorld) {
+        const bool doRestartFromMenu = restartRequestedFromMenu;
+        restartRequestedFromMenu = false;
+        if ((toggleActions.reset_scene || doRestartFromMenu) && physicsWorld) {
             std::string resetError;
             if (!physicsWorld->resetScene(resetError)) {
                 std::cerr << "Scene reset failed: " << resetError << '\n';
@@ -3293,6 +3406,13 @@ int main(int argc, char** argv) {
             }
             physicsWorld->setSnowAccumulationSystem(&snowAccumulationSystem);
             sceneReset = true;
+            if (doRestartFromMenu) {
+                appState = offroad::app::AppState::Playing;
+                window->setSuppressGameplayInput(false);
+                physicsWorld->setPaused(false);
+                lastFrameTime = std::chrono::steady_clock::now();
+                hasNextFrameDeadline = false;
+            }
         }
         if (const auto precipKey = toggleActions.precipitation_key) {
             if (*precipKey >= 0 && *precipKey <= 4) {
@@ -3322,6 +3442,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
             swapchainUsable = true;
+            mainMenuUi.setMinImageCount(
+                static_cast<std::uint32_t>(renderContext->swapchain().images().size())
+            );
             lastObservedSize = window->drawableSize();
             if (benchmarkRunner.has_value()) {
                 auto bm = benchmarkRunner->metadata();
@@ -3599,55 +3722,60 @@ int main(int argc, char** argv) {
             );
         }
 
-        const auto continuousInput = inputController.pollWindowContinuous(
-            *window,
-            benchAction.has_value(),
-            camera.mode()
-        );
-        offroad::renderer::FreeFlyCameraInput cameraInput = continuousInput.camera_input;
-        float steeringTarget = continuousInput.steering_target;
-        float driveTarget = continuousInput.drive_target;
+        offroad::renderer::FreeFlyCameraInput cameraInput{};
+        float steeringTarget = 0.0f;
+        float driveTarget = 0.0f;
         bool placementMoved = false;
-        if (benchAction.has_value()) {
-            steeringTarget = benchAction->steering_target;
-            driveTarget = benchAction->drive_target;
-        } else {
-            if (continuousInput.update_temperature_active) {
-                windSystem.updateTemperatureInput(
-                    continuousInput.temp_increase_held,
-                    continuousInput.temp_decrease_held,
-                    deltaSeconds
-                );
+        if (appState == offroad::app::AppState::Playing) {
+            const auto continuousInput = inputController.pollWindowContinuous(
+                *window,
+                benchAction.has_value(),
+                camera.mode()
+            );
+            cameraInput = continuousInput.camera_input;
+            steeringTarget = continuousInput.steering_target;
+            driveTarget = continuousInput.drive_target;
+            if (benchAction.has_value()) {
+                steeringTarget = benchAction->steering_target;
+                driveTarget = benchAction->drive_target;
             } else {
-                windSystem.updateTemperatureInput(false, false, 0.0f);
-            }
-            if (continuousInput.toggle_low_range && physicsWorld) {
-                physicsWorld->toggleLowRange();
-            }
-            if (continuousInput.detach_to_free_fly) {
-                camera.setMode(offroad::renderer::CameraMode::FreeFly);
-            }
-            if (physicsWorld && physicsWorld->isPlacementModeActive() && deltaSeconds > 0.0f) {
-                const float moveX = continuousInput.placement_move_dir[0];
-                const float moveY = continuousInput.placement_move_dir[1];
-                const float moveZ = continuousInput.placement_move_dir[2];
-                const float lenSq = moveX * moveX + moveY * moveY + moveZ * moveZ;
-                if (lenSq > 0.0f) {
-                    const float scale =
-                        (physicsWorld->preSimulationMoveSpeedMps() * deltaSeconds) /
-                        std::sqrt(lenSq);
-                    placementMoved = physicsWorld->translateVehiclePreSimulation({
-                        moveX * scale,
-                        moveY * scale,
-                        moveZ * scale
-                    });
+                if (continuousInput.update_temperature_active) {
+                    windSystem.updateTemperatureInput(
+                        continuousInput.temp_increase_held,
+                        continuousInput.temp_decrease_held,
+                        deltaSeconds
+                    );
+                } else {
+                    windSystem.updateTemperatureInput(false, false, 0.0f);
                 }
-                const float yawDir = continuousInput.placement_yaw_dir;
-                if (yawDir != 0.0f) {
-                    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-                    const float deltaYawRad =
-                        yawDir * physicsWorld->preSimulationYawSpeedDegPerSec() * kDegToRad * deltaSeconds;
-                    placementMoved = physicsWorld->rotateVehicleYawPreSimulation(deltaYawRad) || placementMoved;
+                if (continuousInput.toggle_low_range && physicsWorld) {
+                    physicsWorld->toggleLowRange();
+                }
+                if (continuousInput.detach_to_free_fly) {
+                    camera.setMode(offroad::renderer::CameraMode::FreeFly);
+                }
+                if (physicsWorld && physicsWorld->isPlacementModeActive() && deltaSeconds > 0.0f) {
+                    const float moveX = continuousInput.placement_move_dir[0];
+                    const float moveY = continuousInput.placement_move_dir[1];
+                    const float moveZ = continuousInput.placement_move_dir[2];
+                    const float lenSq = moveX * moveX + moveY * moveY + moveZ * moveZ;
+                    if (lenSq > 0.0f) {
+                        const float scale =
+                            (physicsWorld->preSimulationMoveSpeedMps() * deltaSeconds) /
+                            std::sqrt(lenSq);
+                        placementMoved = physicsWorld->translateVehiclePreSimulation({
+                            moveX * scale,
+                            moveY * scale,
+                            moveZ * scale
+                        });
+                    }
+                    const float yawDir = continuousInput.placement_yaw_dir;
+                    if (yawDir != 0.0f) {
+                        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+                        const float deltaYawRad =
+                            yawDir * physicsWorld->preSimulationYawSpeedDegPerSec() * kDegToRad * deltaSeconds;
+                        placementMoved = physicsWorld->rotateVehicleYawPreSimulation(deltaYawRad) || placementMoved;
+                    }
                 }
             }
         }
@@ -3655,7 +3783,7 @@ int main(int argc, char** argv) {
         bool simSteppedThisFrame = false;
         std::uint32_t substepsThisFrame = 0;
         float interpAlphaThisFrame = 1.0f;
-        if (physicsWorld && !physicsWorld->isPaused()) {
+        if (appState == offroad::app::AppState::Playing && physicsWorld && !physicsWorld->isPaused()) {
             physicsWorld->setSteeringTarget(steeringTarget);
             physicsWorld->setDriveTarget(driveTarget);
             if (benchmarkRunner.has_value()) {
@@ -3716,9 +3844,11 @@ int main(int argc, char** argv) {
             }
 
             if (audioSystem) {
+                const bool audioActive =
+                    (appState == offroad::app::AppState::Playing) && !physicsWorld->isPaused();
                 offroad::audio::AudioTelemetry at{};
                 at.valid = vt.valid;
-                at.paused = physicsWorld->isPaused();
+                at.paused = !audioActive;
                 at.engine_running = vt.valid && !vt.damage.engine_disabled;
                 at.engine_rpm = vt.damage.engine_disabled ? 0.0f : vt.engine_rpm;
                 at.throttle = vt.damage.engine_disabled ? 0.0f : vt.throttle_input;
@@ -3726,7 +3856,7 @@ int main(int argc, char** argv) {
                 // Initial acoustic-load approximation from throttle, gear engagement,
                 // and normalized RPM (not actual Jolt engine torque).
                 at.acoustic_load = vt.damage.engine_disabled ? 0.0f : acousticLoad;
-                at.master_gain = vt.damage.engine_disabled ? 0.0f : 1.0f;
+                at.master_gain = (audioActive && !vt.damage.engine_disabled) ? 1.0f : 0.0f;
                 (void)audioSystem->publishTelemetry(at);
             }
 
@@ -4175,8 +4305,11 @@ int main(int argc, char** argv) {
         }
 
         const auto extent = renderContext->swapchain().extent();
-        const float aspect = (extent.height > 0)
-            ? (static_cast<float>(extent.width) / static_cast<float>(extent.height))
+        const auto sceneExtent = sceneTargets.hasSceneColorTarget()
+            ? sceneTargets.sceneColor().extent
+            : extent;
+        const float aspect = (sceneExtent.height > 0)
+            ? (static_cast<float>(sceneExtent.width) / static_cast<float>(sceneExtent.height))
             : 1.0f;
         constexpr float kFov45Radians = 45.0f * (3.14159265358979323846f / 180.0f);
         const auto view = camera.viewMatrix();
@@ -5200,6 +5333,44 @@ int main(int argc, char** argv) {
             hudIn.ice_diag = lagoonIceSystem.diagnostics();
             hudIn.precip_diag = precipitationSystem.diagnostics();
             hudIn.snow_diag = snowAccumulationSystem.diagnostics();
+            hudIn.controls_hint = localization.tr("controls.hint");
+            std::string controlsText;
+            if (hudController.showControls()) {
+                static constexpr std::string_view kControlKeys[] = {
+                    "controls.title",
+                    "controls.drive",
+                    "controls.steer",
+                    "controls.handbrake",
+                    "controls.low_range",
+                    "controls.awd",
+                    "controls.diff_lock",
+                    "controls.camera_mode",
+                    "controls.camera_move",
+                    "controls.camera_look",
+                    "controls.camera_zoom",
+                    "controls.pause_sim",
+                    "controls.menu",
+                    "controls.switch_vehicle",
+                    "controls.recover",
+                    "controls.reset",
+                    "controls.weather",
+                    "controls.temp",
+                    "controls.placement",
+                    "controls.placement_keys",
+                    "controls.toggle_diag",
+                    "controls.toggle_pacing",
+                    "controls.toggle_help",
+                    "controls.quit"
+                };
+                controlsText.reserve(960);
+                for (std::size_t i = 0; i < std::size(kControlKeys); ++i) {
+                    if (i > 0) {
+                        controlsText.push_back('\n');
+                    }
+                    controlsText.append(localization.tr(kControlKeys[i]));
+                }
+                hudIn.controls_text = controlsText;
+            }
             (void)hudController.updateNormal(hudIn);
         }
 
@@ -5722,9 +5893,151 @@ int main(int argc, char** argv) {
         }
         offroad::renderer::FrameRenderInputs frameInputs{};
         frameInputs.depth_image = sceneTargets.depthImage();
+        if (sceneTargets.hasSceneColorTarget()) {
+            const auto& sc = sceneTargets.sceneColor();
+            frameInputs.scene_color_image = sc.image;
+            frameInputs.scene_color_view = sc.view;
+            frameInputs.scene_color_extent = sc.extent;
+        }
         frameInputs.draw_batch = &drawBatch;
         frameInputs.clear_color = clearColor;
-        frameInputs.overlay = &overlayDrawData;
+        const bool menuActive = (appState != offroad::app::AppState::Playing);
+        if (menuActive) {
+            const auto menuAction = mainMenuUi.buildFrame(appState, localization);
+            switch (menuAction) {
+                case offroad::app::MainMenuAction::Start:
+                case offroad::app::MainMenuAction::Continue:
+                    appState = offroad::app::AppState::Playing;
+                    mainMenuUi.markPlaying();
+                    window->setSuppressGameplayInput(false);
+                    if (physicsWorld) {
+                        physicsWorld->setPaused(false);
+                    }
+                    lastFrameTime = std::chrono::steady_clock::now();
+                    hasNextFrameDeadline = false;
+                    break;
+                case offroad::app::MainMenuAction::Restart:
+                    mainMenuUi.markPlaying();
+                    restartRequestedFromMenu = true;
+                    break;
+                case offroad::app::MainMenuAction::OpenSettings: {
+                    settingsReturnState = appState;
+                    appState = offroad::app::AppState::Settings;
+                    std::vector<offroad::app::GpuChoiceOption> gpuChoices;
+                    const auto& physDevices = renderContext->physicalDevices().devices();
+                    gpuChoices.reserve(physDevices.size());
+                    for (const auto& dev : physDevices) {
+                        if (!dev.has_valid_device_uuid || dev.device_uuid_str.empty()) {
+                            continue;
+                        }
+                        const char* typeTag = "";
+                        if (dev.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                            typeTag = " [dGPU]";
+                        } else if (dev.device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                            typeTag = " [iGPU]";
+                        }
+                        gpuChoices.push_back(offroad::app::GpuChoiceOption{
+                            dev.device_name + typeTag,
+                            dev.device_uuid_str
+                        });
+                    }
+                    mainMenuUi.beginSettingsEdit(
+                        result.config,
+                        resolveBaseRelativePath("config/lang"),
+                        gpuChoices,
+                        renderContext->gpuSelection().device_uuid
+                    );
+                    mainMenuUi.enterMenuState(offroad::app::AppState::Settings);
+                    break;
+                }
+                case offroad::app::MainMenuAction::ApplySettings: {
+                    const auto prevCfg = result.config;
+                    const auto newCfg = mainMenuUi.draftConfig();
+                    std::string saveErr;
+                    const bool savedOk = offroad::core::Config::save(newCfg, userConfigPath, &saveErr);
+                    if (!savedOk) {
+                        std::cerr << "Failed to save settings to '" << userConfigPath.string()
+                                  << "': " << saveErr << '\n';
+                    }
+                    result.config = newCfg;
+
+                    if (newCfg.language != prevCfg.language) {
+                        std::vector<std::string> locWarnings;
+                        localization.load(
+                            resolveBaseRelativePath("config/lang"),
+                            newCfg.language,
+                            &locWarnings
+                        );
+                        for (const auto& w : locWarnings) {
+                            std::cerr << "Localization warning: " << w << '\n';
+                        }
+                    }
+
+                    configuredMaxFps = (!benchmarkRunner.has_value() && newCfg.performance.max_fps > 0)
+                        ? newCfg.performance.max_fps
+                        : 0;
+                    targetFrameDuration = (configuredMaxFps > 0)
+                        ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(1.0 / static_cast<double>(configuredMaxFps))
+                          )
+                        : std::chrono::steady_clock::duration::zero();
+                    hasNextFrameDeadline = false;
+
+                    bool restartRequired = false;
+                    const bool displayChanged =
+                        newCfg.display.width != prevCfg.display.width ||
+                        newCfg.display.height != prevCfg.display.height ||
+                        newCfg.display.fullscreen != prevCfg.display.fullscreen ||
+                        newCfg.display.borderless != prevCfg.display.borderless;
+                    if (displayChanged) {
+                        std::string dispErr;
+                        if (!window->applyDisplayConfig(newCfg.display, dispErr)) {
+                            std::cerr << "Display config live apply failed: " << dispErr << '\n';
+                            restartRequired = true;
+                        } else {
+                            recreatePending = true;
+                            lastResizeEventTime = std::chrono::steady_clock::now() - kResizeDebounceDelay;
+                        }
+                    }
+
+                    if (newCfg.graphics.vsync != prevCfg.graphics.vsync) {
+                        renderContext->setVsync(newCfg.graphics.vsync);
+                        recreatePending = true;
+                        lastResizeEventTime = std::chrono::steady_clock::now() - kResizeDebounceDelay;
+                    }
+
+                    const bool gpuPrefChanged =
+                        (newCfg.graphics.gpu_selection != prevCfg.graphics.gpu_selection) ||
+                        (newCfg.graphics.preferred_gpu_uuid != prevCfg.graphics.preferred_gpu_uuid);
+                    const bool gpuMismatchWithActive =
+                        (newCfg.graphics.gpu_selection != offroad::core::GpuSelection::Automatic) &&
+                        !newCfg.graphics.preferred_gpu_uuid.empty() &&
+                        (newCfg.graphics.preferred_gpu_uuid != renderContext->gpuSelection().device_uuid);
+                    if (gpuPrefChanged || gpuMismatchWithActive) {
+                        restartRequired = true;
+                    }
+
+                    mainMenuUi.setSettingsFeedback(savedOk, restartRequired);
+                    break;
+                }
+                case offroad::app::MainMenuAction::Back:
+                    appState = settingsReturnState;
+                    mainMenuUi.enterMenuState(settingsReturnState);
+                    break;
+                case offroad::app::MainMenuAction::Exit:
+                    exitRequestedFromMenu = true;
+                    break;
+                case offroad::app::MainMenuAction::None:
+                    break;
+            }
+        }
+        frameInputs.overlay = menuActive ? nullptr : &overlayDrawData;
+        frameInputs.record_imgui = (menuActive && mainMenuUi.hasPendingDrawData())
+            ? [](VkCommandBuffer c, void* ud) {
+                  static_cast<offroad::app::MainMenuUi*>(ud)->recordDrawData(c);
+              }
+            : nullptr;
+        frameInputs.record_imgui_user_data = &mainMenuUi;
         frameInputs.shadow_pass = &shadowPassData;
         frameInputs.track_mask = trackMask ? &*trackMask : nullptr;
         frameInputs.smoke = &smokeDrawData;
@@ -5822,6 +6135,9 @@ int main(int argc, char** argv) {
                 return 1;
         }
 
+        if (exitRequestedFromMenu) {
+            break;
+        }
         if (benchmarkRunner.has_value() && benchmarkRunner->isFinished()) {
             break;
         }
@@ -5863,6 +6179,8 @@ int main(int argc, char** argv) {
         std::cerr << "Warning: vkDeviceWaitIdle on shutdown failed (VkResult "
                   << static_cast<int>(shutdownIdleRes) << ").\n";
     }
+    window->setRawEventCallback(nullptr, nullptr);
+    mainMenuUi.shutdown();
 
     if (benchmarkRunner.has_value()) {
         benchmarkGpuProfiler.drainAll(*benchmarkRunner);

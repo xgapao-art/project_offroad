@@ -11,6 +11,7 @@ namespace offroad::app {
 struct RawToggleSnapshot {
     bool escape_key = false;
     bool pause_toggle = false;
+    bool controls_overlay_toggle = false;
     bool diagnostic_overlay_toggle = false;
     bool placement_mode_toggle = false;
     bool camera_mode_toggle = false;
@@ -26,7 +27,9 @@ struct RawToggleSnapshot {
 
 struct InputToggleActions {
     bool benchmark_abort = false;
+    bool escape_key = false;
     bool toggle_pause = false;
+    bool toggle_controls_overlay = false;
     bool toggle_diagnostic_overlay = false;
     bool toggle_placement_mode = false;
     bool toggle_camera_mode = false;

@@ -931,6 +931,21 @@ add_test(
     COMMAND render_context_targets_tests
 )
 
+add_executable(localization_tests
+    localization_test.cpp
+)
+
+target_link_libraries(localization_tests
+    PRIVATE
+        project_offroad_core
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Core.Localization"
+    COMMAND localization_tests
+)
+
 get_property(_all_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
 foreach(_test_name IN LISTS _all_tests)
     if(_test_name STREQUAL "Renderer.VulkanTrackMask")

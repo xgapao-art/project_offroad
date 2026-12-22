@@ -17,6 +17,7 @@ RawToggleSnapshot InputController::captureWindowToggles(offroad::platform::Windo
     RawToggleSnapshot raw{};
     raw.escape_key = window.consumeEscapeKeyRequested();
     raw.pause_toggle = window.consumePauseToggleRequested();
+    raw.controls_overlay_toggle = window.consumeControlsOverlayToggleRequested();
     raw.diagnostic_overlay_toggle = window.consumeDiagnosticOverlayToggleRequested();
     raw.placement_mode_toggle = window.consumePlacementModeToggleRequested();
     raw.camera_mode_toggle = window.consumeCameraModeToggleRequested();
@@ -81,7 +82,9 @@ InputToggleActions InputController::processToggles(
         return actions;
     }
 
+    actions.escape_key = raw.escape_key;
     actions.toggle_pause = raw.pause_toggle;
+    actions.toggle_controls_overlay = raw.controls_overlay_toggle;
     actions.toggle_diagnostic_overlay = raw.diagnostic_overlay_toggle;
     actions.toggle_placement_mode = raw.placement_mode_toggle;
     actions.toggle_camera_mode = raw.camera_mode_toggle;

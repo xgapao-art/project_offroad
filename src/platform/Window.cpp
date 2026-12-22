@@ -218,6 +218,7 @@ Window::Window(Window&& other) noexcept
     , minimized_(std::exchange(other.minimized_, false))
     , framebuffer_resized_(std::exchange(other.framebuffer_resized_, false))
     , pause_toggle_requested_(std::exchange(other.pause_toggle_requested_, false))
+    , controls_overlay_toggle_requested_(std::exchange(other.controls_overlay_toggle_requested_, false))
     , diagnostic_overlay_toggle_requested_(std::exchange(other.diagnostic_overlay_toggle_requested_, false))
     , placement_mode_toggle_requested_(std::exchange(other.placement_mode_toggle_requested_, false))
     , scene_reset_requested_(std::exchange(other.scene_reset_requested_, false))
@@ -252,6 +253,7 @@ Window& Window::operator=(Window&& other) noexcept {
         minimized_ = std::exchange(other.minimized_, false);
         framebuffer_resized_ = std::exchange(other.framebuffer_resized_, false);
         pause_toggle_requested_ = std::exchange(other.pause_toggle_requested_, false);
+        controls_overlay_toggle_requested_ = std::exchange(other.controls_overlay_toggle_requested_, false);
         diagnostic_overlay_toggle_requested_ = std::exchange(other.diagnostic_overlay_toggle_requested_, false);
         placement_mode_toggle_requested_ = std::exchange(other.placement_mode_toggle_requested_, false);
         scene_reset_requested_ = std::exchange(other.scene_reset_requested_, false);
@@ -317,6 +319,20 @@ void Window::setMouseZoomActive(bool active) noexcept {
 
 void Window::processEvent(const SDL_Event& event) {
     const SDL_WindowID windowId = window_ ? SDL_GetWindowID(window_) : 0;
+    if (raw_event_callback_ != nullptr) {
+        raw_event_callback_(event, raw_event_user_data_);
+    }
+    if (suppress_gameplay_input_ &&
+        (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP ||
+         event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+         event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_WHEEL)) {
+        if (event.type == SDL_EVENT_KEY_DOWN &&
+            event.key.key == SDLK_F4 && (event.key.mod & SDL_KMOD_ALT) != 0) {
+            should_close_ = true;
+        }
+        return;
+    }
+
     switch (event.type) {
         case SDL_EVENT_QUIT:
             should_close_ = true;
@@ -402,6 +418,9 @@ void Window::processEvent(const SDL_Event& event) {
                            event.key.scancode == SDL_SCANCODE_P) {
                     pause_toggle_requested_ = true;
                 } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_F1) {
+                    controls_overlay_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
                            event.key.scancode == SDL_SCANCODE_F3) {
                     diagnostic_overlay_toggle_requested_ = true;
                 } else if (!event.key.repeat &&
@@ -460,6 +479,22 @@ void Window::processEvent(const SDL_Event& event) {
             break;
         default:
             break;
+    }
+}
+
+void Window::setRawEventCallback(RawEventCallback callback, void* userData) noexcept {
+    raw_event_callback_ = callback;
+    raw_event_user_data_ = userData;
+}
+
+void Window::setSuppressGameplayInput(bool suppress) noexcept {
+    suppress_gameplay_input_ = suppress;
+    if (suppress) {
+        setMouseLookActive(false);
+        setMouseZoomActive(false);
+        mouse_delta_x_ = 0.0f;
+        mouse_delta_y_ = 0.0f;
+        mouse_zoom_delta_y_ = 0.0f;
     }
 }
 
@@ -524,6 +559,10 @@ bool Window::consumeFramebufferResized() noexcept {
 
 bool Window::consumePauseToggleRequested() noexcept {
     return std::exchange(pause_toggle_requested_, false);
+}
+
+bool Window::consumeControlsOverlayToggleRequested() noexcept {
+    return std::exchange(controls_overlay_toggle_requested_, false);
 }
 
 bool Window::consumeDiagnosticOverlayToggleRequested() noexcept {
@@ -642,6 +681,47 @@ WindowDiagnostics Window::diagnostics() const {
     }
 
     return info;
+}
+
+bool Window::applyDisplayConfig(
+    const offroad::core::DisplayConfig& config,
+    std::string& error
+) {
+    if (!window_) {
+        error = "Cannot apply display config: window is null.";
+        return false;
+    }
+
+    const int targetW = std::max(320, config.width);
+    const int targetH = std::max(240, config.height);
+
+    if (config.fullscreen) {
+        if (!SDL_SetWindowFullscreen(window_, true)) {
+            error = std::string("SDL_SetWindowFullscreen(true) failed: ") + SDL_GetError();
+            return false;
+        }
+        SDL_SyncWindow(window_);
+        mode_ = WindowMode::Fullscreen;
+    } else {
+        if (!SDL_SetWindowFullscreen(window_, false)) {
+            error = std::string("SDL_SetWindowFullscreen(false) failed: ") + SDL_GetError();
+            return false;
+        }
+        if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) != 0) {
+            SDL_RestoreWindow(window_);
+        }
+        SDL_SetWindowBordered(window_, !config.borderless);
+        SDL_SetWindowSize(window_, targetW, targetH);
+        SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        SDL_SyncWindow(window_);
+        mode_ = config.borderless ? WindowMode::Borderless : WindowMode::Windowed;
+    }
+
+    requested_width_ = targetW;
+    requested_height_ = targetH;
+    framebuffer_resized_ = true;
+    error.clear();
+    return true;
 }
 
 SDL_Window* Window::nativeHandle() const noexcept {

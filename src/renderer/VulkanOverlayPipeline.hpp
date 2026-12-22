@@ -60,6 +60,19 @@ std::size_t buildOverlayTextVertices(
     std::span<OverlayVertex> outVertices
 ) noexcept;
 
+// Appends 2D triangle-list vertices for `text` (with UTF-8 Czech diacritics
+// decoded onto the 5x7 font) at `inOutWriteIndex` without clearing existing vertices.
+void appendOverlayTextVertices(
+    std::string_view text,
+    const OverlayTextStyle& style,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
+) noexcept;
+
+// Returns the maximum rendered column count across all lines of UTF-8 `text`.
+[[nodiscard]]
+std::size_t measureOverlayTextColumns(std::string_view text) noexcept;
+
 /// Formats Jolt transmission gear index into `outBuf` (<0 -> "R"/"LR", 0 -> "N", >0 -> "D1".."D5"/"L1").
 [[nodiscard]]
 std::string_view formatTransmissionGearLabel(

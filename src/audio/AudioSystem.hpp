@@ -55,6 +55,7 @@ struct AudioSystemConfig {
     DieselEngineConfig engine_config{};
     std::uint32_t preferred_sample_rate = 48000;
     bool force_init_failure = false;
+    bool start_muted = false;
 };
 
 /// RAII miniaudio playback backend owning the audio device, lock-free SPSC

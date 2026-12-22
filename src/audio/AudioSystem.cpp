@@ -194,6 +194,17 @@ std::optional<AudioSystem> AudioSystem::create(
         );
     }
 
+    if (config.start_muted) {
+        AudioTelemetry muted{};
+        muted.valid = false;
+        muted.engine_running = false;
+        muted.paused = true;
+        muted.master_gain = 0.0f;
+        impl->callback_telemetry = muted;
+        impl->sampled_engine.setTelemetry(muted);
+        impl->synth.setTelemetry(muted);
+    }
+
     const ma_result startRes = ma_device_start(&impl->device);
     if (startRes != MA_SUCCESS) {
         error = std::string("ma_device_start failed: ") + ma_result_description(startRes);

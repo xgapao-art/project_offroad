@@ -42,6 +42,7 @@ struct AudioConfig {
 
 struct AppConfig {
     int schema_version = 1;
+    std::string language = "en";
 
     GraphicsConfig graphics;
     DisplayConfig display;

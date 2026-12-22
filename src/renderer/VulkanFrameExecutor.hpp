@@ -243,6 +243,14 @@ struct FrameExecutorOps {
         const VkImageBlit*,
         VkFilter
     );
+    using CmdClearColorImageFn = void (*)(
+        VkCommandBuffer,
+        VkImage,
+        VkImageLayout,
+        const VkClearColorValue*,
+        std::uint32_t,
+        const VkImageSubresourceRange*
+    );
     using CmdCopyBufferToImageFn = void (*)(
         VkCommandBuffer,
         VkBuffer,
@@ -328,6 +336,7 @@ struct FrameExecutorOps {
     CmdPipelineBarrierFn cmd_pipeline_barrier = vkCmdPipelineBarrier;
     CmdCopyImageFn cmd_copy_image = vkCmdCopyImage;
     CmdBlitImageFn cmd_blit_image = vkCmdBlitImage;
+    CmdClearColorImageFn cmd_clear_color_image = vkCmdClearColorImage;
     CmdCopyBufferToImageFn cmd_copy_buffer_to_image = vkCmdCopyBufferToImage;
     CmdBeginRenderingFn cmd_begin_rendering = vkCmdBeginRendering;
     CmdEndRenderingFn cmd_end_rendering = vkCmdEndRendering;
@@ -372,6 +381,11 @@ struct FrameRenderInputs {
     VulkanTrackMask* track_profile_mask = nullptr;
     const GpuTimestampPassConfig* gpu_timestamps = nullptr;
     bool skip_frame_fence_wait = false;
+    VkImage scene_color_image = VK_NULL_HANDLE;
+    VkImageView scene_color_view = VK_NULL_HANDLE;
+    VkExtent2D scene_color_extent{};
+    void (*record_imgui)(VkCommandBuffer cmd, void* userData) = nullptr;
+    void* record_imgui_user_data = nullptr;
 };
 
 //

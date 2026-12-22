@@ -57,6 +57,10 @@ public:
     void waitEventsTimeout(int timeoutMs);
     void pollEvents();
 
+    using RawEventCallback = void (*)(const SDL_Event& event, void* userData);
+    void setRawEventCallback(RawEventCallback callback, void* userData) noexcept;
+    void setSuppressGameplayInput(bool suppress) noexcept;
+
     [[nodiscard]]
     bool shouldClose() const noexcept;
 
@@ -68,6 +72,9 @@ public:
 
     [[nodiscard]]
     bool consumePauseToggleRequested() noexcept;
+
+    [[nodiscard]]
+    bool consumeControlsOverlayToggleRequested() noexcept;
 
     [[nodiscard]]
     bool consumeDiagnosticOverlayToggleRequested() noexcept;
@@ -131,6 +138,12 @@ public:
     WindowDiagnostics diagnostics() const;
 
     [[nodiscard]]
+    bool applyDisplayConfig(
+        const offroad::core::DisplayConfig& config,
+        std::string& error
+    );
+
+    [[nodiscard]]
     SDL_Window* nativeHandle() const noexcept;
 
 private:
@@ -155,6 +168,7 @@ private:
     bool minimized_ = false;
     bool framebuffer_resized_ = false;
     bool pause_toggle_requested_ = false;
+    bool controls_overlay_toggle_requested_ = false;
     bool diagnostic_overlay_toggle_requested_ = false;
     bool placement_mode_toggle_requested_ = false;
     bool scene_reset_requested_ = false;
@@ -173,6 +187,9 @@ private:
     float mouse_delta_x_ = 0.0f;
     float mouse_delta_y_ = 0.0f;
     float mouse_zoom_delta_y_ = 0.0f;
+    bool suppress_gameplay_input_ = false;
+    RawEventCallback raw_event_callback_ = nullptr;
+    void* raw_event_user_data_ = nullptr;
     std::string last_error_;
     std::string video_driver_;
     WindowMode mode_ = WindowMode::Windowed;

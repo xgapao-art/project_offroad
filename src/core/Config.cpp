@@ -158,6 +158,7 @@ bool isValidGpuUuid(std::string_view uuid) noexcept {
 json toJson(const AppConfig& config) {
     return {
         {"schema_version", config.schema_version},
+        {"language", config.language},
         {"graphics", {
             {"gpu_selection", toString(config.graphics.gpu_selection)},
             {"preferred_gpu_uuid", config.graphics.preferred_gpu_uuid},
@@ -391,6 +392,13 @@ void parseConfig(
         readValue(graphics, "vsync", config.graphics.vsync, warnings);
         readValue(graphics, "validation_layers",
                   config.graphics.validation_layers, warnings);
+    }
+
+    if (root.contains("language")) {
+        std::string lang;
+        if (readValue(&root, "language", lang, warnings) && !lang.empty()) {
+            config.language = std::move(lang);
+        }
     }
 
     if (display) {

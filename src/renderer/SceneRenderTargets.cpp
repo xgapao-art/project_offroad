@@ -35,6 +35,7 @@ SceneRenderTargets::~SceneRenderTargets() noexcept {
 SceneRenderTargets::SceneRenderTargets(SceneRenderTargets&& other) noexcept
     : depth_image_(std::move(other.depth_image_))
     , shadow_map_(std::move(other.shadow_map_))
+    , scene_color_(std::exchange(other.scene_color_, SceneColorTarget{}))
     , ssr_(std::exchange(other.ssr_, SsrTargets{}))
     , env_cubemap_(std::exchange(other.env_cubemap_, EnvCubemapTargets{})) {}
 
@@ -43,6 +44,7 @@ SceneRenderTargets& SceneRenderTargets::operator=(SceneRenderTargets&& other) no
         destroy();
         depth_image_ = std::move(other.depth_image_);
         shadow_map_ = std::move(other.shadow_map_);
+        scene_color_ = std::exchange(other.scene_color_, SceneColorTarget{});
         ssr_ = std::exchange(other.ssr_, SsrTargets{});
         env_cubemap_ = std::exchange(other.env_cubemap_, EnvCubemapTargets{});
     }
@@ -68,11 +70,11 @@ bool SceneRenderTargets::isValidTargetExtent(VkExtent2D extent) noexcept {
 
 bool SceneRenderTargets::createDepthImage(
     const VulkanDevice& device,
-    const VulkanSwapchain& swapchain,
+    VkExtent2D extent,
     std::string& error
 ) {
     depth_image_.reset();
-    auto created = VulkanDepthImage::create(device, swapchain, error);
+    auto created = VulkanDepthImage::create(device.physicalDevice(), device.handle(), extent, error);
     if (!created) {
         return false;
     }
@@ -80,8 +82,99 @@ bool SceneRenderTargets::createDepthImage(
     return true;
 }
 
+bool SceneRenderTargets::createDepthImage(
+    const VulkanDevice& device,
+    const VulkanSwapchain& swapchain,
+    std::string& error
+) {
+    return createDepthImage(device, swapchain.extent(), error);
+}
+
 void SceneRenderTargets::destroyDepthImage() noexcept {
     depth_image_.reset();
+}
+
+bool SceneRenderTargets::recreateSceneColorTarget(
+    const VulkanDevice& device,
+    VkExtent2D extent,
+    VkFormat format,
+    std::string& error
+) {
+    destroySceneColorTarget();
+
+    if (device.handle() == VK_NULL_HANDLE || !isValidTargetExtent(extent) || format == VK_FORMAT_UNDEFINED) {
+        error = "Invalid device, extent, or format for offscreen scene color target.";
+        return false;
+    }
+
+    scene_color_.device = device.handle();
+    scene_color_.extent = extent;
+    scene_color_.format = format;
+
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(device.physicalDevice(), &memProps);
+
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = format;
+    ii.extent = {extent.width, extent.height, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(scene_color_.device, &ii, nullptr, &scene_color_.image) != VK_SUCCESS) {
+        destroySceneColorTarget();
+        error = "failed to create offscreen scene color image.";
+        return false;
+    }
+
+    VkMemoryRequirements mr{};
+    vkGetImageMemoryRequirements(scene_color_.device, scene_color_.image, &mr);
+    const auto memIdx = findDeviceMemoryType(memProps, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!memIdx) {
+        destroySceneColorTarget();
+        error = "failed to find device memory type for offscreen scene color image.";
+        return false;
+    }
+
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = *memIdx;
+    if (vkAllocateMemory(scene_color_.device, &ai, nullptr, &scene_color_.memory) != VK_SUCCESS ||
+        vkBindImageMemory(scene_color_.device, scene_color_.image, scene_color_.memory, 0) != VK_SUCCESS) {
+        destroySceneColorTarget();
+        error = "failed to allocate/bind offscreen scene color memory.";
+        return false;
+    }
+
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = scene_color_.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(scene_color_.device, &vi, nullptr, &scene_color_.view) != VK_SUCCESS) {
+        destroySceneColorTarget();
+        error = "failed to create offscreen scene color image view.";
+        return false;
+    }
+
+    error.clear();
+    return true;
+}
+
+void SceneRenderTargets::destroySceneColorTarget() noexcept {
+    if (scene_color_.device != VK_NULL_HANDLE) {
+        if (scene_color_.view != VK_NULL_HANDLE) vkDestroyImageView(scene_color_.device, scene_color_.view, nullptr);
+        if (scene_color_.image != VK_NULL_HANDLE) vkDestroyImage(scene_color_.device, scene_color_.image, nullptr);
+        if (scene_color_.memory != VK_NULL_HANDLE) vkFreeMemory(scene_color_.device, scene_color_.memory, nullptr);
+    }
+    scene_color_ = SceneColorTarget{};
 }
 
 bool SceneRenderTargets::createShadowMap(
@@ -506,12 +599,14 @@ void SceneRenderTargets::destroyEnvCubemapTargets() noexcept {
 
 void SceneRenderTargets::destroySwapchainDependent() noexcept {
     destroySsrTargets();
+    destroySceneColorTarget();
     destroyDepthImage();
 }
 
 void SceneRenderTargets::destroy() noexcept {
     destroyEnvCubemapTargets();
     destroySsrTargets();
+    destroySceneColorTarget();
     destroyShadowMap();
     destroyDepthImage();
 }

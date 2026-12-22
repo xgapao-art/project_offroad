@@ -94,8 +94,14 @@ public:
         std::span<const VkDescriptorSet> sceneDescriptorSets,
         std::span<const VkDescriptorSet> envCubemapDescriptorSets,
         SwapchainRecreateResult& result,
-        std::string& error
+        std::string& error,
+        VkExtent2D renderExtentOverride = {0, 0}
     );
+
+    [[nodiscard]]
+    bool vsync() const noexcept { return vsync_; }
+
+    void setVsync(bool vsync) noexcept { vsync_ = vsync; }
 
     [[nodiscard]]
     bool isValid() const noexcept;

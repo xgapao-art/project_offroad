@@ -164,6 +164,38 @@ target_include_directories(miniaudio_headers
         "${miniaudio_SOURCE_DIR}"
 )
 
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG        v1.91.9b
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(imgui)
+
+add_library(project_offroad_imgui STATIC
+    "${imgui_SOURCE_DIR}/imgui.cpp"
+    "${imgui_SOURCE_DIR}/imgui_draw.cpp"
+    "${imgui_SOURCE_DIR}/imgui_tables.cpp"
+    "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp"
+)
+target_include_directories(project_offroad_imgui
+    SYSTEM PUBLIC
+        "${imgui_SOURCE_DIR}"
+        "${imgui_SOURCE_DIR}/backends"
+)
+target_link_libraries(project_offroad_imgui
+    PUBLIC
+        SDL3::SDL3
+        Vulkan::Vulkan
+)
+target_compile_options(project_offroad_imgui
+    PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-w>
+        $<$<CXX_COMPILER_ID:MSVC>:/w>
+)
+
 add_library(project_offroad_warnings INTERFACE)
 target_compile_options(project_offroad_warnings
     INTERFACE
@@ -181,6 +213,8 @@ add_library(project_offroad_core STATIC
     src/core/CliOptions.hpp
     src/core/Config.cpp
     src/core/Config.hpp
+    src/core/Localization.cpp
+    src/core/Localization.hpp
 )
 
 target_include_directories(project_offroad_core
@@ -472,6 +506,8 @@ add_library(project_offroad_app STATIC
     src/app/HudController.hpp
     src/app/InputController.cpp
     src/app/InputController.hpp
+    src/app/MainMenuUi.cpp
+    src/app/MainMenuUi.hpp
     src/app/StartupDiagnostics.cpp
     src/app/StartupDiagnostics.hpp
 )
@@ -483,17 +519,27 @@ target_include_directories(project_offroad_app
 
 target_link_libraries(project_offroad_app
     PUBLIC
+        project_offroad_core
         project_offroad_platform
         project_offroad_renderer
     PRIVATE
         nlohmann_json::nlohmann_json
+        project_offroad_imgui
         SDL3::SDL3
+        Vulkan::Vulkan
         project_offroad_warnings
 )
 
 add_executable(project_offroad
     src/main.cpp
 )
+
+if(WIN32)
+    target_sources(project_offroad
+        PRIVATE
+            res/project_offroad.rc
+    )
+endif()
 
 target_compile_definitions(project_offroad
     PRIVATE
@@ -620,6 +666,9 @@ add_dependencies(project_offroad project_offroad_shaders)
 
 set(PROJECT_OFFROAD_STAGED_ASSETS
     "${CMAKE_CURRENT_SOURCE_DIR}/config/default_settings.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/lang/en.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/lang/cs.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/menu_font.ttf"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/tree_conifer_lowpoly.glb"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/defender90_prototype01.glb"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/vehicles/kirovets_k700.glb"
@@ -637,6 +686,19 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/config/default_settings.json"
         "$<TARGET_FILE_DIR:project_offroad>/config/default_settings.json"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:project_offroad>/config/lang"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/config/lang/en.json"
+        "$<TARGET_FILE_DIR:project_offroad>/config/lang/en.json"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/config/lang/cs.json"
+        "$<TARGET_FILE_DIR:project_offroad>/config/lang/cs.json"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:project_offroad>/assets/fonts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/menu_font.ttf"
+        "$<TARGET_FILE_DIR:project_offroad>/assets/fonts/menu_font.ttf"
     COMMAND ${CMAKE_COMMAND} -E make_directory
         "$<TARGET_FILE_DIR:project_offroad>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -53,6 +54,8 @@ struct HudNormalUpdateInput {
     offroad::world::LagoonIceDiagnostics ice_diag{};
     offroad::world::PrecipitationDiagnostics precip_diag{};
     offroad::world::SnowDiagnostics snow_diag{};
+    std::string_view controls_hint{};
+    std::string_view controls_text{};
 };
 
 struct HudBenchmarkUpdateInput {
@@ -77,6 +80,10 @@ public:
     void setShowDiagnostics(bool show) noexcept { show_diagnostics_ = show; }
     void toggleDiagnostics() noexcept { show_diagnostics_ = !show_diagnostics_; }
     void resetDiagnosticsToDefault() noexcept { show_diagnostics_ = default_show_diagnostics_; }
+
+    [[nodiscard]] bool showControls() const noexcept { return show_controls_; }
+    void setShowControls(bool show) noexcept { show_controls_ = show; }
+    void toggleControls() noexcept { show_controls_ = !show_controls_; }
 
     /// Evaluates change-detection and rebuilds normal HUD vertices only when state changed or `forceRebuild` is true.
     /// Returns true if vertices were rebuilt (incrementing `revision()`).
@@ -107,6 +114,10 @@ private:
 
     bool default_show_diagnostics_ = true;
     bool show_diagnostics_ = true;
+    bool show_controls_ = false;
+    bool last_controls_ = false;
+    std::string last_controls_hint_{};
+    std::string last_controls_text_{};
 
     std::uint32_t last_fps_ = std::numeric_limits<std::uint32_t>::max();
     bool last_has_sample_ = false;

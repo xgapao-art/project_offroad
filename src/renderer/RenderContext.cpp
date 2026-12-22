@@ -4,6 +4,7 @@
 #include "renderer/VulkanDevicePlan.hpp"
 #include "renderer/VulkanQueueSelector.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace offroad::renderer {
@@ -275,7 +276,8 @@ bool RenderContext::recreateSwapchain(
     std::span<const VkDescriptorSet> sceneDescriptorSets,
     std::span<const VkDescriptorSet> envCubemapDescriptorSets,
     SwapchainRecreateResult& result,
-    std::string& error
+    std::string& error,
+    VkExtent2D renderExtentOverride
 ) {
     result = SwapchainRecreateResult{};
 
@@ -346,14 +348,37 @@ bool RenderContext::recreateSwapchain(
         return false;
     }
 
-    if (!sceneTargets.createDepthImage(*device_, *swapchain_, error)) {
+    const VkExtent2D swapExtent = swapchain_->extent();
+    const bool useOffscreenScene =
+        renderExtentOverride.width > 0u && renderExtentOverride.height > 0u &&
+        (renderExtentOverride.width < swapExtent.width || renderExtentOverride.height < swapExtent.height);
+    const VkExtent2D sceneExtent = useOffscreenScene
+        ? VkExtent2D{
+              std::min(renderExtentOverride.width, swapExtent.width),
+              std::min(renderExtentOverride.height, swapExtent.height)
+          }
+        : swapExtent;
+
+    if (!sceneTargets.createDepthImage(*device_, sceneExtent, error)) {
         return false;
+    }
+
+    if (useOffscreenScene) {
+        if (!sceneTargets.recreateSceneColorTarget(
+                *device_,
+                sceneExtent,
+                swapchain_->imageFormat(),
+                error)) {
+            return false;
+        }
+    } else {
+        sceneTargets.destroySceneColorTarget();
     }
 
     if (!sceneTargets.recreateSsrTargets(
             *device_,
             *command_pool_,
-            swapchain_->extent(),
+            sceneExtent,
             swapchain_->imageFormat(),
             sceneTargets.depthImage()->format(),
             sceneDescriptorSets,

@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "language": "en",
 
   "graphics": {
     "gpu_selection": "automatic",

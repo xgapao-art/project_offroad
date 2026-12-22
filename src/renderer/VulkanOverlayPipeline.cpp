@@ -213,6 +213,94 @@ void emitArcRing(
     }
 }
 
+enum class DiacriticMark : std::uint8_t {
+    None = 0,
+    Acute,
+    Caron,
+    Ring
+};
+
+struct DecodedGlyph {
+    char base = '?';
+    DiacriticMark mark = DiacriticMark::None;
+};
+
+DecodedGlyph decodeUtf8Glyph(std::string_view text, std::size_t& idx) noexcept {
+    const unsigned char b0 = static_cast<unsigned char>(text[idx++]);
+    if (b0 < 0x80u) {
+        return DecodedGlyph{static_cast<char>(b0), DiacriticMark::None};
+    }
+    if ((b0 & 0xE0u) == 0xC0u && idx < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[idx]);
+        if ((b1 & 0xC0u) == 0x80u) {
+            ++idx;
+            const std::uint32_t cp =
+                ((static_cast<std::uint32_t>(b0 & 0x1Fu)) << 6u) |
+                static_cast<std::uint32_t>(b1 & 0x3Fu);
+            switch (cp) {
+                case 0x00C1: return {'A', DiacriticMark::Acute}; // Á
+                case 0x00E1: return {'a', DiacriticMark::Acute}; // á
+                case 0x00C9: return {'E', DiacriticMark::Acute}; // É
+                case 0x00E9: return {'e', DiacriticMark::Acute}; // é
+                case 0x00CD: return {'I', DiacriticMark::Acute}; // Í
+                case 0x00ED: return {'i', DiacriticMark::Acute}; // í
+                case 0x00D3: return {'O', DiacriticMark::Acute}; // Ó
+                case 0x00F3: return {'o', DiacriticMark::Acute}; // ó
+                case 0x00DA: return {'U', DiacriticMark::Acute}; // Ú
+                case 0x00FA: return {'u', DiacriticMark::Acute}; // ú
+                case 0x00DD: return {'Y', DiacriticMark::Acute}; // Ý
+                case 0x00FD: return {'y', DiacriticMark::Acute}; // ý
+                case 0x010C: return {'C', DiacriticMark::Caron}; // Č
+                case 0x010D: return {'c', DiacriticMark::Caron}; // č
+                case 0x010E: return {'D', DiacriticMark::Caron}; // Ď
+                case 0x010F: return {'d', DiacriticMark::Caron}; // ď
+                case 0x011A: return {'E', DiacriticMark::Caron}; // Ě
+                case 0x011B: return {'e', DiacriticMark::Caron}; // ě
+                case 0x0147: return {'N', DiacriticMark::Caron}; // Ň
+                case 0x0148: return {'n', DiacriticMark::Caron}; // ň
+                case 0x0158: return {'R', DiacriticMark::Caron}; // Ř
+                case 0x0159: return {'r', DiacriticMark::Caron}; // ř
+                case 0x0160: return {'S', DiacriticMark::Caron}; // Š
+                case 0x0161: return {'s', DiacriticMark::Caron}; // š
+                case 0x0164: return {'T', DiacriticMark::Caron}; // Ť
+                case 0x0165: return {'t', DiacriticMark::Caron}; // ť
+                case 0x016E: return {'U', DiacriticMark::Ring};  // Ů
+                case 0x016F: return {'u', DiacriticMark::Ring};  // ů
+                case 0x017D: return {'Z', DiacriticMark::Caron}; // Ž
+                case 0x017E: return {'z', DiacriticMark::Caron}; // ž
+                default: return {'?', DiacriticMark::None};
+            }
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+        idx = std::min(idx + 2u, text.size());
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+        idx = std::min(idx + 3u, text.size());
+    }
+    return DecodedGlyph{'?', DiacriticMark::None};
+}
+
+void emitDiacriticMark(
+    DiacriticMark mark,
+    float cursorX,
+    float cursorY,
+    float scale,
+    const std::array<float, 4>& color,
+    std::span<OverlayVertex> outVertices,
+    std::size_t& writeIndex
+) noexcept {
+    if (mark == DiacriticMark::Acute) {
+        emitQuad(cursorX + 3.0f * scale, cursorY - 2.0f * scale, cursorX + 4.0f * scale, cursorY - 1.0f * scale, color, outVertices, writeIndex);
+        emitQuad(cursorX + 2.0f * scale, cursorY - 1.0f * scale, cursorX + 3.0f * scale, cursorY, color, outVertices, writeIndex);
+    } else if (mark == DiacriticMark::Caron) {
+        emitQuad(cursorX + 1.0f * scale, cursorY - 2.0f * scale, cursorX + 2.0f * scale, cursorY - 1.0f * scale, color, outVertices, writeIndex);
+        emitQuad(cursorX + 3.0f * scale, cursorY - 2.0f * scale, cursorX + 4.0f * scale, cursorY - 1.0f * scale, color, outVertices, writeIndex);
+        emitQuad(cursorX + 2.0f * scale, cursorY - 1.0f * scale, cursorX + 3.0f * scale, cursorY, color, outVertices, writeIndex);
+    } else if (mark == DiacriticMark::Ring) {
+        emitQuad(cursorX + 1.5f * scale, cursorY - 2.0f * scale, cursorX + 3.5f * scale, cursorY - 1.0f * scale, color, outVertices, writeIndex);
+        emitQuad(cursorX + 1.5f * scale, cursorY - 0.5f * scale, cursorX + 3.5f * scale, cursorY, color, outVertices, writeIndex);
+    }
+}
+
 void emitTextPass(
     std::string_view text,
     float originX,
@@ -227,21 +315,27 @@ void emitTextPass(
     float cursorX = originX;
     float cursorY = originY;
 
-    for (const char rawCh : text) {
-        if (rawCh == '\n') {
+    std::size_t idx = 0;
+    while (idx < text.size()) {
+        const DecodedGlyph glyph = decodeUtf8Glyph(text, idx);
+        if (glyph.base == '\n') {
             cursorX = originX;
             cursorY += lineAdvanceY;
             continue;
         }
-        if (rawCh == '\r') {
+        if (glyph.base == '\r') {
             continue;
         }
 
-        const unsigned char uch = static_cast<unsigned char>(rawCh);
+        const unsigned char uch = static_cast<unsigned char>(glyph.base);
         const std::size_t glyphIndex = (uch >= 32 && uch <= 126)
             ? static_cast<std::size_t>(uch - 32)
             : static_cast<std::size_t>('?' - 32);
         const auto& rows = kFont5x7[glyphIndex];
+
+        if (glyph.mark != DiacriticMark::None) {
+            emitDiacriticMark(glyph.mark, cursorX, cursorY, scale, color, outVertices, writeIndex);
+        }
 
         for (std::size_t row = 0; row < rows.size(); ++row) {
             const std::uint8_t bits = rows[row];
@@ -410,26 +504,44 @@ void emitDrivetrainSchematicHud(
 
 } // namespace
 
-std::size_t buildOverlayTextVertices(
+std::size_t measureOverlayTextColumns(std::string_view text) noexcept {
+    std::size_t maxCols = 0;
+    std::size_t curCols = 0;
+    std::size_t idx = 0;
+    while (idx < text.size()) {
+        const DecodedGlyph glyph = decodeUtf8Glyph(text, idx);
+        if (glyph.base == '\n') {
+            maxCols = std::max(maxCols, curCols);
+            curCols = 0;
+        } else if (glyph.base != '\r') {
+            ++curCols;
+        }
+    }
+    return std::max(maxCols, curCols);
+}
+
+void appendOverlayTextVertices(
     std::string_view text,
     const OverlayTextStyle& style,
-    std::span<OverlayVertex> outVertices
+    std::span<OverlayVertex> outVertices,
+    std::size_t& inOutWriteIndex
 ) noexcept {
-    if (text.empty() || outVertices.size() < 6 || style.pixel_scale <= 0.0f) {
-        return 0;
+    if (text.empty() || inOutWriteIndex + 6 > outVertices.size() || style.pixel_scale <= 0.0f) {
+        return;
     }
 
-    std::size_t writeIndex = 0;
     if (style.backdrop_color[3] > 0.0f) {
         std::size_t maxCols = 0;
         std::size_t curCols = 0;
         std::size_t lineCount = 1;
-        for (char ch : text) {
-            if (ch == '\n') {
+        std::size_t idx = 0;
+        while (idx < text.size()) {
+            const DecodedGlyph glyph = decodeUtf8Glyph(text, idx);
+            if (glyph.base == '\n') {
                 maxCols = std::max(maxCols, curCols);
                 curCols = 0;
                 ++lineCount;
-            } else if (ch != '\r') {
+            } else if (glyph.base != '\r') {
                 ++curCols;
             }
         }
@@ -445,7 +557,7 @@ std::size_t buildOverlayTextVertices(
                 style.origin_y + boxH + pad,
                 style.backdrop_color,
                 outVertices,
-                writeIndex
+                inOutWriteIndex
             );
         }
     }
@@ -457,7 +569,7 @@ std::size_t buildOverlayTextVertices(
             style.pixel_scale,
             style.shadow_color,
             outVertices,
-            writeIndex
+            inOutWriteIndex
         );
     }
     emitTextPass(
@@ -467,8 +579,17 @@ std::size_t buildOverlayTextVertices(
         style.pixel_scale,
         style.text_color,
         outVertices,
-        writeIndex
+        inOutWriteIndex
     );
+}
+
+std::size_t buildOverlayTextVertices(
+    std::string_view text,
+    const OverlayTextStyle& style,
+    std::span<OverlayVertex> outVertices
+) noexcept {
+    std::size_t writeIndex = 0;
+    appendOverlayTextVertices(text, style, outVertices, writeIndex);
     return writeIndex;
 }
 

@@ -78,11 +78,17 @@ bool HudController::updateNormal(const HudNormalUpdateInput& input, bool forceRe
         input.viewport_width != last_viewport_w_ ||
         input.viewport_height != last_viewport_h_;
 
+    const bool controlsChanged =
+        (show_controls_ != last_controls_) ||
+        (show_controls_ && input.controls_text != last_controls_text_) ||
+        (!show_diagnostics_ && !show_controls_ && input.controls_hint != last_controls_hint_);
+
     if (forceRebuild ||
         input.has_fps_sample != last_has_sample_ ||
         (input.has_fps_sample && input.fps_value != last_fps_) ||
         input.is_paused != last_paused_ ||
         show_diagnostics_ != last_diag_ ||
+        controlsChanged ||
         input.placement_mode_active != last_placement_ ||
         input.camera_mode != last_cam_mode_ ||
         input.placement_moved ||
@@ -418,6 +424,23 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
         }
     }
 
+    if (!show_diagnostics_ && !show_controls_ && !input.controls_hint.empty() &&
+        textLen + 1 < text_buf_.size()) {
+        const int hintWritten = std::snprintf(
+            text_buf_.data() + textLen,
+            text_buf_.size() - textLen,
+            "\n%.*s",
+            static_cast<int>(input.controls_hint.size()),
+            input.controls_hint.data()
+        );
+        if (hintWritten > 0) {
+            textLen = std::min(
+                textLen + static_cast<std::size_t>(hintWritten),
+                text_buf_.size() - 1
+            );
+        }
+    }
+
     last_text_len_ = textLen;
     offroad::renderer::OverlayTextStyle overlayStyle{};
     if (show_diagnostics_) {
@@ -427,11 +450,56 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
         overlayStyle.backdrop_color = {0.04f, 0.05f, 0.07f, 0.76f};
         overlayStyle.backdrop_padding_px = 14.0f;
     }
+    const std::string_view topText(text_buf_.data(), textLen);
     vertex_count_ = offroad::renderer::buildOverlayTextVertices(
-        std::string_view(text_buf_.data(), textLen),
+        topText,
         overlayStyle,
         vertices_
     );
+
+    if (show_controls_ && !input.controls_text.empty()) {
+        std::size_t topLines = 1;
+        for (char ch : topText) {
+            if (ch == '\n') {
+                ++topLines;
+            }
+        }
+        const float topBoxH = (static_cast<float>(topLines - 1) * 10.0f + 7.0f) * overlayStyle.pixel_scale;
+        const float topPad = (overlayStyle.backdrop_color[3] > 0.0f)
+            ? std::max(0.0f, overlayStyle.backdrop_padding_px)
+            : 0.0f;
+        const float topBottomY = overlayStyle.origin_y + topBoxH + topPad;
+
+        offroad::renderer::OverlayTextStyle controlsStyle{};
+        const float defaultScale = std::clamp(static_cast<float>(input.viewport_height) / 480.0f, 1.8f, 3.0f);
+        controlsStyle.shadow_offset_px = 1.5f;
+        controlsStyle.text_color = {0.96f, 0.98f, 1.00f, 1.0f};
+        controlsStyle.shadow_color = {0.0f, 0.0f, 0.0f, 0.80f};
+        controlsStyle.backdrop_color = {0.04f, 0.05f, 0.07f, 0.78f};
+        controlsStyle.backdrop_padding_px = 12.0f;
+        controlsStyle.origin_x = overlayStyle.origin_x;
+        controlsStyle.origin_y = topBottomY + 14.0f + controlsStyle.backdrop_padding_px;
+
+        std::size_t controlsLines = 1;
+        for (char ch : input.controls_text) {
+            if (ch == '\n') {
+                ++controlsLines;
+            }
+        }
+        const float availH = std::max(
+            60.0f,
+            static_cast<float>(input.viewport_height) - controlsStyle.origin_y - 14.0f - controlsStyle.backdrop_padding_px
+        );
+        const float lineFactor = static_cast<float>(controlsLines - 1) * 10.0f + 7.0f;
+        controlsStyle.pixel_scale = std::clamp(std::min(defaultScale, availH / lineFactor), 1.0f, 3.0f);
+
+        offroad::renderer::appendOverlayTextVertices(
+            input.controls_text,
+            controlsStyle,
+            vertices_,
+            vertex_count_
+        );
+    }
 
     int hudGear = 0;
     float hudSpeedMps = 0.0f;
@@ -525,6 +593,13 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
     last_fps_ = input.fps_value;
     last_paused_ = input.is_paused;
     last_diag_ = show_diagnostics_;
+    last_controls_ = show_controls_;
+    last_controls_hint_.assign(input.controls_hint);
+    if (show_controls_) {
+        last_controls_text_.assign(input.controls_text);
+    } else {
+        last_controls_text_.clear();
+    }
     last_placement_ = input.placement_mode_active;
     last_cam_mode_ = input.camera_mode;
     ++revision_;
