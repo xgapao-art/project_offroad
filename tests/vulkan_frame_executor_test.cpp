@@ -54,6 +54,7 @@ struct FrameMockTracker {
     int submit_calls = 0;
     int present_calls = 0;
     int acquire_calls = 0;
+    int copy_buffer_to_image_calls = 0;
 
     std::uint32_t last_drawn_index_count = 0;
     bool last_rendering_had_depth = false;
@@ -253,6 +254,16 @@ void mockCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {
 void mockCmdSetViewport(VkCommandBuffer, std::uint32_t, std::uint32_t, const VkViewport*) {
     ++FrameMockTracker::active()->set_viewport_calls;
 }
+void mockCmdCopyBufferToImage(
+    VkCommandBuffer,
+    VkBuffer,
+    VkImage,
+    VkImageLayout,
+    std::uint32_t,
+    const VkBufferImageCopy*
+) {
+    ++FrameMockTracker::active()->copy_buffer_to_image_calls;
+}
 void mockCmdSetScissor(VkCommandBuffer, std::uint32_t, std::uint32_t, const VkRect2D*) {
     ++FrameMockTracker::active()->set_scissor_calls;
 }
@@ -353,6 +364,7 @@ TestRig makeRig(std::uint32_t framesInFlight = 2, std::size_t imageCount = 3) {
     execOps.cmd_draw_indexed = mockCmdDrawIndexed;
     execOps.cmd_draw = mockCmdDraw;
     execOps.cmd_bind_descriptor_sets = mockCmdBindDescriptorSets;
+    execOps.cmd_copy_buffer_to_image = mockCmdCopyBufferToImage;
     rig.executor = VulkanFrameExecutor::create(
         fakeDevice(1), fakeQueue(2), fakeQueue(3), error, execOps
     );
@@ -743,6 +755,112 @@ void testDepthAttachmentAndStaticMeshDrawBatch() {
     CHECK(tracker.bind_pipeline_calls == bindsBefore + 2);
 }
 
+void testStagingImageUploadWarBarrier() {
+    FrameMockTracker tracker{};
+    tracker.acquire_image_sequence = {0};
+    FrameMockTracker::active() = &tracker;
+
+    TestRig rig = makeRig(2, 3);
+    std::string error;
+
+    BufferOps bufOps{};
+    bufOps.get_physical_device_memory_properties = [](VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* props) {
+        *props = VkPhysicalDeviceMemoryProperties{};
+        props->memoryTypeCount = 1;
+        props->memoryTypes[0].propertyFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    };
+    bufOps.create_buffer = [](VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
+        *out = reinterpret_cast<VkBuffer>(0x9A01);
+        return VK_SUCCESS;
+    };
+    bufOps.destroy_buffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks*) {};
+    bufOps.get_buffer_memory_requirements = [](VkDevice, VkBuffer, VkMemoryRequirements* req) {
+        *req = VkMemoryRequirements{32768, 16, 1};
+    };
+    bufOps.allocate_memory = [](VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+        *out = reinterpret_cast<VkDeviceMemory>(0x9B01);
+        return VK_SUCCESS;
+    };
+    bufOps.free_memory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {};
+    bufOps.bind_buffer_memory = [](VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) {
+        return VK_SUCCESS;
+    };
+    bufOps.map_memory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** data) {
+        static std::uint8_t dummy[16]{};
+        *data = dummy;
+        return VK_SUCCESS;
+    };
+    bufOps.unmap_memory = [](VkDevice, VkDeviceMemory) {};
+
+    std::vector<VulkanBuffer> stagingBuffers;
+    stagingBuffers.reserve(2);
+    for (int i = 0; i < 2; ++i) {
+        auto sb = VulkanBuffer::create(
+            reinterpret_cast<VkPhysicalDevice>(0x1),
+            fakeDevice(1),
+            32768,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            error,
+            bufOps
+        );
+        CHECK(sb.has_value());
+        if (sb.has_value()) {
+            stagingBuffers.push_back(std::move(*sb));
+        }
+    }
+
+    const VkImage fakeIceImage = reinterpret_cast<VkImage>(0x77AA);
+    const VehicleWetnessUploadData lagoonIceUpload{
+        fakeIceImage,
+        stagingBuffers,
+        VkExtent3D{128, 128, 1},
+        VkOffset3D{0, 0, 0},
+        false
+    };
+
+    FrameRenderInputs inputs{};
+    inputs.lagoon_ice = &lagoonIceUpload;
+    CHECK(rig.executor->renderFrame(
+        rig.swapchain, rig.extent, rig.images, rig.views,
+        *rig.sync, *rig.pool, inputs, error
+    ) == FrameStatus::Rendered);
+    CHECK(tracker.copy_buffer_to_image_calls == 1);
+
+    int preIdx = -1;
+    int postIdx = -1;
+    for (std::size_t i = 0; i < tracker.barriers.size(); ++i) {
+        if (tracker.barriers[i].image == fakeIceImage) {
+            if (preIdx < 0) {
+                preIdx = static_cast<int>(i);
+            } else if (postIdx < 0) {
+                postIdx = static_cast<int>(i);
+            }
+        }
+    }
+    CHECK(preIdx >= 0);
+    CHECK(postIdx > preIdx);
+    if (preIdx >= 0 && postIdx > preIdx) {
+        const auto pre = static_cast<std::size_t>(preIdx);
+        const auto post = static_cast<std::size_t>(postIdx);
+        const VkPipelineStageFlags kShaderReadStages =
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        CHECK(tracker.barrier_src_stages[pre] == kShaderReadStages);
+        CHECK(tracker.barrier_dst_stages[pre] == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        CHECK(tracker.barriers[pre].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+        CHECK(tracker.barriers[pre].newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        CHECK(tracker.barriers[pre].dstAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+
+        CHECK(tracker.barrier_src_stages[post] == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        CHECK(tracker.barrier_dst_stages[post] == kShaderReadStages);
+        CHECK(tracker.barriers[post].oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        CHECK(tracker.barriers[post].newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK(tracker.barriers[post].srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+        CHECK(tracker.barriers[post].dstAccessMask == VK_ACCESS_SHADER_READ_BIT);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -753,6 +871,7 @@ int main() {
     testRecordingFailuresOccurBeforeFenceReset();
     testValidationAndRecreationBookkeeping();
     testDepthAttachmentAndStaticMeshDrawBatch();
+    testStagingImageUploadWarBarrier();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

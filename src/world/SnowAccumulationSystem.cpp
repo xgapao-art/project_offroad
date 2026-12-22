@@ -698,7 +698,10 @@ bool SnowAccumulationSystem::isOpenWaterCell(
     outOnIce = false;
     if (icePtr != nullptr) {
         const auto iceS = icePtr->sampleAt(worldX, worldZ);
-        if (iceS.in_domain && iceS.water_depth_m > 0.0f) {
+        // Require water depth >= 2 cm (strictly above the 1.5 cm ice-support threshold)
+        // so shallow shoreline fringe cells that can never freeze to 1.5 cm are not
+        // permanently misclassified as open water and stamped with cleared = 1.0.
+        if (iceS.in_domain && iceS.water_depth_m >= 0.02f) {
             if (iceS.intact_mask >= 0.5f && iceS.thickness_m >= 0.015f) {
                 outOnIce = true;
                 return false;

@@ -961,6 +961,75 @@ int main() {
         assert(afterGrowthBury.berm_height_m < 0.01f);
     }
 
+    // 21. Shallow lagoon shoreline fringe cells (0.0015 m - 0.012 m) must not permanently latch
+    // hasFracturedOpenWater() or stamp cleared > 0 during freezing + heavy snowfall without vehicle fracture.
+    {
+        TerrainData shoreTerrain{};
+        shoreTerrain.config.sample_count_x = 129;
+        shoreTerrain.config.sample_count_z = 129;
+        shoreTerrain.config.cell_size = 1.0f;
+        shoreTerrain.config.origin_x = -64.0f;
+        shoreTerrain.config.origin_z = -64.0f;
+        shoreTerrain.config.lagoon.enabled = true;
+        shoreTerrain.config.lagoon.water_level_y = 0.0f;
+        shoreTerrain.config.lagoon.world_min_x = -16.0f;
+        shoreTerrain.config.lagoon.world_min_z = -16.0f;
+        shoreTerrain.config.lagoon.world_size_x = 32.0f;
+        shoreTerrain.config.lagoon.world_size_z = 32.0f;
+        shoreTerrain.heights.assign(
+            static_cast<std::size_t>(shoreTerrain.config.sample_count_x) *
+            static_cast<std::size_t>(shoreTerrain.config.sample_count_z),
+            0.5f
+        );
+        // Carve a stepped basin inside [-10, 10] x [-10, 10]:
+        //   r <= 3 m: deep water (-0.80 m)
+        //   3 < r <= 6 m: shallow 0.010 m fringe (< 0.015 m ice threshold)
+        //   6 < r <= 9 m: ultra-shallow 0.0015 m fringe (inside (0.001, 0.002] mm window)
+        for (std::uint32_t iz = 0; iz < shoreTerrain.config.sample_count_z; ++iz) {
+            const float wz = shoreTerrain.config.origin_z + static_cast<float>(iz) * shoreTerrain.config.cell_size;
+            for (std::uint32_t ix = 0; ix < shoreTerrain.config.sample_count_x; ++ix) {
+                const float wx = shoreTerrain.config.origin_x + static_cast<float>(ix) * shoreTerrain.config.cell_size;
+                const float r = std::max(std::abs(wx), std::abs(wz));
+                float h = 0.5f;
+                if (r <= 3.0f) {
+                    h = -0.80f;
+                } else if (r <= 6.0f) {
+                    h = -0.010f;
+                } else if (r <= 9.0f) {
+                    h = -0.0015f;
+                }
+                shoreTerrain.heights[static_cast<std::size_t>(iz) * shoreTerrain.config.sample_count_x + ix] = h;
+            }
+        }
+
+        LagoonIceSystem ice;
+        ice.configure(shoreTerrain.config.lagoon, &shoreTerrain);
+        SnowAccumulationSystem snow;
+        snow.configure(&shoreTerrain, &ice);
+
+        // Freeze at -8 C with active blizzard snowfall (snow = 1.0) for 20 seconds without any vehicle fracture.
+        for (int i = 0; i < 400; ++i) {
+            ice.update(-8.0f, 0.05f);
+            snow.update(-8.0f, 1.0f, 0.0f, 0.05f);
+        }
+
+        assert(ice.diagnostics().max_thickness_m > 0.08f);
+        assert(!ice.hasFracturedOpenWater());
+        assert(snow.depthMeters() > 0.15f);
+
+        const auto ice10mm = ice.sampleAt(5.5f, 0.0f);
+        const auto ice1p5mm = ice.sampleAt(8.0f, 0.0f);
+        assert(ice10mm.in_domain && ice10mm.water_depth_m > 0.008f && ice10mm.water_depth_m < 0.012f);
+        assert(ice1p5mm.in_domain && ice1p5mm.water_depth_m > 0.001f && ice1p5mm.water_depth_m <= 0.002f);
+
+        const auto fringe10mm = snow.sampleAt(5.5f, 0.0f);
+        const auto fringe1p5mm = snow.sampleAt(8.0f, 0.0f);
+        assert(!fringe10mm.on_open_water);
+        assert(!fringe1p5mm.on_open_water);
+        assert(fringe10mm.cleared_factor == 0.0f);
+        assert(fringe1p5mm.cleared_factor == 0.0f);
+    }
+
     std::cout << "SnowAccumulationSystem tests passed.\n";
     return 0;
 }

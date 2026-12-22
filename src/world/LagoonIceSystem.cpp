@@ -419,7 +419,7 @@ void LagoonIceSystem::update(
             if (h > 0.0f) {
                 anyIceCell = true;
             }
-            if (intact_mask_[i] < 0.5f) {
+            if (depth >= 0.02f && intact_mask_[i] < 0.5f) {
                 anyFracturedOpenWater = true;
             }
             if (intact_mask_[i] > 0.1f && h > maxH) {
@@ -449,7 +449,7 @@ void LagoonIceSystem::update(
                 }
                 if (intact_mask_[i] > 0.1f && thickness_m_[i] > maxH) {
                     maxH = thickness_m_[i];
-                } else if (water_depth_m_[i] > 0.001f && intact_mask_[i] < 0.5f) {
+                } else if (water_depth_m_[i] >= 0.02f && intact_mask_[i] < 0.5f) {
                     anyFracturedOpenWater = true;
                 }
             }
@@ -460,7 +460,7 @@ void LagoonIceSystem::update(
                 }
                 if (intact_mask_[i] > 0.1f && thickness_m_[i] > maxH) {
                     maxH = thickness_m_[i];
-                } else if (water_depth_m_[i] > 0.001f && intact_mask_[i] < 0.5f) {
+                } else if (water_depth_m_[i] >= 0.02f && intact_mask_[i] < 0.5f) {
                     anyFracturedOpenWater = true;
                 }
             }
