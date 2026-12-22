@@ -79,6 +79,12 @@ if(NOT PNG_FOUND)
             "${libpng_SOURCE_DIR}"
             "${libpng_BINARY_DIR}"
         )
+        if(DEFINED zlib_BINARY_DIR)
+            target_include_directories(png_static SYSTEM PRIVATE
+                "${zlib_SOURCE_DIR}"
+                "${zlib_BINARY_DIR}"
+            )
+        endif()
         if(NOT TARGET PNG::PNG)
             add_library(PNG::PNG ALIAS png_static)
         endif()
