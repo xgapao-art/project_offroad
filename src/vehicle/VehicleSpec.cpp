@@ -138,8 +138,59 @@ VehicleSpec mtLbSpec() noexcept {
     return spec;
 }
 
+VehicleSpec quadWalkerSpec() noexcept {
+    VehicleSpec spec{};
+    spec.kind = VehicleKind::QuadWalker;
+    spec.id = "quad_walker";
+    spec.display_name = "Quad Walker";
+    spec.asset_relative_path = "assets/vehicles/quad_walker.glb";
+
+    spec.mass_kg = 2400.0f;
+    spec.chassis_half_extents = {0.850f, 0.500f, 1.700f};
+    spec.chassis_center_offset_y = 1.700f;
+    spec.com_offset_y = 1.650f;
+    spec.underbody_clearance_m = 1.200f;
+    spec.front_bumper_bottom_y = 1.200f;
+    spec.rear_bumper_bottom_y = 1.200f;
+    spec.front_bumper_half_width_m = 0.850f;
+    spec.rear_bumper_half_width_m = 0.850f;
+    spec.front_bumper_z_offset_m = 1.700f;
+    spec.rear_bumper_z_offset_m = 1.700f;
+
+    spec.snow_footprint_half_x_m = 1.050f;
+    spec.snow_footprint_half_z_m = 1.850f;
+
+    spec.wheel_radius_m = 0.140f;
+    spec.wheel_width_m = 0.220f;
+    spec.suspension_min_length_m = 0.35f;
+    spec.suspension_max_length_m = 2.05f;
+    spec.suspension_equilibrium_sag_m = 1.48f;
+    spec.spring_frequency_hz = 1.85f;
+    spec.spring_damping_ratio = 0.88f;
+    spec.max_steer_angle_deg = 0.0f;
+    spec.max_brake_torque_nm = 0.0f;
+    spec.max_hand_brake_torque_nm = 0.0f;
+    spec.front_anti_roll_bar_stiffness_nm = 0.0f;
+    spec.rear_anti_roll_bar_stiffness_nm = 0.0f;
+
+    spec.engine_max_torque_nm = 0.0f;
+    spec.engine_min_rpm = 0.0f;
+    spec.engine_max_rpm = 0.0f;
+    spec.exhaust_local_pos = {0.0f, 2.20f, 0.80f};
+    spec.exhaust_local_dir = {0.0f, 0.8f, 0.6f};
+
+    spec.camera_follow_distance = 10.5f;
+    spec.camera_follow_height = 4.0f;
+    spec.camera_target_height_offset = 1.55f;
+
+    spec.is_walker = true;
+    return spec;
+}
+
 VehicleSpec vehicleSpecForKind(VehicleKind kind) noexcept {
     switch (kind) {
+    case VehicleKind::QuadWalker:
+        return quadWalkerSpec();
     case VehicleKind::MtLb:
         return mtLbSpec();
     case VehicleKind::KirovetsK700:
@@ -164,6 +215,9 @@ std::optional<VehicleKind> parseVehicleKind(std::string_view text) noexcept {
     }
     if (lower == "mtlb" || lower == "mt-lb" || lower == "mt_lb") {
         return VehicleKind::MtLb;
+    }
+    if (lower == "quad_walker" || lower == "quadwalker" || lower == "walker") {
+        return VehicleKind::QuadWalker;
     }
     return std::nullopt;
 }
@@ -207,6 +261,7 @@ offroad::physics::VehicleSuspensionConfig buildVehicleSuspensionConfig(
     cfg.max_articulation_roll_deg = spec.max_articulation_roll_deg;
     cfg.hinge_y_m = spec.hinge_y_m;
     cfg.is_tracked = spec.is_tracked;
+    cfg.is_walker = spec.is_walker;
     cfg.track_gauge_half_x_m = spec.track_gauge_half_x_m;
     cfg.track_width_m = spec.track_width_m;
     cfg.track_contact_length_m = spec.track_contact_length_m;

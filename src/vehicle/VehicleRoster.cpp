@@ -225,6 +225,17 @@ void VehicleRoster::populateEntryFromLoadedAsset(
         entry.hierarchy->findNodeIndex("Wheel_RR")
     };
     entry.rear_frame_node_index = entry.hierarchy->findNodeIndex("Frame_Rear");
+    if (entry.spec.is_walker) {
+        static constexpr std::array<const char*, 4> kCorner{"fl", "fr", "rl", "rr"};
+        static constexpr std::array<const char*, 4> kSeg{"hip", "upper", "lower", "foot"};
+        for (std::size_t leg = 0; leg < 4; ++leg) {
+            for (std::size_t seg = 0; seg < 4; ++seg) {
+                const std::string name = std::string("leg_") + kCorner[leg] + "_" + kSeg[seg];
+                entry.walker_leg_nodes[leg][seg] = entry.hierarchy->findNodeIndex(name);
+            }
+        }
+        entry.wheel_min_local_y = 0.0f;
+    }
     if (entry.spec.is_tracked) {
         entry.track_left_node = entry.hierarchy->findNodeIndex("Track_L");
         entry.track_right_node = entry.hierarchy->findNodeIndex("Track_R");

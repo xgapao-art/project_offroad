@@ -1,0 +1,156 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <functional>
+
+namespace offroad::physics {
+
+enum class QuadWalkerLeg : std::size_t {
+    FL = 0,
+    FR = 1,
+    RL = 2,
+    RR = 3
+};
+
+struct QuadWalkerGeometry {
+    float chassis_center_y = 1.7000f;
+    float belly_clearance_m = 1.2000f;
+    float abduct_len_m = 0.2000f;
+    float upper_len_m = 0.9500f;
+    float lower_len_m = 1.0500f;
+    float ankle_to_sole_m = 0.1400f;
+
+    // Exact glTF Y-up (-Z forward, +X right) rest offsets in parent space.
+    std::array<std::array<float, 3>, 4> hip_local_offsets{{
+        {-0.8500f, -0.2200f, -1.3500f}, // fl
+        {+0.8500f, -0.2200f, -1.3500f}, // fr
+        {-0.8500f, -0.2200f, +1.3500f}, // rl
+        {+0.8500f, -0.2200f, +1.3500f}  // rr
+    }};
+    std::array<std::array<float, 3>, 4> upper_local_offsets{{
+        {-0.2000f, 0.0f, 0.0f}, // fl
+        {+0.2000f, 0.0f, 0.0f}, // fr
+        {-0.2000f, 0.0f, 0.0f}, // rl
+        {+0.2000f, 0.0f, 0.0f}  // rr
+    }};
+    std::array<std::array<float, 3>, 4> lower_local_offsets{{
+        {0.0f, -0.360728f, -0.878849f}, // fl
+        {0.0f, -0.360728f, -0.878849f}, // fr
+        {0.0f, -0.360728f, +0.878849f}, // rl
+        {0.0f, -0.360728f, +0.878849f}  // rr
+    }};
+    std::array<std::array<float, 3>, 4> foot_local_offsets{{
+        {0.0f, -0.979272f, +0.378849f}, // fl
+        {0.0f, -0.979272f, +0.378849f}, // fr
+        {0.0f, -0.979272f, -0.378849f}, // rl
+        {0.0f, -0.979272f, -0.378849f}  // rr
+    }};
+    // Side sign: -1 left, +1 right.
+    std::array<float, 4> side_sign{-1.0f, +1.0f, -1.0f, +1.0f};
+    // Front legs bend knee forward (-Z, +1); rear legs bend knee backward (+Z, -1).
+    std::array<float, 4> knee_bend_sign{+1.0f, +1.0f, -1.0f, -1.0f};
+};
+
+struct QuadWalkerLegIkAngles {
+    float hip_abduction_rad = 0.0f;    // rotation around local Z
+    float upper_pitch_rad = 0.0f;      // target angle from -Y about +X
+    float lower_pitch_world_rad = 0.0f;// target lower angle from -Y about +X (in hip frame)
+    float upper_delta_rad = 0.0f;      // delta from GLB rest pose
+    float lower_delta_rad = 0.0f;      // delta from GLB rest pose (relative to upper)
+    float target_distance_m = 0.0f;
+    bool clamped = false;
+};
+
+struct QuadWalkerLegState {
+    bool grounded = true;
+    bool swinging = false;
+    float suspension_length_m = 1.48f;
+    float compression_norm = 0.5f;
+    float spring_force_n = 0.0f;
+    float swing_progress = 0.0f;
+    std::array<float, 3> foot_world_sole{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> swing_start_sole{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> swing_target_sole{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> ground_normal{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
+    QuadWalkerLegIkAngles ik{};
+};
+
+struct QuadWalkerLegWorldMatrices {
+    std::array<float, 16> hip{};
+    std::array<float, 16> upper{};
+    std::array<float, 16> lower{};
+    std::array<float, 16> foot{};
+};
+
+struct QuadWalkerRaycastHit {
+    bool hit = false;
+    std::array<float, 3> position{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> normal{0.0f, 1.0f, 0.0f};
+    float distance_m = 0.0f;
+};
+
+struct QuadWalkerStepInput {
+    std::array<float, 16> chassis_world_matrix{};
+    std::array<float, 3> linear_velocity_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> angular_velocity_world{0.0f, 0.0f, 0.0f};
+    float mass_kg = 2400.0f;
+    float drive_input = 0.0f;     // [-1, +1]
+    float steer_input = 0.0f;     // [-1 left, +1 right]
+    float hand_brake_input = 0.0f;// [0, 1]
+    float dt = 1.0f / 60.0f;
+};
+
+struct QuadWalkerStepOutput {
+    std::array<std::array<float, 3>, 4> hip_forces_world{};
+    std::array<std::array<float, 3>, 4> hip_world_positions{};
+    std::array<float, 3> drive_force_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> stabilization_torque_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> yaw_torque_world{0.0f, 0.0f, 0.0f};
+    int grounded_leg_count = 0;
+};
+
+class QuadWalkerController {
+public:
+    using RaycastFn = std::function<QuadWalkerRaycastHit(
+        const std::array<float, 3>& origin,
+        const std::array<float, 3>& dirAndLen
+    )>;
+
+    QuadWalkerController() = default;
+
+    void reset(const std::array<float, 16>& chassisWorldMatrix);
+
+    [[nodiscard]] const QuadWalkerGeometry& geometry() const noexcept { return geom_; }
+    [[nodiscard]] const std::array<QuadWalkerLegState, 4>& legs() const noexcept { return legs_; }
+    [[nodiscard]] float gaitPhase() const noexcept { return gait_phase_; }
+    [[nodiscard]] float currentForwardSpeedMps() const noexcept { return forward_speed_mps_; }
+
+    /// Analytical 2-bone IK solver for a single leg given ankle target in hip-yaw local space.
+    [[nodiscard]] static QuadWalkerLegIkAngles solveLegIk(
+        const QuadWalkerGeometry& geom,
+        std::size_t legIndex,
+        const std::array<float, 3>& ankleTargetInHipSpace
+    ) noexcept;
+
+    /// Computes world matrices for hip, upper, lower, and foot nodes for a given chassis matrix.
+    [[nodiscard]] std::array<QuadWalkerLegWorldMatrices, 4> computeLegWorldMatrices(
+        const std::array<float, 16>& chassisWorldMatrix
+    ) const noexcept;
+
+    /// Advances raycast suspension, diagonal trot gait, drive forces, and IK state.
+    [[nodiscard]] QuadWalkerStepOutput step(
+        const QuadWalkerStepInput& input,
+        const RaycastFn& raycast
+    );
+
+private:
+    QuadWalkerGeometry geom_{};
+    std::array<QuadWalkerLegState, 4> legs_{};
+    float gait_phase_ = 0.0f;
+    float forward_speed_mps_ = 0.0f;
+    bool initialized_ = false;
+};
+
+} // namespace offroad::physics

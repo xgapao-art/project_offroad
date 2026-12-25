@@ -28,7 +28,7 @@ int main() {
     VehicleRoster roster;
 
     // 1. Catalog size and initial Defender 90 selection
-    check(roster.size() == 3u, "roster contains all 3 vehicles");
+    check(roster.size() == 4u, "roster contains all 4 vehicles");
     check(roster.activeIndex() == 0u, "initial active index is 0");
     check(roster.activeKind() == VehicleKind::Defender90, "initial active vehicle is Defender 90");
     check(std::string_view(roster.active().spec.id) == "defender90", "Defender 90 id matches");
@@ -58,6 +58,7 @@ int main() {
     check(roster.findIndexById("defender90") == std::optional<std::size_t>{0u}, "lookup defender90 -> 0");
     check(roster.findIndexById("k700") == std::optional<std::size_t>{1u}, "lookup k700 -> 1");
     check(roster.findIndexById("mtlb") == std::optional<std::size_t>{2u}, "lookup mtlb -> 2");
+    check(roster.findIndexById("quad_walker") == std::optional<std::size_t>{3u}, "lookup quad_walker -> 3");
     check(!roster.findIndexById("unknown_tank").has_value(), "unknown id returns nullopt");
 
     check(roster.selectById("mtlb"), "selectById(mtlb) succeeds");
@@ -67,7 +68,7 @@ int main() {
     check(roster.activeKind() == VehicleKind::MtLb, "active vehicle unchanged after failed selectById");
     check(!roster.selectByIndex(99u), "out-of-range selectByIndex returns false");
 
-    // 4. Wrap-around cycling across all 3 vehicles
+    // 4. Wrap-around cycling across all 4 vehicles
     check(roster.selectByIndex(0u), "selectByIndex(0) -> Defender 90");
     check(roster.cycleNext() == 1u && roster.activeKind() == VehicleKind::KirovetsK700 &&
           roster.active().spec.is_articulated,
@@ -75,8 +76,11 @@ int main() {
     check(roster.cycleNext() == 2u && roster.activeKind() == VehicleKind::MtLb &&
           roster.active().spec.is_tracked,
           "cycle 1 -> 2 (MT-LB tracked)");
+    check(roster.cycleNext() == 3u && roster.activeKind() == VehicleKind::QuadWalker &&
+          roster.active().spec.is_walker,
+          "cycle 2 -> 3 (Quad Walker)");
     check(roster.cycleNext() == 0u && roster.activeKind() == VehicleKind::Defender90,
-          "cycle 2 -> 0 wraps back to Defender 90");
+          "cycle 3 -> 0 wraps back to Defender 90");
 
     if (gFailures == 0) {
         std::cout << "ALL VEHICLE ROSTER TESTS PASSED\n";

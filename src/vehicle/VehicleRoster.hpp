@@ -29,6 +29,8 @@ struct VehicleRosterEntry {
     std::array<std::array<float, 3>, 2> idler_local_pos{};
     std::array<std::optional<std::size_t>, 12> track_road_wheel_nodes{};
     std::array<std::array<float, 3>, 12> track_road_wheel_local_pos{};
+    // For QuadWalker: [leg: fl,fr,rl,rr][segment: hip,upper,lower,foot].
+    std::array<std::array<std::optional<std::size_t>, 4>, 4> walker_leg_nodes{};
     std::array<std::array<float, 3>, 4> wheel_local_bbox_centers{};
     std::array<float, 4> wheel_radii{0.389f, 0.389f, 0.389f, 0.389f};
     std::array<float, 4> wheel_widths{0.260f, 0.260f, 0.260f, 0.260f};
@@ -49,11 +51,11 @@ struct VehicleRosterEntry {
     std::size_t material_count = 0;
 };
 
-/// Manages the 3-vehicle catalog (Defender 90, Kirovets K-700, MT-LB), active selection,
+/// Manages the 4-vehicle catalog (Defender 90, Kirovets K-700, MT-LB, Quad Walker), active selection,
 /// wrap-around cycling, ID/kind lookup, and VehicleSpec/asset-derived metadata queries.
 class VehicleRoster {
 public:
-    static constexpr std::size_t kVehicleCount = 3;
+    static constexpr std::size_t kVehicleCount = 4;
 
     VehicleRoster() noexcept;
 

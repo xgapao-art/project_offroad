@@ -13,7 +13,8 @@ namespace offroad::vehicle {
 enum class VehicleKind : std::uint8_t {
     Defender90 = 0,
     KirovetsK700 = 1,
-    MtLb = 2
+    MtLb = 2,
+    QuadWalker = 3
 };
 
 struct VehicleSpec {
@@ -80,11 +81,14 @@ struct VehicleSpec {
     float track_uv_repeats_per_m = 2.29545f; // 28 / 12.198 m
     float track_sprocket_radius_m = 0.275f;
     float track_idler_radius_m = 0.255f;
+
+    bool is_walker = false;
 };
 
 [[nodiscard]] VehicleSpec defender90Spec() noexcept;
 [[nodiscard]] VehicleSpec kirovetsK700Spec() noexcept;
 [[nodiscard]] VehicleSpec mtLbSpec() noexcept;
+[[nodiscard]] VehicleSpec quadWalkerSpec() noexcept;
 [[nodiscard]] VehicleSpec vehicleSpecForKind(VehicleKind kind) noexcept;
 [[nodiscard]] std::optional<VehicleKind> parseVehicleKind(std::string_view text) noexcept;
 

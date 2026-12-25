@@ -2168,7 +2168,10 @@ int main(int argc, char** argv) {
                 vAsset,
                 {0.0f, 0.0f, 0.0f}
             );
-            if (slot.spec.is_tracked) {
+            if (slot.spec.is_walker) {
+                std::cout << "Loaded Walker [" << slot.spec.display_name << "]: "
+                          << slot.node_count << " nodes, " << slot.mesh_count << " meshes\n";
+            } else if (slot.spec.is_tracked) {
                 slot.tread_map = offroad::vehicle::bakeTrackedTreadHeightMap(vAsset, "Track_L");
                 std::cout << "Baked Tracked Tread [" << slot.spec.display_name << "]: "
                           << offroad::vehicle::BakedWheelTreadMap::kWidth << "x"
@@ -3251,8 +3254,9 @@ int main(int argc, char** argv) {
         static bool savedWheeledLowRange = false;
         if (toggleActions.switch_vehicle && physicsWorld) {
             const bool prevWasTracked = activeSlot().spec.is_tracked;
+            const bool prevWasWalker = activeSlot().spec.is_walker;
             const bool wasPaused = physicsWorld->isPaused();
-            if (!prevWasTracked) {
+            if (!prevWasTracked && !prevWasWalker) {
                 savedWheeled4wd = physicsWorld->isFourWheelDrive();
                 savedWheeledDiffLock = physicsWorld->isDiffLocksEnabled();
                 savedWheeledLowRange = physicsWorld->isLowRange();
@@ -3280,7 +3284,9 @@ int main(int argc, char** argv) {
                     groundY = std::max(groundY, waterLagoonConfig.water_level_y);
                 }
             }
-            const float safeSpawnY = groundY - nextSlot.wheel_min_local_y + 0.45f;
+            const float safeSpawnY = nextSlot.spec.is_walker
+                ? (groundY + 0.05f)
+                : (groundY - nextSlot.wheel_min_local_y + 0.45f);
             std::string switchErr;
             if (!physicsWorld->createSuspendedVehicle(nextSlot.phys_config, switchErr)) {
                 std::cerr << "Vehicle switch failed: " << switchErr << '\n';
@@ -3308,7 +3314,16 @@ int main(int argc, char** argv) {
             if (auto* vHier = activeVehicle()) {
                 vHier->clearNodeWorldMatrixOverrides();
                 vHier->setRootMatrix(physicsWorld->chassisWorldMatrix());
-                if (physicsWorld->hasVehicleConstraint()) {
+                if (physicsWorld->isWalkerVehicle()) {
+                    const auto legMats = physicsWorld->interpolatedWalkerLegWorldMatrices();
+                    const auto& legNodes = nextSlot.walker_leg_nodes;
+                    for (std::size_t leg = 0; leg < 4; ++leg) {
+                        if (legNodes[leg][0].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][0], legMats[leg].hip);
+                        if (legNodes[leg][1].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][1], legMats[leg].upper);
+                        if (legNodes[leg][2].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][2], legMats[leg].lower);
+                        if (legNodes[leg][3].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][3], legMats[leg].foot);
+                    }
+                } else if (physicsWorld->hasVehicleConstraint()) {
                     for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
                         if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
                             vHier->setNodeWorldMatrixOverride(
@@ -4170,7 +4185,16 @@ int main(int argc, char** argv) {
             activeVehicle() && physicsWorld && physicsWorld->hasChassisBody()) {
             auto* vHier = activeVehicle();
             vHier->setRootMatrix(physicsWorld->interpolatedChassisWorldMatrix());
-            if (physicsWorld->hasVehicleConstraint()) {
+            if (physicsWorld->isWalkerVehicle()) {
+                const auto legMats = physicsWorld->interpolatedWalkerLegWorldMatrices();
+                const auto& legNodes = activeSlot().walker_leg_nodes;
+                for (std::size_t leg = 0; leg < 4; ++leg) {
+                    if (legNodes[leg][0].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][0], legMats[leg].hip);
+                    if (legNodes[leg][1].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][1], legMats[leg].upper);
+                    if (legNodes[leg][2].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][2], legMats[leg].lower);
+                    if (legNodes[leg][3].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][3], legMats[leg].foot);
+                }
+            } else if (physicsWorld->hasVehicleConstraint()) {
                 const auto& vtRender = cachedTelemetry;
                 if (vtRender.is_articulated && vehicleRearFrameNodeIndex.has_value()) {
                     vHier->setNodeWorldMatrixOverride(

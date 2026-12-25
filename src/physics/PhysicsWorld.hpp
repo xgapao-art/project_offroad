@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assets/AssetModel.hpp"
+#include "physics/QuadWalkerController.hpp"
 #include "world/LagoonIceSystem.hpp"
 #include "world/SnowAccumulationSystem.hpp"
 #include "world/TerrainData.hpp"
@@ -128,6 +129,8 @@ struct VehicleSuspensionConfig {
     float track_idler_radius_m = 0.255f;
     float track_wheel_equilibrium_sag_m = 0.30f;
     std::array<std::array<float, 3>, 12> track_wheel_positions{};
+    /// Hybrid four-legged robotic walker (e.g., quad_walker.glb).
+    bool is_walker = false;
 };
 
 struct PhysicsStepResult {
@@ -615,6 +618,12 @@ public:
 
     [[nodiscard]]
     std::array<float, 16> interpolatedWheelWorldMatrix(std::size_t wheelIndex) const noexcept;
+
+    [[nodiscard]]
+    bool isWalkerVehicle() const noexcept;
+
+    [[nodiscard]]
+    std::array<QuadWalkerLegWorldMatrices, 4> interpolatedWalkerLegWorldMatrices() const noexcept;
 
     [[nodiscard]]
     bool wheelHasContact(std::size_t wheelIndex) const noexcept;

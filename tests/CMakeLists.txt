@@ -931,6 +931,23 @@ add_test(
     COMMAND render_context_targets_tests
 )
 
+add_executable(quad_walker_tests
+    quad_walker_test.cpp
+)
+
+target_link_libraries(quad_walker_tests
+    PRIVATE
+        project_offroad_vehicle
+        project_offroad_physics
+        project_offroad_world
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Vehicle.QuadWalker"
+    COMMAND quad_walker_tests
+)
+
 add_executable(localization_tests
     localization_test.cpp
 )

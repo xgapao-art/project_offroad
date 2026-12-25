@@ -1,6 +1,7 @@
 #include "physics/PhysicsWorld.hpp"
 #include "physics/DestructibleTreeSystem.hpp"
 #include "physics/JoltLayers.hpp"
+#include "physics/QuadWalkerController.hpp"
 #include "physics/VehicleDamageState.hpp"
 #include "physics/VehicleRigBuilder.hpp"
 #include "physics/VehicleEnvironmentForces.hpp"
@@ -77,6 +78,8 @@ struct PhysicsWorld::Impl {
     float max_articulation_roll_rad = JPH::DegreesToRadians(16.0f);
     float articulation_hinge_y_m = 0.80f;
     bool is_tracked = false;
+    bool is_walker = false;
+    QuadWalkerController walker_controller{};
     std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
     std::array<float, 2> track_scroll_dist_m{0.0f, 0.0f};
     std::array<float, 2> track_ratio{1.0f, 1.0f};
@@ -613,6 +616,7 @@ struct PhysicsWorld::Impl {
         articulation_group_filter = nullptr;
         is_articulated = false;
         is_tracked = false;
+        is_walker = false;
         track_linear_vel_mps.fill(0.0f);
         track_scroll_dist_m.fill(0.0f);
         track_ratio = {1.0f, 1.0f};
@@ -883,6 +887,81 @@ bool PhysicsWorld::createSuspendedVehicle(
         return false;
     }
 
+    if (config.is_walker) {
+        impl_->destroyVehicleAndChassis();
+
+        const JPH::Vec3 halfExtents(
+            config.chassis.half_extents[0],
+            config.chassis.half_extents[1],
+            config.chassis.half_extents[2]
+        );
+        JPH::RefConst<JPH::Shape> boxShape = new JPH::BoxShape(halfExtents);
+        const JPH::Vec3 centerOffset(0.0f, config.chassis.center_offset_y, 0.0f);
+        JPH::RefConst<JPH::Shape> shiftedShape =
+            new JPH::RotatedTranslatedShape(centerOffset, JPH::Quat::sIdentity(), boxShape.GetPtr());
+        const JPH::Vec3 comOffset(0.0f, config.chassis.com_offset_y, 0.0f);
+        JPH::RefConst<JPH::Shape> chassisShape =
+            new JPH::OffsetCenterOfMassShape(shiftedShape.GetPtr(), comOffset - centerOffset);
+
+        JPH::BodyCreationSettings bcs(
+            chassisShape.GetPtr(),
+            JPH::RVec3(
+                config.chassis.initial_position[0],
+                config.chassis.initial_position[1],
+                config.chassis.initial_position[2]
+            ),
+            JPH::Quat::sIdentity(),
+            JPH::EMotionType::Dynamic,
+            Layers::MOVING
+        );
+        bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        bcs.mMassPropertiesOverride.mMass = config.chassis.mass_kg;
+        bcs.mFriction = 0.7f;
+        bcs.mRestitution = 0.05f;
+        bcs.mAllowSleeping = false;
+        bcs.mUserData = kUserDataChassis;
+
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        const JPH::BodyID bodyId = bodyInterface.CreateAndAddBody(bcs, JPH::EActivation::Activate);
+        if (bodyId.IsInvalid()) {
+            error = "Failed to create QuadWalker chassis body.";
+            return false;
+        }
+
+        impl_->chassis_body_id = bodyId;
+        impl_->chassis_config = config.chassis;
+        impl_->chassis_mass_kg = config.chassis.mass_kg;
+        impl_->is_walker = true;
+        impl_->is_tracked = false;
+        impl_->is_articulated = false;
+        impl_->last_wheel_velocities.fill(0.0f);
+        impl_->last_wheel_forces.fill(0.0f);
+        impl_->prev_chassis_vel = JPH::Vec3::sZero();
+        impl_->has_prev_chassis_vel = false;
+        impl_->last_lateral_accel_mps2 = 0.0f;
+        impl_->target_steering_input = 0.0f;
+        impl_->current_steering_input = 0.0f;
+        impl_->target_drive_input = 0.0f;
+        impl_->current_forward_input = 0.0f;
+        impl_->current_brake_input = 0.0f;
+        impl_->target_hand_brake_input = 0.0f;
+        impl_->current_hand_brake_input = 0.0f;
+        impl_->steering_rise_rate_per_sec = config.steering_rise_rate_per_sec;
+        impl_->steering_return_rate_per_sec = config.steering_return_rate_per_sec;
+        impl_->throttle_rise_rate_per_sec = config.throttle_rise_rate_per_sec;
+        impl_->throttle_release_rate_per_sec = config.throttle_release_rate_per_sec;
+        impl_->brake_rate_per_sec = config.brake_rate_per_sec;
+        impl_->pre_simulation_move_speed_mps = config.pre_simulation_move_speed_mps;
+        impl_->pre_simulation_yaw_speed_deg_per_sec = config.pre_simulation_yaw_speed_deg_per_sec;
+        impl_->has_started_simulation = false;
+        impl_->placement_mode_active = impl_->paused;
+        impl_->initial_vehicle_config = config;
+        impl_->syncRenderPosesToCurrent();
+        impl_->walker_controller.reset(chassisWorldMatrix());
+        error.clear();
+        return true;
+    }
+
     impl_->wheel_body_filter.owner = impl_.get();
     const VehicleRigRuntimeState runtime{
         &impl_->wheel_body_filter,
@@ -1134,6 +1213,120 @@ bool PhysicsWorld::stepFixed(float dt) {
     }
     if (!std::isfinite(dt) || dt <= 0.0f) {
         return false;
+    }
+
+    if (impl_->is_walker && !impl_->chassis_body_id.IsInvalid()) {
+        auto ramp = [](float current, float target, float rate, float stepDt) noexcept -> float {
+            const float delta = target - current;
+            const float maxStep = rate * stepDt;
+            if (std::abs(delta) <= maxStep) {
+                return target;
+            }
+            return current + (delta > 0.0f ? maxStep : -maxStep);
+        };
+        const float steerRate = (std::abs(impl_->target_steering_input) > std::abs(impl_->current_steering_input))
+            ? impl_->steering_rise_rate_per_sec
+            : impl_->steering_return_rate_per_sec;
+        impl_->current_steering_input = ramp(impl_->current_steering_input, impl_->target_steering_input, steerRate * 2.0f, dt);
+        const float driveRate = (std::abs(impl_->target_drive_input) > std::abs(impl_->current_forward_input))
+            ? impl_->throttle_rise_rate_per_sec
+            : impl_->throttle_release_rate_per_sec;
+        impl_->current_forward_input = ramp(impl_->current_forward_input, impl_->target_drive_input, driveRate * 2.0f, dt);
+        impl_->current_hand_brake_input = ramp(impl_->current_hand_brake_input, impl_->target_hand_brake_input, impl_->brake_rate_per_sec, dt);
+        impl_->current_brake_input = (impl_->current_hand_brake_input > 0.1f) ? impl_->current_hand_brake_input : 0.0f;
+
+        JPH::BodyInterface& bodyInterface = impl_->physics_system->GetBodyInterface();
+        const JPH::RMat44 wMat = bodyInterface.GetWorldTransform(impl_->chassis_body_id);
+        std::array<float, 16> rootMat{};
+        for (int col = 0; col < 4; ++col) {
+            const JPH::Vec4 c = (col == 3)
+                ? JPH::Vec4(wMat.GetTranslation(), 1.0f)
+                : wMat.GetColumn4(col);
+            rootMat[static_cast<std::size_t>(col * 4 + 0)] = c.GetX();
+            rootMat[static_cast<std::size_t>(col * 4 + 1)] = c.GetY();
+            rootMat[static_cast<std::size_t>(col * 4 + 2)] = c.GetZ();
+            rootMat[static_cast<std::size_t>(col * 4 + 3)] = c.GetW();
+        }
+        const JPH::Vec3 linVel = bodyInterface.GetLinearVelocity(impl_->chassis_body_id);
+        const JPH::Vec3 angVel = bodyInterface.GetAngularVelocity(impl_->chassis_body_id);
+
+        const JPH::IgnoreSingleBodyFilter ignoreChassis(impl_->chassis_body_id);
+        const auto& npq = impl_->physics_system->GetNarrowPhaseQuery();
+        auto raycastFn = [&](const std::array<float, 3>& origin,
+                             const std::array<float, 3>& dirAndLen) -> QuadWalkerRaycastHit {
+            QuadWalkerRaycastHit hitOut{};
+            const JPH::RRayCast ray(
+                JPH::RVec3(origin[0], origin[1], origin[2]),
+                JPH::Vec3(dirAndLen[0], dirAndLen[1], dirAndLen[2])
+            );
+            JPH::RayCastResult hit;
+            if (npq.CastRay(ray, hit, {}, {}, ignoreChassis)) {
+                hitOut.hit = true;
+                const JPH::RVec3 p = ray.GetPointOnRay(hit.mFraction);
+                hitOut.position = {
+                    static_cast<float>(p.GetX()),
+                    static_cast<float>(p.GetY()),
+                    static_cast<float>(p.GetZ())
+                };
+                const float len = std::sqrt(
+                    dirAndLen[0] * dirAndLen[0] +
+                    dirAndLen[1] * dirAndLen[1] +
+                    dirAndLen[2] * dirAndLen[2]
+                );
+                hitOut.distance_m = hit.mFraction * len;
+                JPH::BodyLockRead lock(impl_->physics_system->GetBodyLockInterface(), hit.mBodyID);
+                if (lock.Succeeded()) {
+                    const JPH::Vec3 n = lock.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, p);
+                    hitOut.normal = {n.GetX(), n.GetY(), n.GetZ()};
+                }
+            }
+            return hitOut;
+        };
+
+        QuadWalkerStepInput stepIn{};
+        stepIn.chassis_world_matrix = rootMat;
+        stepIn.linear_velocity_world = {linVel.GetX(), linVel.GetY(), linVel.GetZ()};
+        stepIn.angular_velocity_world = {angVel.GetX(), angVel.GetY(), angVel.GetZ()};
+        stepIn.mass_kg = impl_->chassis_mass_kg;
+        stepIn.drive_input = impl_->current_forward_input;
+        stepIn.steer_input = impl_->current_steering_input;
+        stepIn.hand_brake_input = impl_->current_hand_brake_input;
+        stepIn.dt = dt;
+
+        const QuadWalkerStepOutput walkerOut = impl_->walker_controller.step(stepIn, raycastFn);
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto& f = walkerOut.hip_forces_world[i];
+            const auto& hp = walkerOut.hip_world_positions[i];
+            if (f[0] != 0.0f || f[1] != 0.0f || f[2] != 0.0f) {
+                bodyInterface.AddForce(
+                    impl_->chassis_body_id,
+                    JPH::Vec3(f[0], f[1], f[2]),
+                    JPH::RVec3(hp[0], hp[1], hp[2])
+                );
+            }
+        }
+        bodyInterface.AddForce(
+            impl_->chassis_body_id,
+            JPH::Vec3(
+                walkerOut.drive_force_world[0],
+                walkerOut.drive_force_world[1],
+                walkerOut.drive_force_world[2]
+            )
+        );
+        bodyInterface.AddTorque(
+            impl_->chassis_body_id,
+            JPH::Vec3(
+                walkerOut.stabilization_torque_world[0] + walkerOut.yaw_torque_world[0],
+                walkerOut.stabilization_torque_world[1] + walkerOut.yaw_torque_world[1],
+                walkerOut.stabilization_torque_world[2] + walkerOut.yaw_torque_world[2]
+            )
+        );
+        bodyInterface.ActivateBody(impl_->chassis_body_id);
+        impl_->last_force_budget = ForceBudgetTelemetry{};
+        impl_->last_force_budget.tire_drive_force_n = std::hypot(
+            walkerOut.drive_force_world[0],
+            walkerOut.drive_force_world[2]
+        );
     }
 
     if (impl_->vehicle_constraint) {
@@ -2220,6 +2413,9 @@ bool PhysicsWorld::translateVehiclePreSimulation(const std::array<float, 3>& del
     }
     impl_->accumulator = 0.0f;
     impl_->syncRenderPosesToCurrent();
+    if (impl_->is_walker) {
+        impl_->walker_controller.reset(chassisWorldMatrix());
+    }
     return true;
 }
 
@@ -2266,6 +2462,9 @@ bool PhysicsWorld::rotateVehicleYawPreSimulation(float deltaYawRadians) noexcept
     }
     impl_->accumulator = 0.0f;
     impl_->syncRenderPosesToCurrent();
+    if (impl_->is_walker) {
+        impl_->walker_controller.reset(chassisWorldMatrix());
+    }
     return true;
 }
 
@@ -2320,6 +2519,9 @@ bool PhysicsWorld::teleportVehicleTo(
     }
     impl_->accumulator = 0.0f;
     impl_->syncRenderPosesToCurrent();
+    if (impl_->is_walker) {
+        impl_->walker_controller.reset(chassisWorldMatrix());
+    }
     return true;
 }
 
@@ -2502,6 +2704,17 @@ std::array<float, 16> PhysicsWorld::interpolatedWheelWorldMatrix(std::size_t whe
     return toColumnMajorArray(JPH::RMat44::sRotationTranslation(rot, pos));
 }
 
+bool PhysicsWorld::isWalkerVehicle() const noexcept {
+    return impl_ && impl_->is_walker;
+}
+
+std::array<QuadWalkerLegWorldMatrices, 4> PhysicsWorld::interpolatedWalkerLegWorldMatrices() const noexcept {
+    if (!impl_ || !impl_->is_walker) {
+        return {};
+    }
+    return impl_->walker_controller.computeLegWorldMatrices(interpolatedChassisWorldMatrix());
+}
+
 bool PhysicsWorld::wheelHasContact(std::size_t wheelIndex) const noexcept {
     if (!impl_ || !impl_->vehicle_constraint || wheelIndex >= impl_->totalWheelCount()) {
         return false;
@@ -2521,6 +2734,44 @@ float PhysicsWorld::wheelSuspensionLength(std::size_t wheelIndex) const noexcept
 VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
     if (!impl_) {
         return VehicleTelemetry{};
+    }
+    if (impl_->is_walker && !impl_->chassis_body_id.IsInvalid()) {
+        VehicleTelemetry t{};
+        t.valid = true;
+        t.steering_input = impl_->current_steering_input;
+        t.throttle_input = std::max(0.0f, impl_->current_forward_input);
+        t.brake_input = impl_->current_brake_input;
+        t.hand_brake_input = impl_->current_hand_brake_input;
+        t.reverse_lights_on = (impl_->current_forward_input < -0.05f);
+        t.brake_lights_on = (impl_->current_brake_input > 0.05f || impl_->current_hand_brake_input > 0.1f);
+        t.current_gear = (impl_->current_forward_input < -0.05f) ? -1 : ((impl_->current_forward_input > 0.05f) ? 1 : 0);
+        t.four_wheel_drive_enabled = true;
+        t.force_budget = impl_->last_force_budget;
+        t.damage = impl_->damage_state;
+
+        JPH::BodyInterface& bi = impl_->physics_system->GetBodyInterface();
+        const JPH::Vec3 vel = bi.GetLinearVelocity(impl_->chassis_body_id);
+        const JPH::Quat rot = bi.GetRotation(impl_->chassis_body_id);
+        const JPH::Vec3 fwd = rot * JPH::Vec3(0.0f, 0.0f, -1.0f);
+        const JPH::Vec3 right = rot * JPH::Vec3(1.0f, 0.0f, 0.0f);
+        t.chassis_speed_mps = std::hypot(vel.GetX(), vel.GetZ());
+        t.chassis_vertical_velocity_mps = vel.GetY();
+        t.chassis_pitch_deg = std::asin(std::clamp(fwd.GetY(), -1.0f, 1.0f)) * (180.0f / 3.14159265358979323846f);
+        t.chassis_roll_deg = std::asin(std::clamp(-right.GetY(), -1.0f, 1.0f)) * (180.0f / 3.14159265358979323846f);
+
+        static constexpr std::array<const char*, 4> kLabels{"FL", "FR", "RL", "RR"};
+        const auto& legs = impl_->walker_controller.legs();
+        for (std::size_t i = 0; i < 4; ++i) {
+            t.wheels[i].label = kLabels[i];
+            t.wheels[i].has_contact = legs[i].grounded;
+            t.wheels[i].suspension_length_m = legs[i].suspension_length_m;
+            t.wheels[i].compression_norm = legs[i].compression_norm;
+            t.wheels[i].spring_force_n = legs[i].spring_force_n;
+            t.wheels[i].contact_point_world = legs[i].contact_point_world;
+            t.wheels[i].contact_normal_world = legs[i].ground_normal;
+        }
+        t.terrain_slope = computeTerrainSlopeFromContacts(t.wheels, {fwd.GetX(), fwd.GetY(), fwd.GetZ()});
+        return t;
     }
     const std::size_t wheelTotal = impl_->vehicle_constraint ? impl_->totalWheelCount() : 0u;
     const std::array<const JPH::Wheel*, 4> wheelPtrs{
