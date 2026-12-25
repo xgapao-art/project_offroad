@@ -47,6 +47,7 @@ struct HudNormalUpdateInput {
     const offroad::physics::VehicleTelemetry* telemetry = nullptr;
     const offroad::physics::DrivetrainState* drivetrain = nullptr;
     const offroad::physics::VehicleDamageState* damage = nullptr;
+    const offroad::physics::QuadWalkerDiagnostics* walker_diag = nullptr;
     std::span<const offroad::physics::DestructibleTreePose> tree_poses{};
 
     offroad::world::GrassCullStats grass_stats{};

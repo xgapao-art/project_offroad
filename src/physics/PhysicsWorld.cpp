@@ -80,6 +80,9 @@ struct PhysicsWorld::Impl {
     bool is_tracked = false;
     bool is_walker = false;
     QuadWalkerController walker_controller{};
+    std::vector<QuadWalkerFootEvent> pending_walker_foot_events{};
+    std::array<float, 4> walker_last_compaction{};
+    std::array<float, 4> walker_water_submersion_m{};
     std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
     std::array<float, 2> track_scroll_dist_m{0.0f, 0.0f};
     std::array<float, 2> track_ratio{1.0f, 1.0f};
@@ -617,6 +620,9 @@ struct PhysicsWorld::Impl {
         is_articulated = false;
         is_tracked = false;
         is_walker = false;
+        pending_walker_foot_events.clear();
+        walker_last_compaction.fill(0.0f);
+        walker_water_submersion_m.fill(0.0f);
         track_linear_vel_mps.fill(0.0f);
         track_scroll_dist_m.fill(0.0f);
         track_ratio = {1.0f, 1.0f};
@@ -1327,6 +1333,113 @@ bool PhysicsWorld::stepFixed(float dt) {
             walkerOut.drive_force_world[0],
             walkerOut.drive_force_world[2]
         );
+
+        // Record walker foot events and emit discrete footprints (strictly walker-only path).
+        const auto& wGeom = impl_->walker_controller.geometry();
+        const float halfLen = 0.5f * wGeom.footprint_length_m;
+        for (std::size_t ei = 0; ei < walkerOut.foot_event_count; ++ei) {
+            const auto& ev = walkerOut.foot_events[ei];
+            if (impl_->pending_walker_foot_events.size() < 64u) {
+                impl_->pending_walker_foot_events.push_back(ev);
+            }
+            if (impl_->tire_track_system && (ev.is_touchdown || ev.is_slip_smear)) {
+                const float fx = ev.foot_sole_world[0];
+                const float fy = ev.foot_sole_world[1];
+                const float fz = ev.foot_sole_world[2];
+                bool onSolidIce = false;
+                if (impl_->ice_system) {
+                    const auto iceS = impl_->ice_system->sampleAt(fx, fz);
+                    onSolidIce = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg);
+                }
+                const float snowDepthM = impl_->snow_system
+                    ? impl_->snow_system->sampleAt(fx, fz).effective_depth_m
+                    : 0.0f;
+                if (!onSolidIce || snowDepthM > 0.02f) {
+                    const float sandF = offroad::world::getSandFactor(fx, fz);
+                    const float softness = std::clamp(0.82f + 0.18f * sandF + std::min(0.18f, snowDepthM * 1.2f), 0.82f, 1.0f);
+                    const float loadNorm = std::clamp(0.80f + (ev.spring_force_n / 16000.0f), 0.80f, 1.15f);
+                    const float impactBoost = ev.is_touchdown
+                        ? std::clamp(std::abs(ev.vertical_vel_mps) * 0.08f, 0.0f, 0.20f)
+                        : 0.0f;
+
+                    offroad::world::TireTrackSegment seg{};
+                    if (ev.is_slip_smear && !ev.is_touchdown) {
+                        seg.start_pos = ev.prev_sole_world;
+                        seg.end_pos = ev.foot_sole_world;
+                        seg.compaction_intensity = std::clamp(0.62f * softness * loadNorm, 0.45f, 0.85f);
+                    } else {
+                        seg.start_pos = {
+                            fx - ev.foot_forward_xz[0] * halfLen,
+                            fy,
+                            fz - ev.foot_forward_xz[1] * halfLen
+                        };
+                        seg.end_pos = {
+                            fx + ev.foot_forward_xz[0] * halfLen,
+                            fy,
+                            fz + ev.foot_forward_xz[1] * halfLen
+                        };
+                        seg.compaction_intensity = std::clamp((0.88f + impactBoost) * softness * loadNorm, 0.72f, 1.0f);
+                    }
+                    seg.start_lateral = {ev.foot_right_xz[0], 0.0f, ev.foot_right_xz[1]};
+                    seg.end_lateral = seg.start_lateral;
+                    seg.contact_normal = ev.ground_normal;
+                    seg.width_m = wGeom.footprint_width_m;
+                    seg.base_wheel_width_m = wGeom.footprint_width_m;
+                    seg.slip_intensity = ev.is_slip_smear ? 0.55f : 0.15f;
+                    seg.wheel_index = ev.leg_index;
+                    seg.tread_profile_id = 0u;
+                    impl_->tire_track_system->stampDirectSegment(seg, sandF);
+                    if (ev.leg_index < 4) {
+                        impl_->walker_last_compaction[ev.leg_index] = seg.compaction_intensity;
+                    }
+                }
+            }
+        }
+
+        // Update walker-specific water interaction sample for the 4 independent feet.
+        if (impl_->water_config.enabled) {
+            WaterInteractionSample ws{};
+            ws.valid = true;
+            ws.chassis_center_xz = {rootMat[12], rootMat[14]};
+            ws.chassis_speed_mps = std::hypot(linVel.GetX(), linVel.GetZ());
+            const float wLevel = impl_->water_config.water_level_y;
+            const auto& legs = impl_->walker_controller.legs();
+            for (std::size_t li = 0; li < 4; ++li) {
+                const float fx = legs[li].foot_world_sole[0];
+                const float fy = legs[li].foot_world_sole[1];
+                const float fz = legs[li].foot_world_sole[2];
+                const bool inWaterBounds =
+                    fx >= impl_->water_config.world_min_x &&
+                    fx <= impl_->water_config.world_min_x + impl_->water_config.world_size_x &&
+                    fz >= impl_->water_config.world_min_z &&
+                    fz <= impl_->water_config.world_min_z + impl_->water_config.world_size_z;
+                bool onIce = false;
+                if (impl_->ice_system && inWaterBounds) {
+                    const auto iceS = impl_->ice_system->sampleAt(fx, fz);
+                    onIce = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg);
+                }
+                const float subDepthM = (inWaterBounds && !onIce && fy < wLevel)
+                    ? (wLevel - fy)
+                    : 0.0f;
+                impl_->walker_water_submersion_m[li] = subDepthM;
+                const float sub = (inWaterBounds && !onIce && fy < wLevel + 0.05f)
+                    ? std::clamp((wLevel - fy) / 0.25f, 0.0f, 1.0f)
+                    : 0.0f;
+                const bool edgeSplash = (legs[li].grounded != legs[li].was_grounded) && (sub > 0.0f);
+                const float speed = std::max(
+                    legs[li].foot_horiz_speed_mps,
+                    edgeSplash ? std::max(1.2f, std::abs(legs[li].foot_vertical_vel_mps)) : 0.0f
+                );
+                ws.wheels[li].world_pos = legs[li].foot_world_sole;
+                ws.wheels[li].velocity_xz = {
+                    (legs[li].foot_world_sole[0] - legs[li].prev_foot_world_sole[0]) / dt,
+                    (legs[li].foot_world_sole[2] - legs[li].prev_foot_world_sole[2]) / dt
+                };
+                ws.wheels[li].submersion = sub;
+                ws.wheels[li].speed_mps = (sub > 0.0f) ? speed : 0.0f;
+            }
+            impl_->water_interaction = ws;
+        }
     }
 
     if (impl_->vehicle_constraint) {
@@ -1440,6 +1553,7 @@ bool PhysicsWorld::stepFixed(float dt) {
             for (std::size_t wi = 0; wi < 4 && wi < wheelTotal; ++wi) {
                 wheelWorldPos[wi] = impl_->getWheelWorldTransform(wi).GetTranslation();
             }
+        if (!impl_->is_walker) {
             applyWaterBuoyancyAndDrag(
                 WaterBuoyancyContext{
                     impl_->physics_system.get(),
@@ -1463,6 +1577,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                 },
                 dt
             );
+        }
         }
 
         updateLagoonIceSupportAndEntrapment(
@@ -2713,6 +2828,27 @@ std::array<QuadWalkerLegWorldMatrices, 4> PhysicsWorld::interpolatedWalkerLegWor
         return {};
     }
     return impl_->walker_controller.computeLegWorldMatrices(interpolatedChassisWorldMatrix());
+}
+
+std::vector<QuadWalkerFootEvent> PhysicsWorld::consumeWalkerFootEvents() {
+    if (!impl_ || impl_->pending_walker_foot_events.empty()) {
+        return {};
+    }
+    std::vector<QuadWalkerFootEvent> out;
+    out.swap(impl_->pending_walker_foot_events);
+    return out;
+}
+
+QuadWalkerDiagnostics PhysicsWorld::walkerDiagnostics() const noexcept {
+    if (!impl_ || !impl_->is_walker) {
+        return QuadWalkerDiagnostics{};
+    }
+    QuadWalkerDiagnostics diag = impl_->walker_controller.diagnostics();
+    for (std::size_t i = 0; i < 4; ++i) {
+        diag.legs[i].last_compaction = impl_->walker_last_compaction[i];
+        diag.legs[i].water_submersion_m = impl_->walker_water_submersion_m[i];
+    }
+    return diag;
 }
 
 bool PhysicsWorld::wheelHasContact(std::size_t wheelIndex) const noexcept {

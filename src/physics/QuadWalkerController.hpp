@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 
 namespace offroad::physics {
@@ -50,6 +51,10 @@ struct QuadWalkerGeometry {
     std::array<float, 4> side_sign{-1.0f, +1.0f, -1.0f, +1.0f};
     // Front legs bend knee forward (-Z, +1); rear legs bend knee backward (+Z, -1).
     std::array<float, 4> knee_bend_sign{+1.0f, +1.0f, -1.0f, -1.0f};
+    // Footprint tuning constants (meters).
+    float footprint_width_m = 0.35f;
+    float footprint_length_m = 0.45f;
+    float slip_smear_threshold_m = 0.06f;
 };
 
 struct QuadWalkerLegIkAngles {
@@ -62,19 +67,63 @@ struct QuadWalkerLegIkAngles {
     bool clamped = false;
 };
 
+struct QuadWalkerLegDiagnostics {
+    bool swinging = false;
+    bool grounded = true;
+    float phase = 0.0f;              // [0, 1)
+    float anchor_drift_m = 0.0f;     // XZ drift during stance
+    float ik_reach_pct = 0.0f;       // dist / (upper_len + lower_len) * 100
+    float last_compaction = 0.0f;    // last stamped footprint compaction [0, 1]
+    float water_submersion_m = 0.0f; // meters below water_level_y (0 if dry)
+};
+
+struct QuadWalkerDiagnostics {
+    bool valid = false;
+    float gait_freq_hz = 0.0f;
+    float stride_length_m = 0.0f;
+    float step_height_m = 0.0f;
+    int grounded_leg_count = 0;
+    float horiz_speed_mps = 0.0f;
+    std::array<QuadWalkerLegDiagnostics, 4> legs{};
+};
+
 struct QuadWalkerLegState {
     bool grounded = true;
+    bool was_grounded = true;
     bool swinging = false;
     float suspension_length_m = 1.48f;
     float compression_norm = 0.5f;
     float spring_force_n = 0.0f;
     float swing_progress = 0.0f;
+    float foot_vertical_vel_mps = 0.0f;
+    float foot_horiz_speed_mps = 0.0f;
     std::array<float, 3> foot_world_sole{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> prev_foot_world_sole{0.0f, 0.0f, 0.0f};
+    std::array<float, 2> foot_forward_xz{0.0f, -1.0f};
+    std::array<float, 2> foot_right_xz{1.0f, 0.0f};
     std::array<float, 3> swing_start_sole{0.0f, 0.0f, 0.0f};
     std::array<float, 3> swing_target_sole{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> stance_anchor_sole{0.0f, 0.0f, 0.0f};
+    float phase = 0.0f;
+    float anchor_drift_m = 0.0f;
     std::array<float, 3> ground_normal{0.0f, 1.0f, 0.0f};
     std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
     QuadWalkerLegIkAngles ik{};
+};
+
+struct QuadWalkerFootEvent {
+    std::uint8_t leg_index = 0;
+    bool is_touchdown = false;
+    bool is_liftoff = false;
+    bool is_slip_smear = false;
+    std::array<float, 3> foot_sole_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> prev_sole_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 2> foot_forward_xz{0.0f, -1.0f};
+    std::array<float, 2> foot_right_xz{1.0f, 0.0f};
+    std::array<float, 3> ground_normal{0.0f, 1.0f, 0.0f};
+    float vertical_vel_mps = 0.0f;
+    float horiz_speed_mps = 0.0f;
+    float spring_force_n = 0.0f;
 };
 
 struct QuadWalkerLegWorldMatrices {
@@ -109,6 +158,8 @@ struct QuadWalkerStepOutput {
     std::array<float, 3> stabilization_torque_world{0.0f, 0.0f, 0.0f};
     std::array<float, 3> yaw_torque_world{0.0f, 0.0f, 0.0f};
     int grounded_leg_count = 0;
+    std::array<QuadWalkerFootEvent, 4> foot_events{};
+    std::size_t foot_event_count = 0;
 };
 
 class QuadWalkerController {
@@ -126,6 +177,7 @@ public:
     [[nodiscard]] const std::array<QuadWalkerLegState, 4>& legs() const noexcept { return legs_; }
     [[nodiscard]] float gaitPhase() const noexcept { return gait_phase_; }
     [[nodiscard]] float currentForwardSpeedMps() const noexcept { return forward_speed_mps_; }
+    [[nodiscard]] const QuadWalkerDiagnostics& diagnostics() const noexcept { return last_diag_; }
 
     /// Analytical 2-bone IK solver for a single leg given ankle target in hip-yaw local space.
     [[nodiscard]] static QuadWalkerLegIkAngles solveLegIk(
@@ -148,6 +200,7 @@ public:
 private:
     QuadWalkerGeometry geom_{};
     std::array<QuadWalkerLegState, 4> legs_{};
+    QuadWalkerDiagnostics last_diag_{};
     float gait_phase_ = 0.0f;
     float forward_speed_mps_ = 0.0f;
     bool initialized_ = false;

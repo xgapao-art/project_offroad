@@ -3560,7 +3560,26 @@ int main(int argc, char** argv) {
             windSystem.update(deltaSeconds);
             if (waterLagoonConfig.enabled) {
                 lagoonWakeWaveTimerSec += std::clamp(deltaSeconds, 0.0f, 0.10f);
-                if (physicsWorld && physicsWorld->hasChassisBody() && lagoonWakeWaveTimerSec >= 0.18f) {
+                if (physicsWorld && physicsWorld->hasChassisBody() && physicsWorld->isWalkerVehicle()) {
+                    const auto walkerEvents = physicsWorld->consumeWalkerFootEvents();
+                    for (const auto& ev : walkerEvents) {
+                        if (!ev.is_touchdown && !ev.is_liftoff) {
+                            continue;
+                        }
+                        const float fx = ev.foot_sole_world[0];
+                        const float fy = ev.foot_sole_world[1];
+                        const float fz = ev.foot_sole_world[2];
+                        const auto iceS = lagoonIceSystem.sampleAt(fx, fz);
+                        const bool onIce = iceS.in_domain && iceS.supportsLoadKg(activeSlot().spec.mass_kg);
+                        if (!onIce && fy <= waterLagoonConfig.water_level_y + 0.08f) {
+                            const float amp = ev.is_touchdown
+                                ? std::clamp(0.022f + std::abs(ev.vertical_vel_mps) * 0.008f, 0.022f, 0.055f)
+                                : 0.014f;
+                            const float radius = ev.is_touchdown ? 1.65f : 1.15f;
+                            lagoonIceSystem.recordWaveImpulse(fx, fz, amp, 1.95f, radius);
+                        }
+                    }
+                } else if (physicsWorld && physicsWorld->hasChassisBody() && lagoonWakeWaveTimerSec >= 0.18f) {
                     const auto wsWake = physicsWorld->waterInteractionSample();
                     const bool allWheelsOnIceWake =
                         physicsWorld->isWheelOnIce(0) && physicsWorld->isWheelOnIce(1) &&
@@ -5339,6 +5358,7 @@ int main(int argc, char** argv) {
             hudIn.has_physics_world = physicsWorld.has_value();
             offroad::physics::DrivetrainState hudDt{};
             offroad::physics::VehicleDamageState hudDmg{};
+            offroad::physics::QuadWalkerDiagnostics hudWalkerDiag{};
             if (physicsWorld) {
                 hudIn.chassis_position = physicsWorld->chassisPosition();
                 hudIn.hand_brake_input = physicsWorld->handBrakeInput();
@@ -5350,6 +5370,10 @@ int main(int argc, char** argv) {
                 hudDmg = physicsWorld->vehicleDamageState();
                 hudIn.drivetrain = &hudDt;
                 hudIn.damage = &hudDmg;
+                if (physicsWorld->isWalkerVehicle()) {
+                    hudWalkerDiag = physicsWorld->walkerDiagnostics();
+                    hudIn.walker_diag = &hudWalkerDiag;
+                }
                 hudIn.tree_poses = cachedTreePoses;
             }
             hudIn.grass_stats = grassCullStats;
@@ -5603,11 +5627,20 @@ int main(int argc, char** argv) {
                     bool anyWheelOnIce = false;
                     bool allWheelsOnIce = true;
                     for (std::size_t wi = 0; wi < 4; ++wi) {
-                        const bool onIce = physicsWorld->isWheelOnIce(wi);
+                        const bool onIce = physicsWorld->isWalkerVehicle()
+                            ? false
+                            : physicsWorld->isWheelOnIce(wi);
                         anyWheelOnIce = anyWheelOnIce || onIce;
                         allWheelsOnIce = allWheelsOnIce && onIce;
-                        const auto wMat = physicsWorld->interpolatedWheelWorldMatrix(wi);
-                        waterIn.wheels[wi].pos_xz = {wMat[12], wMat[14]};
+                        if (physicsWorld->isWalkerVehicle()) {
+                            waterIn.wheels[wi].pos_xz = {
+                                wsSample.wheels[wi].world_pos[0],
+                                wsSample.wheels[wi].world_pos[2]
+                            };
+                        } else {
+                            const auto wMat = physicsWorld->interpolatedWheelWorldMatrix(wi);
+                            waterIn.wheels[wi].pos_xz = {wMat[12], wMat[14]};
+                        }
                         waterIn.wheels[wi].submersion = onIce ? 0.0f : wsSample.wheels[wi].submersion;
                         waterIn.wheels[wi].speed_mps = onIce ? 0.0f : wsSample.wheels[wi].speed_mps;
                     }

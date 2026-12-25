@@ -77,7 +77,7 @@ void testDiagonalTrotGaitAndSwingArc() {
     offroad::physics::QuadWalkerStepInput in{};
     in.chassis_world_matrix = kIdentity;
     in.linear_velocity_world = {0.0f, 0.0f, -2.5f};
-    in.drive_input = 0.6f;
+    in.drive_input = 0.75f;
     in.dt = 1.0f / 60.0f;
 
     bool sawSwingLift = false;
@@ -153,12 +153,128 @@ void testPhysicsWorldWalkerStabilityAndDrive() {
     CHECK(std::abs(drivenPos[1]) < 0.35f);
 }
 
+void testFootprintsAndWaterImpulses() {
+    offroad::physics::PhysicsConfig pCfg{};
+    pCfg.start_paused = false;
+    std::string err;
+    auto world = offroad::physics::PhysicsWorld::create(pCfg, err);
+    CHECK(world.has_value());
+
+    offroad::world::TerrainData terrain{};
+    terrain.config.sample_count_x = 65;
+    terrain.config.sample_count_z = 65;
+    terrain.config.cell_size = 2.0f;
+    terrain.config.origin_x = -64.0f;
+    terrain.config.origin_z = -64.0f;
+    terrain.heights.assign(
+        static_cast<std::size_t>(terrain.config.sample_count_x) *
+            static_cast<std::size_t>(terrain.config.sample_count_z),
+        0.0f
+    );
+    CHECK(world->createTerrainCollider(terrain, err));
+
+    offroad::world::TireTrackSystem tracks;
+    world->setTireTrackSystem(&tracks);
+
+    offroad::physics::WaterPhysicsConfig waterCfg{};
+    waterCfg.enabled = true;
+    waterCfg.water_level_y = 0.20f; // shallow standing water across flat terrain
+    waterCfg.world_min_x = -40.0f;
+    waterCfg.world_min_z = -40.0f;
+    waterCfg.world_size_x = 80.0f;
+    waterCfg.world_size_z = 80.0f;
+    world->setWaterPhysicsConfig(waterCfg);
+
+    const auto spec = offroad::vehicle::quadWalkerSpec();
+    offroad::physics::VehicleSuspensionConfig vCfg{};
+    vCfg.is_walker = true;
+    vCfg.chassis.mass_kg = spec.mass_kg;
+    vCfg.chassis.half_extents = spec.chassis_half_extents;
+    vCfg.chassis.center_offset_y = spec.chassis_center_offset_y;
+    vCfg.chassis.com_offset_y = spec.com_offset_y;
+    vCfg.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+    CHECK(world->createSuspendedVehicle(vCfg, err));
+
+    // Settle while standing completely still: zero foot events and zero stamped footprints.
+    for (int i = 0; i < 60; ++i) {
+        CHECK(world->stepFixed(1.0f / 60.0f));
+    }
+    const auto idleEvents = world->consumeWalkerFootEvents();
+    CHECK(idleEvents.empty());
+    CHECK(tracks.pendingSegments().empty());
+
+    // Walk forward for 2.0 seconds: must emit touchdown/liftoff events, footprints, and water ripples.
+    world->setDriveTarget(1.0f);
+    bool sawTouchdown = false;
+    bool sawLiftoff = false;
+    bool sawWaterSubmersion = false;
+    bool sawFootprintDepth = false;
+    float maxStanceDriftM = 0.0f;
+    float maxCruiseIkPct = 0.0f;
+    float minDirtTouchdownComp = 1.0f;
+    for (int i = 0; i < 120; ++i) {
+        CHECK(world->stepFixed(1.0f / 60.0f));
+        const auto evs = world->consumeWalkerFootEvents();
+        const auto wd = world->walkerDiagnostics();
+        for (std::size_t li = 0; li < 4; ++li) {
+            if (!wd.legs[li].swinging && wd.legs[li].grounded) {
+                maxStanceDriftM = std::max(maxStanceDriftM, wd.legs[li].anchor_drift_m);
+            }
+            if (i >= 30) {
+                maxCruiseIkPct = std::max(maxCruiseIkPct, wd.legs[li].ik_reach_pct);
+            }
+        }
+        for (const auto& ev : evs) {
+            if (ev.is_touchdown) {
+                sawTouchdown = true;
+                CHECK(std::abs(ev.foot_forward_xz[1] + 1.0f) < 0.25f);
+                CHECK(ev.foot_sole_world[2] < 5.0f);
+                if (wd.legs[ev.leg_index].last_compaction > 0.0f) {
+                    minDirtTouchdownComp = std::min(minDirtTouchdownComp, wd.legs[ev.leg_index].last_compaction);
+                }
+            }
+            if (ev.is_liftoff) {
+                sawLiftoff = true;
+            }
+        }
+        const auto ws = world->waterInteractionSample();
+        if (ws.valid) {
+            for (std::size_t li = 0; li < 4; ++li) {
+                if (ws.wheels[li].submersion > 0.1f && ws.wheels[li].speed_mps > 0.1f) {
+                    sawWaterSubmersion = true;
+                }
+            }
+        }
+    }
+    CHECK(sawTouchdown);
+    CHECK(sawLiftoff);
+    CHECK(sawWaterSubmersion);
+    CHECK(maxStanceDriftM < 0.05f);
+    CHECK(maxCruiseIkPct < 92.0f);
+    CHECK(minDirtTouchdownComp >= 0.70f);
+    std::cout << "[QuadWalker] maxDrift=" << maxStanceDriftM
+              << "m maxCruiseIK=" << maxCruiseIkPct
+              << "% minDirtComp=" << minDirtTouchdownComp << "\n";
+
+    const auto segs = tracks.consumePendingSegments();
+    CHECK(!segs.empty());
+    for (const auto& s : segs) {
+        if (tracks.sampleRutDepth(0.5f * (s.start_pos[0] + s.end_pos[0]),
+                                  0.5f * (s.start_pos[2] + s.end_pos[2])) > 0.0f) {
+            sawFootprintDepth = true;
+            break;
+        }
+    }
+    CHECK(sawFootprintDepth);
+}
+
 } // namespace
 
 int main() {
     testRestPoseIkZeroDeltaAndXStance();
     testDiagonalTrotGaitAndSwingArc();
     testPhysicsWorldWalkerStabilityAndDrive();
+    testFootprintsAndWaterImpulses();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

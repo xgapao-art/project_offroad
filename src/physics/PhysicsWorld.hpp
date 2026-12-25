@@ -626,6 +626,12 @@ public:
     std::array<QuadWalkerLegWorldMatrices, 4> interpolatedWalkerLegWorldMatrices() const noexcept;
 
     [[nodiscard]]
+    std::vector<QuadWalkerFootEvent> consumeWalkerFootEvents();
+
+    [[nodiscard]]
+    QuadWalkerDiagnostics walkerDiagnostics() const noexcept;
+
+    [[nodiscard]]
     bool wheelHasContact(std::size_t wheelIndex) const noexcept;
 
     [[nodiscard]]

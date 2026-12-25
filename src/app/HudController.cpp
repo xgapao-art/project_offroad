@@ -422,6 +422,52 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
                 );
             }
         }
+        if (input.walker_diag != nullptr && input.walker_diag->valid &&
+            textLen + 1 < text_buf_.size()) {
+            const auto& wd = *input.walker_diag;
+            int wWritten = std::snprintf(
+                text_buf_.data() + textLen,
+                text_buf_.size() - textLen,
+                "\nWALKER: mode=TROT freq=%.2fHz stride=%.2fm stepH=%.2fm grnd=%d/4 v=%.2fm/s",
+                wd.gait_freq_hz,
+                wd.stride_length_m,
+                wd.step_height_m,
+                wd.grounded_leg_count,
+                wd.horiz_speed_mps
+            );
+            if (wWritten > 0) {
+                textLen = std::min(
+                    textLen + static_cast<std::size_t>(wWritten),
+                    text_buf_.size() - 1
+                );
+            }
+            static constexpr std::array<const char*, 4> kLegLabels{"FL", "FR", "RL", "RR"};
+            for (std::size_t li = 0; li < 4 && textLen + 1 < text_buf_.size(); ++li) {
+                const auto& ld = wd.legs[li];
+                char subBuf[24]{};
+                if (ld.water_submersion_m > 0.001f) {
+                    std::snprintf(subBuf, sizeof(subBuf), " sub=%.2fm", ld.water_submersion_m);
+                }
+                wWritten = std::snprintf(
+                    text_buf_.data() + textLen,
+                    text_buf_.size() - textLen,
+                    "\n  %s %s ph=%.2f drift=%.2fm ik=%.0f%% comp=%.2f%s",
+                    kLegLabels[li],
+                    ld.swinging ? "SWING " : "STANCE",
+                    ld.phase,
+                    ld.anchor_drift_m,
+                    ld.ik_reach_pct,
+                    ld.last_compaction,
+                    subBuf
+                );
+                if (wWritten > 0) {
+                    textLen = std::min(
+                        textLen + static_cast<std::size_t>(wWritten),
+                        text_buf_.size() - 1
+                    );
+                }
+            }
+        }
     }
 
     if (!show_diagnostics_ && !show_controls_ && !input.controls_hint.empty() &&

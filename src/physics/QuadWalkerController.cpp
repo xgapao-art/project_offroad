@@ -158,11 +158,22 @@ void QuadWalkerController::reset(const Mat4& chassisWorldMatrix) {
 
         legs_[i] = QuadWalkerLegState{};
         legs_[i].grounded = true;
+        legs_[i].was_grounded = true;
         legs_[i].swinging = false;
         legs_[i].suspension_length_m = geom_.chassis_center_y + geom_.hip_local_offsets[i][1];
         legs_[i].foot_world_sole = footWorld;
+        legs_[i].prev_foot_world_sole = footWorld;
+        const Vec3 fwd = normalize3(transformDir(chassisNodeWorld, {0.0f, 0.0f, -1.0f}), {0.0f, 0.0f, -1.0f});
+        const float flen = std::hypot(fwd[0], fwd[2]);
+        if (flen > 1.0e-4f) {
+            legs_[i].foot_forward_xz = {fwd[0] / flen, fwd[2] / flen};
+            legs_[i].foot_right_xz = {-legs_[i].foot_forward_xz[1], legs_[i].foot_forward_xz[0]};
+        }
         legs_[i].swing_start_sole = footWorld;
         legs_[i].swing_target_sole = footWorld;
+        legs_[i].stance_anchor_sole = footWorld;
+        legs_[i].phase = kLegPhaseOffset[i];
+        legs_[i].anchor_drift_m = 0.0f;
         legs_[i].contact_point_world = footWorld;
         legs_[i].ground_normal = {0.0f, 1.0f, 0.0f};
         const Vec3 ankleInHip{
@@ -198,7 +209,7 @@ QuadWalkerLegIkAngles QuadWalkerController::solveLegIk(
     const float zRot = ankleTargetInHipSpace[2];
 
     // 2. Analytical 2-bone IK in the YZ sagittal plane.
-    // Convention: R_x(a) * (0, -L, 0) = (0, -L*cos(a), +L*sin(a)) => a = atan2(z, -y).
+    // Right-handed makeRotX(a): (0, -L, 0) -> (0, -L*cos(a), -L*sin(a)) => a = atan2(-z, -y).
     const float minReach = std::abs(L1 - L2) + 0.08f;
     const float maxReach = L1 + L2 - 0.02f;
     const float rawDist = std::hypot(yRot, zRot);
@@ -206,22 +217,22 @@ QuadWalkerLegIkAngles QuadWalkerController::solveLegIk(
     out.target_distance_m = d;
     out.clamped = (rawDist < minReach || rawDist > maxReach);
 
-    const float beta = std::atan2(zRot, -yRot);
+    const float beta = std::atan2(-zRot, -yRot);
     const float cosGamma = std::clamp((L1 * L1 + d * d - L2 * L2) / (2.0f * L1 * d), -1.0f, 1.0f);
     const float gamma = std::acos(cosGamma);
     const float cosKnee = std::clamp((L1 * L1 + L2 * L2 - d * d) / (2.0f * L1 * L2), -1.0f, 1.0f);
     const float kneeBend = kPi - std::acos(cosKnee);
 
-    // Front (kneeSign = +1): knee bends forward (-Z), so upper angle is beta - gamma, lower is upper + kneeBend.
-    // Rear  (kneeSign = -1): knee bends backward (+Z), so upper angle is beta + gamma, lower is upper - kneeBend.
-    out.upper_pitch_rad = beta - kneeSign * gamma;
-    out.lower_pitch_world_rad = out.upper_pitch_rad + kneeSign * kneeBend;
+    // Front (kneeSign = +1): knee bends forward (-Z, +a), so upper = beta + gamma, lower = upper - kneeBend.
+    // Rear  (kneeSign = -1): knee bends backward (+Z, -a), so upper = beta - gamma, lower = upper + kneeBend.
+    out.upper_pitch_rad = beta + kneeSign * gamma;
+    out.lower_pitch_world_rad = out.upper_pitch_rad - kneeSign * kneeBend;
 
     // Rest pose angles derived directly from GLB local offsets.
     const Vec3& lOff = geom.lower_local_offsets[legIndex];
     const Vec3& fOff = geom.foot_local_offsets[legIndex];
-    const float upperRestAngle = std::atan2(lOff[2], -lOff[1]);
-    const float lowerRestAngle = std::atan2(fOff[2], -fOff[1]);
+    const float upperRestAngle = std::atan2(-lOff[2], -lOff[1]);
+    const float lowerRestAngle = std::atan2(-fOff[2], -fOff[1]);
 
     out.upper_delta_rad = out.upper_pitch_rad - upperRestAngle;
     const float lowerTotalDelta = out.lower_pitch_world_rad - lowerRestAngle;
@@ -369,8 +380,8 @@ QuadWalkerStepOutput QuadWalkerController::step(
     // Drive & steering velocity controller (W/A/S/D).
     const float effectiveDrive = (input.hand_brake_input > 0.1f) ? 0.0f : input.drive_input;
     const float effectiveSteer = (input.hand_brake_input > 0.1f) ? 0.0f : input.steer_input;
-    const float maxFwdSpeed = 6.0f;
-    const float maxRevSpeed = 3.2f;
+    const float maxFwdSpeed = 4.0f;
+    const float maxRevSpeed = 2.6f;
     const float targetFwdSpeed = (effectiveDrive >= 0.0f)
         ? effectiveDrive * maxFwdSpeed
         : effectiveDrive * maxRevSpeed;
@@ -398,13 +409,21 @@ QuadWalkerStepOutput QuadWalkerController::step(
         (out.grounded_leg_count > 0) &&
         (motionMetric > 0.18f || std::abs(effectiveDrive) > 0.05f || std::abs(effectiveSteer) > 0.05f);
 
-    const float stepFreqHz = std::clamp(1.15f + motionMetric * 0.22f, 1.15f, 2.35f);
-    const float stepHeightM = std::clamp(0.24f + motionMetric * 0.02f, 0.24f, 0.34f);
+    const float stepFreqHz = std::clamp(1.25f + motionMetric * 0.25f, 1.25f, 2.25f);
+    const float stepHeightM = std::clamp(0.22f + motionMetric * 0.025f, 0.22f, 0.32f);
     const float stanceDurationSec = 0.5f / stepFreqHz;
+    const float strideScaleEst = std::clamp(0.42f * stanceDurationSec, 0.10f, 0.22f);
 
     if (wantsStepping) {
         gait_phase_ = std::fmod(gait_phase_ + stepFreqHz * dt, 1.0f);
     }
+
+    last_diag_.valid = true;
+    last_diag_.gait_freq_hz = wantsStepping ? stepFreqHz : 0.0f;
+    last_diag_.stride_length_m = wantsStepping ? (horizSpeed * strideScaleEst * 2.0f) : 0.0f;
+    last_diag_.step_height_m = wantsStepping ? stepHeightM : 0.0f;
+    last_diag_.grounded_leg_count = out.grounded_leg_count;
+    last_diag_.horiz_speed_mps = horizSpeed;
 
     for (std::size_t i = 0; i < 4; ++i) {
         const Vec3 hipPos = out.hip_world_positions[i];
@@ -429,6 +448,12 @@ QuadWalkerStepOutput QuadWalkerController::step(
 
         const float legPhase = std::fmod(gait_phase_ + kLegPhaseOffset[i], 1.0f);
         const bool shouldSwing = wantsStepping && (legPhase >= 0.5f);
+        legs_[i].phase = legPhase;
+
+        legs_[i].was_grounded = legs_[i].grounded;
+        legs_[i].prev_foot_world_sole = legs_[i].foot_world_sole;
+        legs_[i].foot_forward_xz = {flatFwd[0], flatFwd[2]};
+        legs_[i].foot_right_xz = {flatRight[0], flatRight[2]};
 
         if (shouldSwing) {
             const float s = std::clamp((legPhase - 0.5f) * 2.0f, 0.0f, 1.0f);
@@ -438,7 +463,7 @@ QuadWalkerStepOutput QuadWalkerController::step(
                 {input.linear_velocity_world[0], 0.0f, input.linear_velocity_world[2]},
                 cross3({0.0f, input.angular_velocity_world[1], 0.0f}, rArm)
             );
-            const float strideScale = std::clamp(0.55f * stanceDurationSec, 0.12f, 0.32f);
+            const float strideScale = std::clamp(0.42f * stanceDurationSec, 0.10f, 0.22f);
             const Vec3 predicted = add3(nomFootWorldXZ, scale3(footVel, strideScale));
             const Vec3 landingGround = sampleFootGround(predicted);
 
@@ -461,6 +486,8 @@ QuadWalkerStepOutput QuadWalkerController::step(
                 legs_[i].swinging = false;
                 legs_[i].swing_progress = 0.0f;
                 legs_[i].foot_world_sole = sampleFootGround(legs_[i].swing_target_sole);
+                legs_[i].stance_anchor_sole = legs_[i].foot_world_sole;
+                legs_[i].anchor_drift_m = 0.0f;
             } else if (!wantsStepping) {
                 // Smoothly pull feet back toward nominal stance when idle.
                 const Vec3 restGround = sampleFootGround(nomFootWorldXZ);
@@ -469,18 +496,13 @@ QuadWalkerStepOutput QuadWalkerController::step(
                     legs_[i].foot_world_sole,
                     scale3(sub3(restGround, legs_[i].foot_world_sole), blend)
                 );
+                legs_[i].stance_anchor_sole = legs_[i].foot_world_sole;
+                legs_[i].anchor_drift_m = 0.0f;
             } else {
-                // Keep planted foot snapped to ground height while allowing chassis to move over it.
-                const Vec3 gPos = sampleFootGround(legs_[i].foot_world_sole);
-                legs_[i].foot_world_sole[1] = gPos[1];
-                // Safety tether if a planted foot drifts too far behind/ahead.
-                const Vec3 drift = sub3(legs_[i].foot_world_sole, nomFootWorldXZ);
-                const float driftXZ = std::hypot(drift[0], drift[2]);
-                if (driftXZ > 0.72f) {
-                    const float clampS = 0.72f / driftXZ;
-                    legs_[i].foot_world_sole[0] = nomFootWorldXZ[0] + drift[0] * clampS;
-                    legs_[i].foot_world_sole[2] = nomFootWorldXZ[2] + drift[2] * clampS;
-                }
+                // Keep planted foot strictly anchored in world XZ (only updating Y to terrain height).
+                const Vec3 gPos = sampleFootGround(legs_[i].stance_anchor_sole);
+                legs_[i].stance_anchor_sole[1] = gPos[1];
+                legs_[i].foot_world_sole = legs_[i].stance_anchor_sole;
             }
             legs_[i].grounded = hipHits[i].hit && (legs_[i].compression_norm > 0.0f || out.grounded_leg_count > 0);
         }
@@ -490,6 +512,60 @@ QuadWalkerStepOutput QuadWalkerController::step(
         const Mat4 hipRestWorld = mulMat4(chassisNodeWorld, makeTranslation(geom_.hip_local_offsets[i]));
         const Vec3 ankleInHip = inverseTransformPoint(hipRestWorld, ankleWorld);
         legs_[i].ik = solveLegIk(geom_, i, ankleInHip);
+    }
+
+    // Measure honest anchor drift & exact IK-solved sole positions via forward kinematics.
+    const auto solvedMats = computeLegWorldMatrices(rootMat);
+    for (std::size_t i = 0; i < 4; ++i) {
+        const Vec3 solvedAnkleWorld{solvedMats[i].foot[12], solvedMats[i].foot[13], solvedMats[i].foot[14]};
+        const Vec3 solvedSoleWorld{
+            solvedAnkleWorld[0],
+            solvedAnkleWorld[1] - geom_.ankle_to_sole_m,
+            solvedAnkleWorld[2]
+        };
+        if (legs_[i].grounded && !legs_[i].swinging) {
+            legs_[i].anchor_drift_m = std::hypot(
+                solvedSoleWorld[0] - legs_[i].stance_anchor_sole[0],
+                solvedSoleWorld[2] - legs_[i].stance_anchor_sole[2]
+            );
+        } else {
+            legs_[i].anchor_drift_m = 0.0f;
+        }
+        // Keep foot_world_sole and emitted foot events aligned with the exact IK-solved sole.
+        const bool isTouchdown = legs_[i].grounded && !legs_[i].was_grounded;
+        const bool isLiftoff = !legs_[i].grounded && legs_[i].was_grounded;
+        const Vec3 footDelta = sub3(solvedSoleWorld, legs_[i].prev_foot_world_sole);
+        const float footDeltaXZ = std::hypot(footDelta[0], footDelta[2]);
+        legs_[i].foot_vertical_vel_mps = footDelta[1] / dt;
+        legs_[i].foot_horiz_speed_mps = footDeltaXZ / dt;
+        const bool isSlipSmear =
+            legs_[i].grounded && legs_[i].was_grounded &&
+            (footDeltaXZ >= geom_.slip_smear_threshold_m) &&
+            wantsStepping;
+        if ((isTouchdown || isLiftoff || isSlipSmear) && out.foot_event_count < out.foot_events.size()) {
+            QuadWalkerFootEvent ev{};
+            ev.leg_index = static_cast<std::uint8_t>(i);
+            ev.is_touchdown = isTouchdown;
+            ev.is_liftoff = isLiftoff;
+            ev.is_slip_smear = isSlipSmear;
+            ev.foot_sole_world = solvedSoleWorld;
+            ev.prev_sole_world = legs_[i].prev_foot_world_sole;
+            ev.foot_forward_xz = legs_[i].foot_forward_xz;
+            ev.foot_right_xz = legs_[i].foot_right_xz;
+            ev.ground_normal = legs_[i].ground_normal;
+            ev.vertical_vel_mps = legs_[i].foot_vertical_vel_mps;
+            ev.horiz_speed_mps = legs_[i].foot_horiz_speed_mps;
+            ev.spring_force_n = legs_[i].spring_force_n;
+            out.foot_events[out.foot_event_count++] = ev;
+        }
+
+        const float maxTotalReach = std::max(0.01f, geom_.upper_len_m + geom_.lower_len_m);
+        auto& ld = last_diag_.legs[i];
+        ld.swinging = legs_[i].swinging;
+        ld.grounded = legs_[i].grounded;
+        ld.phase = legs_[i].phase;
+        ld.anchor_drift_m = legs_[i].anchor_drift_m;
+        ld.ik_reach_pct = std::clamp((legs_[i].ik.target_distance_m / maxTotalReach) * 100.0f, 0.0f, 100.0f);
     }
 
     return out;
