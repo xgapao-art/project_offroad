@@ -1166,28 +1166,53 @@ void main() {
     float mudMask = 0.0;
     bool isEmissiveLit = max(pc.emissiveColor.r, max(pc.emissiveColor.g, pc.emissiveColor.b)) > 0.05;
     if (pc.emissiveColor.w > 0.5 && scene.vehicleBoundsMax.w > 0.5) {
-        // Articulated rear frame (flag bit 0x80) evaluates dirt/wetness/snow in its own
-        // local geometry space so coatings stay glued across yaw/roll hinge motion.
+        // Articulated rear frame (flag bit 0x80) and quad_walker legs evaluate
+        // dirt/wetness/snow in their own local geometry space so coatings stay glued.
         bool isRearArticulated = ((pc.flags.w & 0x80u) != 0u);
+        bool isWalkerLeg = isRearArticulated && ((pc.flags.w & 0xC0000000u) == 0xC0000000u);
         vec3 vehLocal = isRearArticulated
             ? inLocalPos
             : (scene.vehicleInvWorld * vec4(inWorldPos, 1.0)).xyz;
         vec3 boundsSpan = max(scene.vehicleBoundsMax.xyz - scene.vehicleBoundsMin.xyz, vec3(1.0e-4));
         vec3 uvw = clamp((vehLocal - scene.vehicleBoundsMin.xyz) / boundsSpan, 0.0, 1.0);
         vec2 state = texture(vehicleWetnessSampler, uvw).rg;
-        uint packedWheel = ((pc.flags.w & 0x40u) == 0u) ? ((pc.flags.w >> 24u) & 0xFu) : 0u;
-        bool isRotatingWheel = ((packedWheel >= 1u && packedWheel <= 4u) || pc.flags.z == 3u || pc.flags.z == 4u) && (wheelAxisMode != 2u);
+        uint packedWheel = (!isWalkerLeg && (pc.flags.w & 0x40u) == 0u) ? ((pc.flags.w >> 24u) & 0xFu) : 0u;
+        bool isRotatingWheel = !isWalkerLeg && ((packedWheel >= 1u && packedWheel <= 4u) || pc.flags.z == 3u || pc.flags.z == 4u) && (wheelAxisMode != 2u);
         float rawWetness = state.r;
         float rawMud = state.g;
         vec3 noisePos = vehLocal;
         float sandDustLevel = 0.0;
         float snowCoatLevel = 0.0;
-        bool isTrackedBelt = (!isRotatingWheel) && ((pc.flags.w & 0x30000000u) != 0u);
+        bool isTrackedBelt = (!isWalkerLeg && !isRotatingWheel) && ((pc.flags.w & 0x30000000u) != 0u);
         float beltBand = 0.0;
         float beltClumps = 0.0;
         float beltStreaks = 0.0;
         float beltLinkRecess = 1.0;
-        if (isRotatingWheel) {
+        if (isWalkerLeg) {
+            uint wLegIdx = (pc.flags.w >> 24u) & 0x3u;
+            uint wSegIdx = (pc.flags.w >> 26u) & 0x3u; // 0=hip, 1=upper, 2=lower, 3=foot
+            // Offset noise uniquely per leg & segment in node-local space (zero swimming).
+            noisePos = inLocalPos + vec3(float(wLegIdx) * 3.17, float(wSegIdx) * 2.31, 0.0);
+            // Rigid segment-local height above sole (exact joint match at 0.1400, 1.1193, 1.4800 m)
+            // so both the mud gradient and wet/washed waterline stay glued to the leg mesh during stepping.
+            float segBaseY = (wSegIdx == 3u) ? 0.1400 : ((wSegIdx == 2u) ? 1.1193 : 1.4800);
+            float localLegY = max(0.0, inLocalPos.y + segBaseY);
+            float heightGrad = mix(1.0, 0.34, smoothstep(0.05, 1.65, localLegY));
+            // Permanent washed zone below washedH (wheelOuterMud / wheelCleanInnerR) vs.
+            // preserved unwashed upper leg (wheelInnerMud / sandDust); temporary wetness dries slowly.
+            float washedH = scene.snowCoat[wLegIdx];
+            float lineNoise = (washedH > 0.01) ? ((fbm3D(noisePos * 5.0) - 0.5) * 0.05) : 0.0;
+            float underWaterline = (washedH > 0.01)
+                ? (1.0 - smoothstep(washedH - 0.04, washedH + 0.04, localLegY + lineNoise))
+                : 0.0;
+            float legDirt = mix(scene.wheelInnerMud[wLegIdx], scene.wheelOuterMud[wLegIdx], underWaterline);
+            float legSand = mix(scene.sandDust[wLegIdx], scene.wheelCleanInnerR[wLegIdx], underWaterline);
+            float wetMask = pow(underWaterline, 1.25);
+            rawMud = clamp(legDirt * heightGrad, 0.0, 1.0);
+            rawWetness = clamp(scene.wheelWetness[wLegIdx] * wetMask, 0.0, 1.0);
+            sandDustLevel = clamp(legSand * heightGrad, 0.0, 1.0);
+            snowCoatLevel = 0.0;
+        } else if (isRotatingWheel) {
             int wheelIdx = 0;
             if (packedWheel >= 1u && packedWheel <= 4u) {
                 wheelIdx = int(packedWheel - 1u);

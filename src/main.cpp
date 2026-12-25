@@ -3558,11 +3558,38 @@ int main(int argc, char** argv) {
         }
         if (!physicsWorld || !physicsWorld->isPaused()) {
             windSystem.update(deltaSeconds);
+            // Single per-frame drain of quad_walker foot events drives BOTH lagoon waves and footstep particles.
+            std::vector<offroad::physics::QuadWalkerFootEvent> walkerEventsThisFrame;
+            if (physicsWorld && physicsWorld->hasChassisBody() && physicsWorld->isWalkerVehicle()) {
+                walkerEventsThisFrame = physicsWorld->consumeWalkerFootEvents();
+                for (const auto& ev : walkerEventsThisFrame) {
+                    const float fx = ev.foot_sole_world[0];
+                    const float fy = ev.foot_sole_world[1];
+                    const float fz = ev.foot_sole_world[2];
+                    const auto iceS = lagoonIceSystem.sampleAt(fx, fz);
+                    const bool onSolidIce = waterLagoonConfig.enabled && iceS.in_domain &&
+                        iceS.supportsLoadKg(activeSlot().spec.mass_kg);
+                    const bool inWater = waterLagoonConfig.enabled && !onSolidIce &&
+                        fy <= waterLagoonConfig.water_level_y + 0.08f;
+                    const float sandF = offroad::world::getSandFactor(fx, fz);
+                    if (!onSolidIce && !inWater) {
+                        if (ev.is_touchdown) {
+                            const float amp = std::clamp(0.35f + std::abs(ev.vertical_vel_mps) * 0.25f, 0.35f, 1.0f);
+                            tireMudSystem.spawnFootBurst(ev.foot_sole_world, ev.foot_forward_xz, sandF, amp, 5, 0, true);
+                        } else if (ev.is_liftoff) {
+                            const float amp = std::clamp(0.22f + ev.horiz_speed_mps * 0.12f, 0.22f, 0.70f);
+                            tireMudSystem.spawnFootBurst(ev.foot_sole_world, ev.foot_forward_xz, sandF, amp, 3, 0, false);
+                        } else if (ev.is_slip_smear) {
+                            const float amp = std::clamp(0.18f + ev.horiz_speed_mps * 0.10f, 0.18f, 0.55f);
+                            tireMudSystem.spawnFootBurst(ev.foot_sole_world, ev.foot_forward_xz, sandF, amp, 2, 0, false);
+                        }
+                    }
+                }
+            }
             if (waterLagoonConfig.enabled) {
                 lagoonWakeWaveTimerSec += std::clamp(deltaSeconds, 0.0f, 0.10f);
                 if (physicsWorld && physicsWorld->hasChassisBody() && physicsWorld->isWalkerVehicle()) {
-                    const auto walkerEvents = physicsWorld->consumeWalkerFootEvents();
-                    for (const auto& ev : walkerEvents) {
+                    for (const auto& ev : walkerEventsThisFrame) {
                         if (!ev.is_touchdown && !ev.is_liftoff) {
                             continue;
                         }
@@ -3820,6 +3847,13 @@ int main(int argc, char** argv) {
         if (appState == offroad::app::AppState::Playing && physicsWorld && !physicsWorld->isPaused()) {
             physicsWorld->setSteeringTarget(steeringTarget);
             physicsWorld->setDriveTarget(driveTarget);
+            if (physicsWorld->isWalkerVehicle()) {
+                const auto& pdWalker = precipitationSystem.diagnostics();
+                const float walkerRainWet = (pdWalker.intensity > 0.0f && pdWalker.rain_weight > 0.0f)
+                    ? (pdWalker.intensity * pdWalker.rain_weight)
+                    : 0.0f;
+                physicsWorld->setWalkerWeather(windSystem.state().air_temperature_c, walkerRainWet);
+            }
             if (benchmarkRunner.has_value()) {
                 const auto tPhysStart = std::chrono::steady_clock::now();
                 if (!physicsWorld->stepFixed(offroad::app::BenchmarkRunner::kFixedStepSeconds)) {
@@ -4477,7 +4511,9 @@ int main(int argc, char** argv) {
             std::memcpy(sceneUniforms.inv_proj, invProj.data(), sizeof(sceneUniforms.inv_proj));
 
             const std::array<float, 16> chassisWorld = activeVehicle()
-                ? activeVehicle()->nodeWorldMatrix(0)
+                ? (activeSlot().spec.is_walker
+                    ? activeVehicle()->rootMatrix()
+                    : activeVehicle()->nodeWorldMatrix(0))
                 : std::array<float, 16>{
                     1.0f, 0.0f, 0.0f, 0.0f,
                     0.0f, 1.0f, 0.0f, 0.0f,
@@ -4510,6 +4546,7 @@ int main(int argc, char** argv) {
             sceneUniforms.vehicle_bounds_max[2] = vehicleWetnessMax[2];
             sceneUniforms.vehicle_bounds_max[3] = (activeVehicle() && vehicleWetness.image != VK_NULL_HANDLE) ? 1.0f : 0.0f;
 
+            bool walkerCoatActive = false;
             if (activeVehicle() && frameIdx < vehicleWetness.staging_buffers.size()) {
                 const auto& precipDiagWet = precipitationSystem.diagnostics();
                 const auto& vtWet = cachedTelemetry;
@@ -4554,7 +4591,132 @@ int main(int argc, char** argv) {
                 coatIn.mud_particles = tireMudSystem.particles();
                 coatIn.dirt_clod_shatters = dirtClodSystem.lastShatterEvents();
 
-                if (vehicleSurfaceCoat.update(coatIn) || wetnessUploadNeeded) {
+                if (activeSlot().spec.is_walker && physicsWorld && physicsWorld->isWalkerVehicle()) {
+                    const auto wDiag = physicsWorld->walkerDiagnostics();
+                    const auto& dState = wDiag.dirt_state;
+                    walkerCoatActive =
+                        (dState.chassis_lower.dirt + dState.chassis_lower.sand + dState.chassis_lower.wetness > 0.005f) ||
+                        (dState.chassis_upper.dirt + dState.chassis_upper.sand + dState.chassis_upper.wetness > 0.005f);
+                    for (std::size_t li = 0; li < 4 && !walkerCoatActive; ++li) {
+                        for (std::size_t si = 0; si < 4; ++si) {
+                            const auto& s = dState.legs[li][si];
+                            if (s.dirt + s.sand + s.wetness > 0.005f) {
+                                walkerCoatActive = true;
+                                break;
+                            }
+                        }
+                    }
+                    static std::vector<std::uint8_t> walkerBytes(
+                        offroad::world::VehicleSurfaceCoatSystem::kVoxelCount * 2u,
+                        std::uint8_t{0}
+                    );
+                    constexpr std::uint32_t kW = offroad::world::VehicleSurfaceCoatSystem::kWidth;
+                    constexpr std::uint32_t kH = offroad::world::VehicleSurfaceCoatSystem::kHeight;
+                    constexpr std::uint32_t kD = offroad::world::VehicleSurfaceCoatSystem::kDepth;
+                    // Lock voxel bounds to quad_walker's rest-frame hull+leg envelope so pitch/heave
+                    // or leg swing never shifts UVW slices vertically across the yellow hazard strip.
+                    const std::array<float, 3> walkerMin{-1.25f, -0.05f, -2.45f};
+                    const std::array<float, 3> walkerMax{ 1.25f,  2.60f,  2.45f};
+                    sceneUniforms.vehicle_bounds_min[0] = walkerMin[0];
+                    sceneUniforms.vehicle_bounds_min[1] = walkerMin[1];
+                    sceneUniforms.vehicle_bounds_min[2] = walkerMin[2];
+                    sceneUniforms.vehicle_bounds_max[0] = walkerMax[0];
+                    sceneUniforms.vehicle_bounds_max[1] = walkerMax[1];
+                    sceneUniforms.vehicle_bounds_max[2] = walkerMax[2];
+
+                    const float avgFootMud = 0.25f * (
+                        dState.legs[0][3].dirt + dState.legs[0][3].sand +
+                        dState.legs[1][3].dirt + dState.legs[1][3].sand +
+                        dState.legs[2][3].dirt + dState.legs[2][3].sand +
+                        dState.legs[3][3].dirt + dState.legs[3][3].sand
+                    );
+                    const float avgFootWet = 0.25f * (
+                        dState.legs[0][3].wetness + dState.legs[1][3].wetness +
+                        dState.legs[2][3].wetness + dState.legs[3][3].wetness
+                    );
+                    const float avgLowerMud = 0.25f * (
+                        dState.legs[0][2].dirt + dState.legs[0][2].sand +
+                        dState.legs[1][2].dirt + dState.legs[1][2].sand +
+                        dState.legs[2][2].dirt + dState.legs[2][2].sand +
+                        dState.legs[3][2].dirt + dState.legs[3][2].sand
+                    );
+                    const float avgLowerWet = 0.25f * (
+                        dState.legs[0][2].wetness + dState.legs[1][2].wetness +
+                        dState.legs[2][2].wetness + dState.legs[3][2].wetness
+                    );
+                    const float avgUpperMud = 0.25f * (
+                        dState.legs[0][1].dirt + dState.legs[0][1].sand +
+                        dState.legs[1][1].dirt + dState.legs[1][1].sand +
+                        dState.legs[2][1].dirt + dState.legs[2][1].sand +
+                        dState.legs[3][1].dirt + dState.legs[3][1].sand
+                    );
+                    const float avgUpperWet = 0.25f * (
+                        dState.legs[0][1].wetness + dState.legs[1][1].wetness +
+                        dState.legs[2][1].wetness + dState.legs[3][1].wetness
+                    );
+                    const float lowChMud = std::clamp(dState.chassis_lower.dirt + dState.chassis_lower.sand, 0.0f, 1.0f);
+                    const float upChMud = std::clamp(dState.chassis_upper.dirt + dState.chassis_upper.sand, 0.0f, 1.0f);
+                    const float spanY = walkerMax[1] - walkerMin[1];
+                    auto smooth01 = [](float edge0, float edge1, float v) noexcept -> float {
+                        const float t = std::clamp((v - edge0) / std::max(1.0e-4f, edge1 - edge0), 0.0f, 1.0f);
+                        return t * t * (3.0f - 2.0f * t);
+                    };
+                    // Smooth monotonic height profile aligned to quad_walker.glb rest Y bounds:
+                    //   foot [0.00..0.23], lower [0.05..1.27], upper [0.98..1.63],
+                    //   chassis belly [1.20..1.46], yellow hazard strip & hip [1.46..1.72],
+                    //   upper olive armor & roof rack [1.72..2.58].
+                    // Smooth variation here lets static_mesh.frag's continuous 3D FBM noise
+                    // provide organic blotchy breakup without high-frequency voxel jumping.
+                    for (std::uint32_t z = 0; z < kD; ++z) {
+                        const float zNorm = (static_cast<float>(z) + 0.5f) / static_cast<float>(kD);
+                        const float zWave = 0.5f + 0.5f * std::sin(zNorm * 12.56637f);
+                        for (std::uint32_t y = 0; y < kH; ++y) {
+                            const float localY = walkerMin[1] + (static_cast<float>(y) + 0.5f) / static_cast<float>(kH) * spanY;
+                            float baseMud = 0.0f;
+                            float baseWet = 0.0f;
+                            if (localY < 0.25f) {
+                                baseMud = avgFootMud;
+                                baseWet = avgFootWet;
+                            } else if (localY < 1.05f) {
+                                const float t = smooth01(0.25f, 1.05f, localY);
+                                baseMud = avgFootMud * (1.0f - t) + avgLowerMud * t;
+                                baseWet = avgFootWet * (1.0f - t) + avgLowerWet * t;
+                            } else if (localY < 1.28f) {
+                                const float t = smooth01(1.05f, 1.28f, localY);
+                                baseMud = avgLowerMud * (1.0f - t) + std::max(avgUpperMud, lowChMud) * t;
+                                baseWet = avgLowerWet * (1.0f - t) + std::max(avgUpperWet, dState.chassis_lower.wetness) * t;
+                            } else if (localY < 1.46f) {
+                                const float t = smooth01(1.28f, 1.46f, localY);
+                                baseMud = lowChMud * (1.0f - 0.35f * t);
+                                baseWet = dState.chassis_lower.wetness * (1.0f - 0.35f * t);
+                            } else if (localY < 1.72f) {
+                                const float t = smooth01(1.46f, 1.72f, localY);
+                                baseMud = (lowChMud * 0.65f) * (1.0f - t) + upChMud * t;
+                                baseWet = (dState.chassis_lower.wetness * 0.65f) * (1.0f - t) + dState.chassis_upper.wetness * t;
+                            } else {
+                                const float roofFade = 1.0f - 0.85f * smooth01(1.72f, 2.45f, localY);
+                                baseMud = upChMud * roofFade;
+                                baseWet = dState.chassis_upper.wetness * (1.0f - 0.40f * smooth01(1.72f, 2.45f, localY));
+                            }
+                            for (std::uint32_t x = 0; x < kW; ++x) {
+                                const float xNorm = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);
+                                const float xEdge = 0.88f + 0.12f * std::abs(xNorm * 2.0f - 1.0f);
+                                const float gentleVar = 0.92f + 0.08f * zWave * xEdge;
+                                const float m = std::clamp(baseMud * gentleVar, 0.0f, 1.0f);
+                                const float w = std::clamp(baseWet * (0.94f + 0.06f * zWave), 0.0f, 1.0f);
+                                const std::size_t idx = (static_cast<std::size_t>(z) * kH * kW + static_cast<std::size_t>(y) * kW + x) * 2u;
+                                walkerBytes[idx + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
+                                walkerBytes[idx + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
+                            }
+                        }
+                    }
+                    wetnessUploadNeeded = true;
+                    std::string wetUploadErr;
+                    (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
+                        walkerBytes,
+                        wetUploadErr
+                    );
+                } else if (vehicleSurfaceCoat.update(coatIn) || wetnessUploadNeeded) {
                     wetnessUploadNeeded = true;
                     std::string wetUploadErr;
                     (void)vehicleWetness.staging_buffers[frameIdx].uploadHostDataPersistent(
@@ -4582,13 +4744,30 @@ int main(int argc, char** argv) {
                 rearChassisInvWorld[14] = -(rearChassisInvWorld[2] * rtx + rearChassisInvWorld[6] * rty + rearChassisInvWorld[10] * rtz);
                 rearChassisInvWorld[15] = 1.0f;
             }
+            const auto walkerDiagForUniforms =
+                (activeSlot().spec.is_walker && physicsWorld && physicsWorld->isWalkerVehicle())
+                    ? physicsWorld->walkerDiagnostics()
+                    : offroad::physics::QuadWalkerDiagnostics{};
             for (std::size_t w = 0; w < 4; ++w) {
-                    sceneUniforms.wheel_inner_mud[w] = vehicleSurfaceCoat.wheelInnerMud()[w];
-                    sceneUniforms.wheel_outer_mud[w] = vehicleSurfaceCoat.wheelOuterMud()[w];
-                    sceneUniforms.wheel_wetness[w] = vehicleSurfaceCoat.wheelWetness()[w];
-                    sceneUniforms.wheel_clean_inner_r[w] = vehicleSurfaceCoat.wheelCleanInnerR()[w];
-                    sceneUniforms.sand_dust[w] = vehicleSurfaceCoat.wheelSandDust()[w];
-                    sceneUniforms.snow_coat[w] = vehicleSurfaceCoat.wheelSnowCoat()[w];
+                    if (activeSlot().spec.is_walker && physicsWorld && physicsWorld->isWalkerVehicle()) {
+                        const auto& dState = walkerDiagForUniforms.dirt_state;
+                        const auto& dLegs = dState.legs[w];
+                        // Separate permanent washed-zone dirt/sand (dLegs[3]) from unwashed upper-leg
+                        // dirt/sand, anchored in segment-local height above sole via snow_coat[w].
+                        sceneUniforms.wheel_outer_mud[w] = std::clamp(dLegs[3].dirt, 0.0f, 1.0f);
+                        sceneUniforms.wheel_inner_mud[w] = std::clamp(dState.leg_unwashed_dirt[w], 0.0f, 1.0f);
+                        sceneUniforms.wheel_wetness[w] = std::clamp(dLegs[3].wetness, 0.0f, 1.0f);
+                        sceneUniforms.sand_dust[w] = std::clamp(dState.leg_unwashed_sand[w], 0.0f, 1.0f);
+                        sceneUniforms.wheel_clean_inner_r[w] = std::clamp(dLegs[3].sand, 0.0f, 1.0f);
+                        sceneUniforms.snow_coat[w] = std::clamp(dState.leg_washed_height_m[w], 0.0f, 1.72f);
+                    } else {
+                        sceneUniforms.wheel_inner_mud[w] = vehicleSurfaceCoat.wheelInnerMud()[w];
+                        sceneUniforms.wheel_outer_mud[w] = vehicleSurfaceCoat.wheelOuterMud()[w];
+                        sceneUniforms.wheel_wetness[w] = vehicleSurfaceCoat.wheelWetness()[w];
+                        sceneUniforms.wheel_clean_inner_r[w] = vehicleSurfaceCoat.wheelCleanInnerR()[w];
+                        sceneUniforms.sand_dust[w] = vehicleSurfaceCoat.wheelSandDust()[w];
+                        sceneUniforms.snow_coat[w] = vehicleSurfaceCoat.wheelSnowCoat()[w];
+                    }
                     if (auto* vHier = activeVehicle(); vHier && vehicleWheelNodeIndices[w].has_value()) {
                         const auto& wMat = vHier->nodeWorldMatrix(*vehicleWheelNodeIndices[w]);
                         const auto& lc = vehicleWheelLocalBboxCenter[w];
@@ -4620,7 +4799,8 @@ int main(int argc, char** argv) {
             sceneUniforms.vehicle_bounds_min[3] = frontSnowState.grille_snow_pack;
             sceneUniforms.vehicle_bounds_max[3] =
                 (activeVehicle() && vehicleWetness.image != VK_NULL_HANDLE &&
-                 (vehicleSurfaceCoat.hasActiveWetness() || vehicleSurfaceCoat.hasActiveMud() ||
+                 (walkerCoatActive ||
+                  vehicleSurfaceCoat.hasActiveWetness() || vehicleSurfaceCoat.hasActiveMud() ||
                   vehicleSurfaceCoat.hasAnyWheelCoat() ||
                   frontSnowState.grille_snow_pack > 0.001f ||
                   frontSnowState.hood_snow_wave > 0.001f ||
@@ -4788,6 +4968,24 @@ int main(int argc, char** argv) {
                 ((prim.light_role == VehicleLightRole::TireRubber) ? 4u : 0u)));
             cmd.push_constants.flags[3] = prim.wheel_axis_mode | prim.pbr_flags;
             if (isVehicle) {
+                if (activeSlot().spec.is_walker && prim.vehicle_node_index.has_value()) {
+                    const auto& legNodes = activeSlot().walker_leg_nodes;
+                    bool matchedLeg = false;
+                    for (std::size_t li = 0; li < 4 && !matchedLeg; ++li) {
+                        for (std::size_t si = 0; si < 4; ++si) {
+                            if (legNodes[li][si] == prim.vehicle_node_index) {
+                                // Node-local mud anchoring: 0x80 (inLocalPos) | 0xC0000000 (isWalkerLeg)
+                                // | legIdx (bits 24..25) | segIdx (bits 26..27: 0=hip,1=upper,2=lower,3=foot).
+                                cmd.push_constants.flags[3] |=
+                                    0x80u | 0xC0000000u |
+                                    (static_cast<std::uint32_t>(li) << 24u) |
+                                    (static_cast<std::uint32_t>(si) << 26u);
+                                matchedLeg = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (activeSlot().spec.is_articulated &&
                     vehicleRearFrameNodeIndex.has_value() &&
                     prim.vehicle_node_index == vehicleRearFrameNodeIndex) {

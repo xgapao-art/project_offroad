@@ -631,6 +631,8 @@ public:
     [[nodiscard]]
     QuadWalkerDiagnostics walkerDiagnostics() const noexcept;
 
+    void setWalkerWeather(float airTempC, float rainIntensity) noexcept;
+
     [[nodiscard]]
     bool wheelHasContact(std::size_t wheelIndex) const noexcept;
 

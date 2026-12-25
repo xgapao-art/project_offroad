@@ -428,12 +428,13 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
             int wWritten = std::snprintf(
                 text_buf_.data() + textLen,
                 text_buf_.size() - textLen,
-                "\nWALKER: mode=TROT freq=%.2fHz stride=%.2fm stepH=%.2fm grnd=%d/4 v=%.2fm/s",
+                "\nWALKER: mode=TROT freq=%.2fHz stride=%.2fm stepH=%.2fm grnd=%d/4 v=%.2fm/s dirt=%.0f%%",
                 wd.gait_freq_hz,
                 wd.stride_length_m,
                 wd.step_height_m,
                 wd.grounded_leg_count,
-                wd.horiz_speed_mps
+                wd.horiz_speed_mps,
+                wd.chassis_dirt * 100.0f
             );
             if (wWritten > 0) {
                 textLen = std::min(
@@ -451,13 +452,14 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
                 wWritten = std::snprintf(
                     text_buf_.data() + textLen,
                     text_buf_.size() - textLen,
-                    "\n  %s %s ph=%.2f drift=%.2fm ik=%.0f%% comp=%.2f%s",
+                    "\n  %s %s ph=%.2f drift=%.2fm ik=%.0f%% comp=%.2f dirt=%.0f%%%s",
                     kLegLabels[li],
                     ld.swinging ? "SWING " : "STANCE",
                     ld.phase,
                     ld.anchor_drift_m,
                     ld.ik_reach_pct,
                     ld.last_compaction,
+                    ld.dirt_amount * 100.0f,
                     subBuf
                 );
                 if (wWritten > 0) {

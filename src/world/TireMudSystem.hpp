@@ -86,6 +86,17 @@ public:
     void reset() noexcept;
     void update(const TireMudInput& input, float deltaSeconds) noexcept;
 
+    /// Additive discrete burst emitter for bipedal/quadruped footstep events (leaves update() untouched).
+    void spawnFootBurst(
+        const std::array<float, 3>& posWorld,
+        const std::array<float, 2>& forwardXZ,
+        float sandFactor,
+        float intensity,
+        int clodCount,
+        int dustCount,
+        bool isRadialPuff
+    ) noexcept;
+
     [[nodiscard]] std::size_t activeCount() const noexcept;
     [[nodiscard]] const std::array<MudClodParticle, kMaxParticles>& particles() const noexcept;
     [[nodiscard]] const std::array<SmokeParticle, kMaxDustClouds>& dustClouds() const noexcept;

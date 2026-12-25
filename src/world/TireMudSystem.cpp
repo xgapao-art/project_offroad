@@ -479,4 +479,73 @@ std::size_t TireMudSystem::activeDustCloudCount() const noexcept { return active
 std::uint64_t TireMudSystem::totalEmittedCount() const noexcept { return total_emitted_count_; }
 const TireMudConfig& TireMudSystem::config() const noexcept { return config_; }
 
+void TireMudSystem::spawnFootBurst(
+    const std::array<float, 3>& posWorld,
+    const std::array<float, 2>& forwardXZ,
+    float sandFactor,
+    float intensity,
+    int clodCount,
+    int dustCount,
+    bool isRadialPuff
+) noexcept {
+    const float clampedInt = std::clamp(sanitizeFinite(intensity, 0.4f), 0.10f, 1.0f);
+    const float sandF = std::clamp(sanitizeFinite(sandFactor, 0.0f), 0.0f, 1.0f);
+    const float fLen = std::hypot(forwardXZ[0], forwardXZ[1]);
+    const float fwdX = (fLen > 1.0e-4f) ? (forwardXZ[0] / fLen) : 0.0f;
+    const float fwdZ = (fLen > 1.0e-4f) ? (forwardXZ[1] / fLen) : -1.0f;
+    const float rightX = -fwdZ;
+    const float rightZ = fwdX;
+
+    for (int i = 0; i < clodCount; ++i) {
+        const std::size_t idx = acquireSlot();
+        const bool wasActive = particles_[idx].active;
+        const float r0 = nextUnitFloat(prng_state_);
+        const float r1 = nextUnitFloat(prng_state_);
+        const float r2 = nextUnitFloat(prng_state_);
+        const float r3 = nextUnitFloat(prng_state_);
+
+        float vx = 0.0f;
+        float vz = 0.0f;
+        if (isRadialPuff) {
+            const float angle = r0 * 6.2831853f;
+            const float spd = (0.55f + 1.35f * clampedInt) * (0.65f + 0.70f * r1);
+            vx = std::cos(angle) * spd;
+            vz = std::sin(angle) * spd;
+        } else {
+            // Kick slightly backward opposite foot_forward_xz.
+            const float backSpd = (0.9f + 1.6f * clampedInt) * (0.7f + 0.6f * r1);
+            const float latSpd = (r0 - 0.5f) * (0.7f + 0.8f * clampedInt);
+            vx = -fwdX * backSpd + rightX * latSpd;
+            vz = -fwdZ * backSpd + rightZ * latSpd;
+        }
+        const float vy = (0.9f + 1.4f * clampedInt) * (0.65f + 0.65f * r2);
+
+        MudClodParticle& p = particles_[idx];
+        p.active = true;
+        p.settled = false;
+        p.pos = {
+            posWorld[0] + (r0 - 0.5f) * 0.24f,
+            posWorld[1] + 0.04f + 0.04f * r2,
+            posWorld[2] + (r1 - 0.5f) * 0.24f
+        };
+        p.vel = {vx, vy, vz};
+        p.age_sec = 0.0f;
+        p.max_lifetime_sec = 0.55f + 0.55f * r3;
+        p.settled_age_sec = 0.0f;
+        p.size_m = 0.024f + 0.028f * r2 * (0.6f + 0.4f * clampedInt);
+        p.rotation_rad = r0 * 6.2831853f;
+        p.angular_vel_rad_s = (r3 - 0.5f) * 14.0f;
+        p.shade = 0.30f + 0.40f * r1;
+        p.seed = r2;
+        p.sand_factor = sandF;
+        if (!wasActive) {
+            ++active_count_;
+        }
+        ++total_emitted_count_;
+    }
+
+    // Dust/smoke cloud puffs intentionally disabled for walker foot bursts (keep flying dirt clods only).
+    (void)dustCount;
+}
+
 } // namespace offroad::world

@@ -83,6 +83,8 @@ struct PhysicsWorld::Impl {
     std::vector<QuadWalkerFootEvent> pending_walker_foot_events{};
     std::array<float, 4> walker_last_compaction{};
     std::array<float, 4> walker_water_submersion_m{};
+    float walker_air_temp_c = 10.0f;
+    float walker_rain_intensity = 0.0f;
     std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
     std::array<float, 2> track_scroll_dist_m{0.0f, 0.0f};
     std::array<float, 2> track_ratio{1.0f, 1.0f};
@@ -1439,6 +1441,68 @@ bool PhysicsWorld::stepFixed(float dt) {
                 ws.wheels[li].speed_mps = (sub > 0.0f) ? speed : 0.0f;
             }
             impl_->water_interaction = ws;
+        }
+
+        // Update per-segment walker dirt/sand/wetness coating and water wash-off.
+        {
+            QuadWalkerDirtInput dirtIn{};
+            dirtIn.dt = dt;
+            dirtIn.horiz_speed_mps = std::hypot(linVel.GetX(), linVel.GetZ());
+            dirtIn.air_temperature_c = impl_->walker_air_temp_c;
+            dirtIn.rain_intensity = impl_->walker_rain_intensity;
+            if (impl_->water_config.enabled) {
+                const float rx = rootMat[12];
+                const float ry = rootMat[13];
+                const float rz = rootMat[14];
+                const bool chInWater =
+                    rx >= impl_->water_config.world_min_x &&
+                    rx <= impl_->water_config.world_min_x + impl_->water_config.world_size_x &&
+                    rz >= impl_->water_config.world_min_z &&
+                    rz <= impl_->water_config.world_min_z + impl_->water_config.world_size_z;
+                bool chOnIce = false;
+                if (impl_->ice_system && chInWater) {
+                    const auto iceS = impl_->ice_system->sampleAt(rx, rz);
+                    chOnIce = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg);
+                }
+                if (chInWater && !chOnIce) {
+                    const float wY = impl_->water_config.water_level_y;
+                    dirtIn.chassis_belly_submersion_m = std::max(0.0f, wY - (ry + 1.20f));
+                    dirtIn.chassis_upper_submersion_m = std::max(0.0f, wY - (ry + 1.65f));
+                }
+            }
+            for (std::size_t ei = 0; ei < walkerOut.foot_event_count; ++ei) {
+                const auto& ev = walkerOut.foot_events[ei];
+                if (ev.leg_index < 4) {
+                    if (ev.is_touchdown) dirtIn.touchdown_event[ev.leg_index] = true;
+                    if (ev.is_slip_smear) dirtIn.slip_event[ev.leg_index] = true;
+                }
+            }
+            const auto& wLegs = impl_->walker_controller.legs();
+            for (std::size_t li = 0; li < 4; ++li) {
+                const float fx = wLegs[li].foot_world_sole[0];
+                const float fy = wLegs[li].foot_world_sole[1];
+                const float fz = wLegs[li].foot_world_sole[2];
+                dirtIn.sand_factor[li] = offroad::world::getSandFactor(fx, fz);
+                dirtIn.snow_depth_m[li] = impl_->snow_system
+                    ? impl_->snow_system->sampleAt(fx, fz).effective_depth_m
+                    : 0.0f;
+                const float rawSubM = impl_->walker_water_submersion_m[li];
+                dirtIn.water_submersion_m[li] = (rawSubM > 0.0f && impl_->water_config.enabled)
+                    ? QuadWalkerController::computeBentLegWaterlineHeightM(
+                          impl_->water_config.water_level_y,
+                          fy,
+                          wLegs[li].knee_world_y,
+                          wLegs[li].hip_world_y,
+                          dirtIn.horiz_speed_mps,
+                          impl_->walker_controller.geometry()
+                      )
+                    : 0.0f;
+                if (impl_->ice_system) {
+                    const auto iceS = impl_->ice_system->sampleAt(fx, fz);
+                    dirtIn.on_solid_ice[li] = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg);
+                }
+            }
+            impl_->walker_controller.updateDirt(dirtIn);
         }
     }
 
@@ -2849,6 +2913,14 @@ QuadWalkerDiagnostics PhysicsWorld::walkerDiagnostics() const noexcept {
         diag.legs[i].water_submersion_m = impl_->walker_water_submersion_m[i];
     }
     return diag;
+}
+
+void PhysicsWorld::setWalkerWeather(float airTempC, float rainIntensity) noexcept {
+    if (!impl_ || !impl_->is_walker) {
+        return;
+    }
+    impl_->walker_air_temp_c = airTempC;
+    impl_->walker_rain_intensity = std::clamp(rainIntensity, 0.0f, 1.0f);
 }
 
 bool PhysicsWorld::wheelHasContact(std::size_t wheelIndex) const noexcept {

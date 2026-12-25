@@ -75,6 +75,39 @@ struct QuadWalkerLegDiagnostics {
     float ik_reach_pct = 0.0f;       // dist / (upper_len + lower_len) * 100
     float last_compaction = 0.0f;    // last stamped footprint compaction [0, 1]
     float water_submersion_m = 0.0f; // meters below water_level_y (0 if dry)
+    float dirt_amount = 0.0f;        // combined foot dirt+sand [0, 1]
+};
+
+struct QuadWalkerDirtSegment {
+    float dirt = 0.0f;
+    float sand = 0.0f;
+    float wetness = 0.0f;
+};
+
+struct QuadWalkerDirtState {
+    // [leg: fl,fr,rl,rr][segment: hip,upper,lower,foot]
+    std::array<std::array<QuadWalkerDirtSegment, 4>, 4> legs{};
+    std::array<float, 4> leg_washed_height_m{}; // highest waterline reached per leg above foot sole (segment-local)
+    std::array<float, 4> leg_unwashed_dirt{};   // dirt above leg_washed_height_m (preserved when lower leg washes)
+    std::array<float, 4> leg_unwashed_sand{};   // sand above leg_washed_height_m (preserved when lower leg washes)
+    QuadWalkerDirtSegment chassis_lower{}; // belly/skirts/bumpers (y ~1.20-1.55 m)
+    QuadWalkerDirtSegment chassis_upper{}; // upper hull/roof rack (y ~1.55-2.20 m)
+    QuadWalkerDirtSegment chassis{};       // summary alias for HUD
+};
+
+struct QuadWalkerDirtInput {
+    float dt = 1.0f / 60.0f;
+    float horiz_speed_mps = 0.0f;
+    float air_temperature_c = 10.0f;
+    float rain_intensity = 0.0f;
+    float chassis_belly_submersion_m = 0.0f;
+    float chassis_upper_submersion_m = 0.0f;
+    std::array<float, 4> sand_factor{};
+    std::array<float, 4> snow_depth_m{};
+    std::array<float, 4> water_submersion_m{};
+    std::array<bool, 4> touchdown_event{};
+    std::array<bool, 4> slip_event{};
+    std::array<bool, 4> on_solid_ice{};
 };
 
 struct QuadWalkerDiagnostics {
@@ -84,7 +117,9 @@ struct QuadWalkerDiagnostics {
     float step_height_m = 0.0f;
     int grounded_leg_count = 0;
     float horiz_speed_mps = 0.0f;
+    float chassis_dirt = 0.0f;
     std::array<QuadWalkerLegDiagnostics, 4> legs{};
+    QuadWalkerDirtState dirt_state{};
 };
 
 struct QuadWalkerLegState {
@@ -108,6 +143,8 @@ struct QuadWalkerLegState {
     float anchor_drift_m = 0.0f;
     std::array<float, 3> ground_normal{0.0f, 1.0f, 0.0f};
     std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
+    float knee_world_y = 1.119272f;
+    float hip_world_y = 1.4800f;
     QuadWalkerLegIkAngles ik{};
 };
 
@@ -178,6 +215,21 @@ public:
     [[nodiscard]] float gaitPhase() const noexcept { return gait_phase_; }
     [[nodiscard]] float currentForwardSpeedMps() const noexcept { return forward_speed_mps_; }
     [[nodiscard]] const QuadWalkerDiagnostics& diagnostics() const noexcept { return last_diag_; }
+    [[nodiscard]] const QuadWalkerDirtState& dirtState() const noexcept { return dirt_state_; }
+
+    /// Maps actual world water_level_y across a bent leg's (sole, ankle, knee, hip) world Y
+    /// heights into segment-local leg height [0, 1.72 m] matching static_mesh.frag localLegY.
+    [[nodiscard]] static float computeBentLegWaterlineHeightM(
+        float waterLevelY,
+        float soleWorldY,
+        float kneeWorldY,
+        float hipWorldY,
+        float horizSpeedMps = 0.0f,
+        const QuadWalkerGeometry& geom = {}
+    ) noexcept;
+
+    /// Updates per-segment dirt/sand/wetness accumulation and water wash-off.
+    void updateDirt(const QuadWalkerDirtInput& input) noexcept;
 
     /// Analytical 2-bone IK solver for a single leg given ankle target in hip-yaw local space.
     [[nodiscard]] static QuadWalkerLegIkAngles solveLegIk(
@@ -201,6 +253,7 @@ private:
     QuadWalkerGeometry geom_{};
     std::array<QuadWalkerLegState, 4> legs_{};
     QuadWalkerDiagnostics last_diag_{};
+    QuadWalkerDirtState dirt_state_{};
     float gait_phase_ = 0.0f;
     float forward_speed_mps_ = 0.0f;
     bool initialized_ = false;

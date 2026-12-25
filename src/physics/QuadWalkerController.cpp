@@ -148,6 +148,7 @@ Vec3 nominalFootLocalOffsetInHip(const QuadWalkerGeometry& geom, std::size_t leg
 void QuadWalkerController::reset(const Mat4& chassisWorldMatrix) {
     gait_phase_ = 0.0f;
     forward_speed_mps_ = 0.0f;
+    dirt_state_ = QuadWalkerDirtState{};
     initialized_ = true;
 
     const Mat4 chassisNodeWorld = mulMat4(chassisWorldMatrix, makeTranslation({0.0f, geom_.chassis_center_y, 0.0f}));
@@ -182,6 +183,11 @@ void QuadWalkerController::reset(const Mat4& chassisWorldMatrix) {
             nomOff[2]
         };
         legs_[i].ik = solveLegIk(geom_, i, ankleInHip);
+    }
+    const auto resetMats = computeLegWorldMatrices(chassisWorldMatrix);
+    for (std::size_t i = 0; i < 4; ++i) {
+        legs_[i].knee_world_y = resetMats[i].lower[13];
+        legs_[i].hip_world_y = resetMats[i].upper[13];
     }
 }
 
@@ -517,6 +523,8 @@ QuadWalkerStepOutput QuadWalkerController::step(
     // Measure honest anchor drift & exact IK-solved sole positions via forward kinematics.
     const auto solvedMats = computeLegWorldMatrices(rootMat);
     for (std::size_t i = 0; i < 4; ++i) {
+        legs_[i].knee_world_y = solvedMats[i].lower[13];
+        legs_[i].hip_world_y = solvedMats[i].upper[13];
         const Vec3 solvedAnkleWorld{solvedMats[i].foot[12], solvedMats[i].foot[13], solvedMats[i].foot[14]};
         const Vec3 solvedSoleWorld{
             solvedAnkleWorld[0],
@@ -569,6 +577,249 @@ QuadWalkerStepOutput QuadWalkerController::step(
     }
 
     return out;
+}
+
+float QuadWalkerController::computeBentLegWaterlineHeightM(
+    float waterLevelY,
+    float soleWorldY,
+    float kneeWorldY,
+    float hipWorldY,
+    float horizSpeedMps,
+    const QuadWalkerGeometry& geom
+) noexcept {
+    if (waterLevelY <= soleWorldY) {
+        return 0.0f;
+    }
+    const float ankleLocalY = geom.ankle_to_sole_m;                        // 0.1400 m
+    const float kneeLocalY = ankleLocalY - geom.foot_local_offsets[0][1];  // 1.119272 m
+    const float hipLocalY = kneeLocalY - geom.lower_local_offsets[0][1];   // 1.480000 m
+
+    const float ankleWorldY = soleWorldY + ankleLocalY;
+    float localH = 0.0f;
+    if (waterLevelY <= ankleWorldY) {
+        localH = std::clamp(waterLevelY - soleWorldY, 0.0f, ankleLocalY);
+    } else {
+        const float effectiveKneeY = std::max(ankleWorldY + 0.05f, kneeWorldY);
+        if (waterLevelY <= effectiveKneeY) {
+            const float t = (waterLevelY - ankleWorldY) / (effectiveKneeY - ankleWorldY);
+            localH = ankleLocalY + t * (kneeLocalY - ankleLocalY);
+        } else {
+            const float effectiveHipY = std::max(effectiveKneeY + 0.05f, hipWorldY);
+            if (waterLevelY <= effectiveHipY) {
+                const float t = (waterLevelY - effectiveKneeY) / (effectiveHipY - effectiveKneeY);
+                localH = kneeLocalY + t * (hipLocalY - kneeLocalY);
+            } else {
+                localH = hipLocalY + (waterLevelY - effectiveHipY);
+            }
+        }
+        // When water reaches the bottom of the upper leg / knee joint while striding,
+        // wading splashes wet/wash slightly higher up the nearly-horizontal upper thigh.
+        if (waterLevelY > effectiveKneeY - 0.12f && horizSpeedMps > 0.10f) {
+            const float kneeTouch = std::clamp((waterLevelY - (effectiveKneeY - 0.12f)) / 0.20f, 0.0f, 1.0f);
+            const float speedFactor = std::clamp(horizSpeedMps / 2.2f, 0.0f, 1.0f);
+            localH += 0.14f * kneeTouch * speedFactor;
+        }
+    }
+    return std::clamp(localH, 0.0f, 1.72f);
+}
+
+void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept {
+    const float dt = std::clamp(input.dt, 0.0f, 0.10f);
+    if (dt <= 0.0f) {
+        return;
+    }
+
+    // Per-segment buildup weights: [hip, upper, lower, foot]
+    constexpr std::array<float, 4> kSegWeight{0.23f, 0.52f, 0.72f, 1.00f};
+    constexpr float kTouchdownGain = 0.068f;   // ~0.38x of 0.18f for gradual realistic buildup
+    constexpr float kSlipGainPerSec = 0.090f;  // ~0.38x of 0.24f
+    constexpr float kSpeedGainPerSec = 0.014f; // ~0.40x of 0.035f
+    constexpr float kFootWashRatePerSec = 0.95f;
+    constexpr float kWetAddRatePerSec = 2.40f;
+
+    // Match VehicleSurfaceCoatSystem evaporation curve exactly (0.04/s baseline at 10 C).
+    const float airTempC = input.air_temperature_c;
+    const float tempDryScale = std::clamp(
+        0.25f + 0.75f * ((airTempC + 10.0f) / 20.0f) + std::max(0.0f, airTempC - 10.0f) * 0.045f,
+        0.15f,
+        3.0f
+    );
+    const float dryRate = 0.04f * tempDryScale;
+    const float rainWet = std::clamp(input.rain_intensity, 0.0f, 1.0f);
+    const float dryStep = dryRate * dt * std::max(0.15f, 1.0f - rainWet * 0.85f);
+
+    const float speedScale = (input.horiz_speed_mps > 0.05f)
+        ? std::clamp(input.horiz_speed_mps / 3.5f, 0.0f, 1.25f)
+        : 0.0f;
+
+    float sumFootDirt = 0.0f;
+    float sumFootSand = 0.0f;
+
+    for (std::size_t li = 0; li < 4; ++li) {
+        const float subM = std::max(0.0f, input.water_submersion_m[li]);
+        if (subM > 0.01f) {
+            const float clampedSub = std::min(subM, 1.72f);
+            // If a previous wade has already dried and the lower leg re-soiled on dry land,
+            // a new shallower dip establishes a fresh waterline at the new depth.
+            const auto& footPrev = dirt_state_.legs[li][3];
+            if (clampedSub < dirt_state_.leg_washed_height_m[li] &&
+                footPrev.wetness < 0.05f &&
+                (footPrev.dirt + footPrev.sand) > 0.12f) {
+                dirt_state_.leg_washed_height_m[li] = clampedSub;
+            } else {
+                dirt_state_.leg_washed_height_m[li] = std::max(
+                    dirt_state_.leg_washed_height_m[li],
+                    clampedSub
+                );
+            }
+        }
+        const float sandF = std::clamp(input.sand_factor[li], 0.0f, 1.0f);
+        const float snowM = std::max(0.0f, input.snow_depth_m[li]);
+        const bool canSoil = !input.on_solid_ice[li] && (subM <= 0.01f) && (snowM <= 0.04f);
+
+        float baseAdd = 0.0f;
+        if (canSoil) {
+            if (input.touchdown_event[li]) {
+                baseAdd += kTouchdownGain;
+            }
+            if (input.slip_event[li]) {
+                baseAdd += kSlipGainPerSec * dt;
+            }
+            if (speedScale > 0.0f && legs_[li].grounded) {
+                baseAdd += kSpeedGainPerSec * speedScale * dt;
+            }
+        }
+        const float dirtAdd = baseAdd * (1.0f - sandF);
+        const float sandAdd = baseAdd * sandF;
+
+        // Track unwashed upper-leg dirt/sand separately so shallow/medium wading
+        // permanently washes below leg_washed_height_m without wiping above it;
+        // once water actually reaches the upper leg (>0.95 m), wash it proportionally.
+        dirt_state_.leg_unwashed_dirt[li] = std::clamp(dirt_state_.leg_unwashed_dirt[li] + dirtAdd, 0.0f, 1.0f);
+        dirt_state_.leg_unwashed_sand[li] = std::clamp(dirt_state_.leg_unwashed_sand[li] + sandAdd, 0.0f, 1.0f);
+        if (subM > 0.95f) {
+            const float upperRamp = std::clamp((subM - 0.95f) / 0.40f, 0.25f, 1.0f);
+            const float upperWash = 0.75f * upperRamp * dt;
+            dirt_state_.leg_unwashed_dirt[li] = std::max(0.0f, dirt_state_.leg_unwashed_dirt[li] - upperWash);
+            dirt_state_.leg_unwashed_sand[li] = std::max(0.0f, dirt_state_.leg_unwashed_sand[li] - upperWash);
+        } else if (input.rain_intensity > 0.01f) {
+            const float rainWash = 0.08f * input.rain_intensity * dt;
+            dirt_state_.leg_unwashed_dirt[li] = std::max(0.0f, dirt_state_.leg_unwashed_dirt[li] - rainWash);
+            dirt_state_.leg_unwashed_sand[li] = std::max(0.0f, dirt_state_.leg_unwashed_sand[li] - rainWash);
+        }
+
+        for (std::size_t si = 0; si < 4; ++si) {
+            auto& seg = dirt_state_.legs[li][si];
+            const float w = kSegWeight[si];
+            seg.dirt = std::clamp(seg.dirt + dirtAdd * w, 0.0f, 1.0f);
+            seg.sand = std::clamp(seg.sand + sandAdd * w, 0.0f, 1.0f);
+
+            // Waterline-limited scalar wash-off per segment:
+            //   foot (si=3): washes when submerged (>0.01m) — represents washed-zone dirt/sand
+            //   lower (si=2): scalar only washes when deeply submerged (>0.85m)
+            //   upper (si=1): washes when >0.95m, hip (si=0): washes when >1.20m
+            const float segSubThreshold =
+                (si == 3) ? 0.01f : ((si == 2) ? 0.85f : ((si == 1) ? 0.95f : 1.20f));
+            const float segWashRate = (si == 3) ? kFootWashRatePerSec : ((si == 2) ? 0.70f : ((si == 1) ? 0.75f : 0.55f));
+            float wash = 0.0f;
+            if (subM > segSubThreshold) {
+                const float subRamp = std::clamp((subM - segSubThreshold) / 0.25f, 0.35f, 1.0f);
+                wash = segWashRate * subRamp * dt;
+            } else if (input.rain_intensity > 0.01f) {
+                wash = 0.08f * input.rain_intensity * dt;
+            }
+            if (subM > 0.01f) {
+                const float wetRamp = std::clamp(subM / 0.20f, 0.45f, 1.0f);
+                seg.wetness = std::clamp(seg.wetness + kWetAddRatePerSec * wetRamp * dt, 0.0f, 1.0f);
+            } else if (input.rain_intensity > 0.01f) {
+                seg.wetness = std::clamp(seg.wetness + 0.22f * input.rain_intensity * dt, 0.0f, 1.0f);
+            } else {
+                // Match VehicleSurfaceCoatSystem drying: temperature/rain-scaled baseline dryStep
+                // plus moving airflow/stride bonus (analogous to wheel rollingDry = angSpeed * 0.12f * dt).
+                const float movingDryStep = (!input.on_solid_ice[li] && input.horiz_speed_mps > 0.10f)
+                    ? (input.horiz_speed_mps * 0.12f * dt)
+                    : 0.0f;
+                seg.wetness = std::max(0.0f, seg.wetness - dryStep - movingDryStep);
+            }
+            if (wash > 0.0f) {
+                seg.dirt = std::max(0.0f, seg.dirt - wash);
+                seg.sand = std::max(0.0f, seg.sand - wash);
+            }
+        }
+
+        const auto& footSeg = dirt_state_.legs[li][3];
+        // Once completely dry and freshly re-soiled to match the unwashed upper zone,
+        // collapse leg_washed_height_m seamlessly with zero visual jump.
+        if (subM <= 0.01f &&
+            dirt_state_.leg_washed_height_m[li] > 0.0f &&
+            footSeg.wetness <= 0.01f &&
+            footSeg.dirt >= dirt_state_.leg_unwashed_dirt[li] - 0.01f &&
+            footSeg.sand >= dirt_state_.leg_unwashed_sand[li] - 0.01f) {
+            dirt_state_.leg_washed_height_m[li] = 0.0f;
+        }
+        sumFootDirt += footSeg.dirt;
+        sumFootSand += footSeg.sand;
+        last_diag_.legs[li].dirt_amount = std::clamp(footSeg.dirt + footSeg.sand, 0.0f, 1.0f);
+    }
+
+    // Chassis lower belly/skirts/bumpers vs. upper armor/roof rack (separate waterline wash-off!).
+    const float avgFootDirt = sumFootDirt * 0.25f;
+    const float avgFootSand = sumFootSand * 0.25f;
+    const float bellySubM = std::max(0.0f, input.chassis_belly_submersion_m);
+    const float upperSubM = std::max(0.0f, input.chassis_upper_submersion_m);
+
+    auto& chLow = dirt_state_.chassis_lower;
+    auto& chUp = dirt_state_.chassis_upper;
+    if (speedScale > 0.0f) {
+        if (bellySubM <= 0.02f) {
+            chLow.dirt = std::clamp(chLow.dirt + 0.026f * avgFootDirt * speedScale * dt, 0.0f, 0.78f);
+            chLow.sand = std::clamp(chLow.sand + 0.026f * avgFootSand * speedScale * dt, 0.0f, 0.78f);
+        }
+        if (upperSubM <= 0.02f) {
+            // Very light dust only on upper armor/roof rack.
+            chUp.dirt = std::clamp(chUp.dirt + 0.004f * avgFootDirt * speedScale * dt, 0.0f, 0.22f);
+            chUp.sand = std::clamp(chUp.sand + 0.004f * avgFootSand * speedScale * dt, 0.0f, 0.22f);
+        }
+    }
+
+    // Lower belly washes smoothly when water reaches belly height.
+    if (bellySubM > 0.02f) {
+        const float ramp = std::clamp(bellySubM / 0.25f, 0.25f, 1.0f);
+        const float chWash = 0.55f * ramp * dt;
+        chLow.dirt = std::max(0.0f, chLow.dirt - chWash);
+        chLow.sand = std::max(0.0f, chLow.sand - chWash);
+        chLow.wetness = std::clamp(chLow.wetness + 1.4f * ramp * dt, 0.0f, 1.0f);
+    } else if (input.rain_intensity > 0.01f) {
+        const float rWash = 0.06f * input.rain_intensity * dt;
+        chLow.dirt = std::max(0.0f, chLow.dirt - rWash);
+        chLow.sand = std::max(0.0f, chLow.sand - rWash);
+        chLow.wetness = std::clamp(chLow.wetness + 0.20f * input.rain_intensity * dt, 0.0f, 1.0f);
+    } else {
+        chLow.wetness = std::max(0.0f, chLow.wetness - dryStep);
+    }
+
+    // Upper hull & roof rack do NOT wash off when water only reaches the belly!
+    if (upperSubM > 0.05f) {
+        const float ramp = std::clamp((upperSubM - 0.05f) / 0.25f, 0.25f, 1.0f);
+        const float uWash = 0.50f * ramp * dt;
+        chUp.dirt = std::max(0.0f, chUp.dirt - uWash);
+        chUp.sand = std::max(0.0f, chUp.sand - uWash);
+        chUp.wetness = std::clamp(chUp.wetness + 1.2f * ramp * dt, 0.0f, 1.0f);
+    } else if (input.rain_intensity > 0.01f) {
+        const float rWash = 0.08f * input.rain_intensity * dt;
+        chUp.dirt = std::max(0.0f, chUp.dirt - rWash);
+        chUp.sand = std::max(0.0f, chUp.sand - rWash);
+        chUp.wetness = std::clamp(chUp.wetness + 0.22f * input.rain_intensity * dt, 0.0f, 1.0f);
+    } else {
+        chUp.wetness = std::max(0.0f, chUp.wetness - dryStep);
+    }
+
+    dirt_state_.chassis.dirt = std::clamp(0.75f * chLow.dirt + 0.25f * chUp.dirt, 0.0f, 1.0f);
+    dirt_state_.chassis.sand = std::clamp(0.75f * chLow.sand + 0.25f * chUp.sand, 0.0f, 1.0f);
+    dirt_state_.chassis.wetness = std::max(chLow.wetness, chUp.wetness);
+
+    last_diag_.chassis_dirt = std::clamp(dirt_state_.chassis.dirt + dirt_state_.chassis.sand, 0.0f, 1.0f);
+    last_diag_.dirt_state = dirt_state_;
 }
 
 } // namespace offroad::physics
