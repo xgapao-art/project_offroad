@@ -19,6 +19,7 @@ struct RawToggleSnapshot {
     bool handbrake_toggle = false;
     bool four_wheel_drive_toggle = false;
     bool diff_lock_toggle = false;
+    bool crouch_toggle = false;
     bool vehicle_recover = false;
     bool vehicle_switch = false;
     bool scene_reset = false;
@@ -37,6 +38,7 @@ struct InputToggleActions {
     bool toggle_handbrake = false;
     bool toggle_four_wheel_drive = false;
     bool toggle_diff_lock = false;
+    bool toggle_crouch = false;
     bool recover_vehicle = false;
     bool switch_vehicle = false;
     bool reset_scene = false;

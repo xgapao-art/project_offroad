@@ -623,6 +623,9 @@ public:
     bool isWalkerVehicle() const noexcept;
 
     [[nodiscard]]
+    std::array<float, 16> interpolatedWalkerChassisVisualMatrix() const noexcept;
+
+    [[nodiscard]]
     std::array<QuadWalkerLegWorldMatrices, 4> interpolatedWalkerLegWorldMatrices() const noexcept;
 
     [[nodiscard]]
@@ -632,6 +635,10 @@ public:
     QuadWalkerDiagnostics walkerDiagnostics() const noexcept;
 
     void setWalkerWeather(float airTempC, float rainIntensity) noexcept;
+
+    void setWalkerCrouch(bool crouched) noexcept;
+    void toggleWalkerCrouch() noexcept;
+    [[nodiscard]] bool isWalkerCrouched() const noexcept;
 
     [[nodiscard]]
     bool wheelHasContact(std::size_t wheelIndex) const noexcept;

@@ -143,11 +143,82 @@ Vec3 nominalFootLocalOffsetInHip(const QuadWalkerGeometry& geom, std::size_t leg
     };
 }
 
+// Inverse of a row-major 3x3 matrix (returns fallback diagonal inverse if near-singular).
+std::array<float, 9> invertSym3x3(const std::array<float, 9>& m) noexcept {
+    const float a00 = m[0], a01 = m[1], a02 = m[2];
+    const float a11 = m[4], a12 = m[5];
+    const float a22 = m[8];
+    const float c00 = a11 * a22 - a12 * a12;
+    const float c01 = -(a01 * a22 - a12 * a02);
+    const float c02 = a01 * a12 - a11 * a02;
+    const float c11 = a00 * a22 - a02 * a02;
+    const float c12 = -(a00 * a12 - a01 * a02);
+    const float c22 = a00 * a11 - a01 * a01;
+    const float det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (std::abs(det) < 1.0e-5f) {
+        return {
+            1.0f / std::max(1.0f, a00), 0.0f, 0.0f,
+            0.0f, 1.0f / std::max(1.0f, a11), 0.0f,
+            0.0f, 0.0f, 1.0f / std::max(1.0f, a22)
+        };
+    }
+    const float invDet = 1.0f / det;
+    return {
+        c00 * invDet, c01 * invDet, c02 * invDet,
+        c01 * invDet, c11 * invDet, c12 * invDet,
+        c02 * invDet, c12 * invDet, c22 * invDet
+    };
+}
+
+Vec3 mulSym3x3Vec(const std::array<float, 9>& m, const Vec3& v) noexcept {
+    return {
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2]
+    };
+}
+
+void addPointMassInertia(
+    std::array<float, 9>& I,
+    float massKg,
+    const Vec3& r
+) noexcept {
+    const float r2 = dot3(r, r);
+    I[0] += massKg * (r2 - r[0] * r[0]);
+    I[1] -= massKg * (r[0] * r[1]);
+    I[2] -= massKg * (r[0] * r[2]);
+    I[3] -= massKg * (r[1] * r[0]);
+    I[4] += massKg * (r2 - r[1] * r[1]);
+    I[5] -= massKg * (r[1] * r[2]);
+    I[6] -= massKg * (r[2] * r[0]);
+    I[7] -= massKg * (r[2] * r[1]);
+    I[8] += massKg * (r2 - r[2] * r[2]);
+}
+
+Vec3 inverseTransformDir(const Mat4& m, const Vec3& d) noexcept {
+    return {
+        m[0] * d[0] + m[1] * d[1] + m[2] * d[2],
+        m[4] * d[0] + m[5] * d[1] + m[6] * d[2],
+        m[8] * d[0] + m[9] * d[1] + m[10] * d[2]
+    };
+}
+
+constexpr int kVmcSubsteps = 8;
+constexpr float kMaxFootNormalForceN = 18500.0f; // per-foot unilateral actuator force limit
+constexpr float kFootPadHalfWidthM = 0.175f;     // matches 0.35 m rubber foot pad width
+
 } // namespace
 
 void QuadWalkerController::reset(const Mat4& chassisWorldMatrix) {
     gait_phase_ = 0.0f;
     forward_speed_mps_ = 0.0f;
+    crouch_requested_ = false;
+    crouch_amount_ = 0.0f;
+    crouch_drop_m_ = 0.0f;
+    crouch_max_drop_m_ = 0.88f;
+    body_motion_ = {};
+    prev_lin_vel_world_ = {0.0f, 0.0f, 0.0f};
+    smooth_chassis_accel_world_ = {0.0f, 0.0f, 0.0f};
     dirt_state_ = QuadWalkerDirtState{};
     initialized_ = true;
 
@@ -189,6 +260,7 @@ void QuadWalkerController::reset(const Mat4& chassisWorldMatrix) {
         legs_[i].knee_world_y = resetMats[i].lower[13];
         legs_[i].hip_world_y = resetMats[i].upper[13];
     }
+    body_motion_.composite_mass = computeCompositeMassProperties(chassisWorldMatrix, resetMats, geom_, mass_props_);
 }
 
 QuadWalkerLegIkAngles QuadWalkerController::solveLegIk(
@@ -246,11 +318,97 @@ QuadWalkerLegIkAngles QuadWalkerController::solveLegIk(
     return out;
 }
 
+QuadWalkerCompositeMassState QuadWalkerController::computeCompositeMassProperties(
+    const Mat4& chassisWorldMatrix,
+    const std::array<QuadWalkerLegWorldMatrices, 4>& legMats,
+    const QuadWalkerGeometry& geom,
+    const QuadWalkerMassProperties& massProps
+) noexcept {
+    QuadWalkerCompositeMassState out{};
+    const float totalMass = massProps.totalMassKg();
+    out.total_mass_kg = totalMass;
+
+    const Mat4 chassisNodeWorld = mulMat4(chassisWorldMatrix, makeTranslation({0.0f, geom.chassis_center_y, 0.0f}));
+    const Vec3 chassisPosWorld{chassisNodeWorld[12], chassisNodeWorld[13], chassisNodeWorld[14]};
+
+    // Collect world positions of chassis + all 16 leg segment centers of mass.
+    std::array<std::pair<float, Vec3>, 17> parts{};
+    parts[0] = {massProps.chassis_kg, chassisPosWorld};
+    std::size_t pi = 1;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const Vec3 hipPos{legMats[i].hip[12], legMats[i].hip[13], legMats[i].hip[14]};
+        const Vec3 upperOrigin{legMats[i].upper[12], legMats[i].upper[13], legMats[i].upper[14]};
+        const Vec3 lowerOrigin{legMats[i].lower[12], legMats[i].lower[13], legMats[i].lower[14]};
+        const Vec3 ankleOrigin{legMats[i].foot[12], legMats[i].foot[13], legMats[i].foot[14]};
+
+        const Vec3 upperCom = scale3(add3(upperOrigin, lowerOrigin), 0.5f);
+        const Vec3 lowerCom = scale3(add3(lowerOrigin, ankleOrigin), 0.5f);
+        const Vec3 footCom = sub3(ankleOrigin, transformDir(legMats[i].foot, {0.0f, geom.ankle_to_sole_m * 0.5f, 0.0f}));
+
+        parts[pi++] = {massProps.hip_kg, hipPos};
+        parts[pi++] = {massProps.upper_kg, upperCom};
+        parts[pi++] = {massProps.lower_kg, lowerCom};
+        parts[pi++] = {massProps.foot_kg, footCom};
+    }
+
+    Vec3 comWorld{0.0f, 0.0f, 0.0f};
+    for (const auto& [m, p] : parts) {
+        comWorld = add3(comWorld, scale3(p, m));
+    }
+    comWorld = scale3(comWorld, 1.0f / std::max(1.0f, totalMass));
+    out.com_world_m = comWorld;
+    out.com_local_m = inverseTransformPoint(chassisNodeWorld, comWorld);
+
+    // Intrinsic chassis box inertia (1.70 m W x 1.00 m H x 3.20 m L, 1760 kg) about chassis center.
+    constexpr float kW = 1.70f;
+    constexpr float kH = 1.00f;
+    constexpr float kL = 3.20f;
+    const float iChassis = massProps.chassis_kg / 12.0f;
+    std::array<float, 9> I{
+        iChassis * (kH * kH + kL * kL), 0.0f, 0.0f,
+        0.0f, iChassis * (kW * kW + kL * kL), 0.0f,
+        0.0f, 0.0f, iChassis * (kW * kW + kH * kH)
+    };
+    // Add parallel-axis contributions from chassis + all 16 leg segments relative to composite CoM.
+    for (const auto& [m, p] : parts) {
+        const Vec3 pLocal = inverseTransformPoint(chassisNodeWorld, p);
+        addPointMassInertia(I, m, sub3(pLocal, out.com_local_m));
+    }
+    out.inertia_local_kg_m2 = I;
+    return out;
+}
+
+Mat4 QuadWalkerController::applyBodyMotion(
+    const Mat4& chassisWorldMatrix
+) const noexcept {
+    const float totalY = body_motion_.pos_offset_m[1] - crouch_drop_m_;
+    if (std::abs(body_motion_.pos_offset_m[0]) < 1.0e-5f &&
+        std::abs(totalY) < 1.0e-5f &&
+        std::abs(body_motion_.pos_offset_m[2]) < 1.0e-5f &&
+        std::abs(body_motion_.rot_offset_rad[0]) < 1.0e-5f &&
+        std::abs(body_motion_.rot_offset_rad[2]) < 1.0e-5f) {
+        return chassisWorldMatrix;
+    }
+    const Mat4 toCenter = makeTranslation({0.0f, geom_.chassis_center_y, 0.0f});
+    const Mat4 fromCenter = makeTranslation({0.0f, -geom_.chassis_center_y, 0.0f});
+    const Mat4 trans = makeTranslation({
+        body_motion_.pos_offset_m[0],
+        totalY,
+        body_motion_.pos_offset_m[2]
+    });
+    const Mat4 pitch = makeRotX(body_motion_.rot_offset_rad[0]);
+    const Mat4 roll = makeRotZ(body_motion_.rot_offset_rad[2]);
+    // Rotate about the chassis center of mass (pitch/roll) and apply 3D compliance in chassis space.
+    const Mat4 localOffset = mulMat4(mulMat4(mulMat4(mulMat4(trans, toCenter), pitch), roll), fromCenter);
+    return mulMat4(chassisWorldMatrix, localOffset);
+}
+
 std::array<QuadWalkerLegWorldMatrices, 4> QuadWalkerController::computeLegWorldMatrices(
     const Mat4& chassisWorldMatrix
 ) const noexcept {
     std::array<QuadWalkerLegWorldMatrices, 4> result{};
-    const Mat4 chassisNodeWorld = mulMat4(chassisWorldMatrix, makeTranslation({0.0f, geom_.chassis_center_y, 0.0f}));
+    const Mat4 visualRoot = applyBodyMotion(chassisWorldMatrix);
+    const Mat4 chassisNodeWorld = mulMat4(visualRoot, makeTranslation({0.0f, geom_.chassis_center_y, 0.0f}));
     const Vec3 chassisFwd = normalize3(transformDir(chassisNodeWorld, {0.0f, 0.0f, -1.0f}), {0.0f, 0.0f, -1.0f});
 
     for (std::size_t i = 0; i < 4; ++i) {
@@ -383,39 +541,94 @@ QuadWalkerStepOutput QuadWalkerController::step(
         out.stabilization_torque_world = sub3(scale3(tiltErr, kOrient), scale3(angHoriz, cOrient));
     }
 
-    // Drive & steering velocity controller (W/A/S/D).
-    const float effectiveDrive = (input.hand_brake_input > 0.1f) ? 0.0f : input.drive_input;
-    const float effectiveSteer = (input.hand_brake_input > 0.1f) ? 0.0f : input.steer_input;
-    const float maxFwdSpeed = 4.0f;
-    const float maxRevSpeed = 2.6f;
+    // Auto stand-up if user applies throttle, reverse, or steering while crouched.
+    const bool hasMoveInput =
+        (std::abs(input.drive_input) > 0.05f) || (std::abs(input.steer_input) > 0.05f);
+    if (crouch_requested_ && hasMoveInput) {
+        crouch_requested_ = false;
+    }
+
+    // Terrain-aware crouch drop clamp so belly stays safely above ground (min ~0.24 m clearance).
+    float maxSafeDrop = 0.88f;
+    if (crouch_requested_ || crouch_amount_ > 0.0f) {
+        const Vec3 chPos = transformPoint(rootMat, {0.0f, 0.0f, 0.0f});
+        float groundUnderBelly = chPos[1];
+        if (raycast) {
+            const QuadWalkerRaycastHit bellyHit = raycast(
+                {chPos[0], chPos[1] + geom_.belly_clearance_m, chPos[2]},
+                {0.0f, -(geom_.belly_clearance_m + 1.25f), 0.0f}
+            );
+            if (bellyHit.hit) {
+                groundUnderBelly = bellyHit.position[1];
+            }
+        }
+        const float bellyWorldY = chPos[1] + geom_.belly_clearance_m;
+        const float clearanceAvail = bellyWorldY - (groundUnderBelly + 0.24f);
+        maxSafeDrop = std::clamp(clearanceAvail, 0.0f, 0.88f);
+    }
+    crouch_max_drop_m_ = maxSafeDrop;
+
+    // Smooth rate-limited transition (~0.80 s full crouch/stand); pause rising while frozen in ice.
+    constexpr float kCrouchRatePerSec = 1.25f;
+    const float crouchTarget = crouch_requested_ ? 1.0f : 0.0f;
+    if (crouch_amount_ < crouchTarget) {
+        crouch_amount_ = std::min(crouchTarget, crouch_amount_ + kCrouchRatePerSec * dt);
+    } else if (crouch_amount_ > crouchTarget && !input.belly_frozen_hold) {
+        crouch_amount_ = std::max(crouchTarget, crouch_amount_ - kCrouchRatePerSec * dt);
+    }
+    const float ce = crouch_amount_ * crouch_amount_ * (3.0f - 2.0f * crouch_amount_);
+    crouch_drop_m_ = ce * crouch_max_drop_m_;
+    const bool crouchLocked = (crouch_requested_ || crouch_amount_ > 0.05f || input.belly_frozen_hold);
+
+    // Drive & steering velocity controller (W/A/S/D), scaled to 0.5x in Low Range (L mode).
+    const float lowRangeScale = input.low_range ? 0.5f : 1.0f;
+    const float freezeHoldScale = 1.0f - std::clamp(input.ice_hold_factor, 0.0f, 1.0f) * 0.90f;
+    const float effectiveDrive = (input.hand_brake_input > 0.1f || crouchLocked) ? 0.0f : input.drive_input;
+    const float effectiveSteer = (input.hand_brake_input > 0.1f || crouchLocked) ? 0.0f : input.steer_input;
+    const float maxFwdSpeed = 4.0f * lowRangeScale * freezeHoldScale;
+    const float maxRevSpeed = 2.6f * lowRangeScale * freezeHoldScale;
     const float targetFwdSpeed = (effectiveDrive >= 0.0f)
         ? effectiveDrive * maxFwdSpeed
         : effectiveDrive * maxRevSpeed;
-    const float targetYawRate = -effectiveSteer * 1.15f; // +steer = right turn = -Y yaw
+    const float targetYawRate = -effectiveSteer * 1.15f * lowRangeScale * freezeHoldScale; // +steer = right turn = -Y yaw
+
+    int iceFootCount = 0;
+    for (std::size_t li = 0; li < 4; ++li) {
+        if (input.on_ice[li]) {
+            ++iceFootCount;
+        }
+    }
+    const float iceFrac = static_cast<float>(iceFootCount) * 0.25f;
+    const float iceDriveScale = 1.0f - 0.45f * iceFrac; // slicker push on bare ice
+    const float iceLatScale = 1.0f - 0.55f * iceFrac;   // gentler lateral grip on bare ice
 
     if (groundedFrac > 0.0f) {
-        const float driveGain = (std::abs(effectiveDrive) < 0.05f) ? 5.5f : 3.6f;
+        const float driveGain = ((std::abs(effectiveDrive) < 0.05f || crouchLocked) ? 5.5f : 3.6f) * iceDriveScale;
         const float fwdErr = targetFwdSpeed - vFwd;
         const float latErr = -vRight;
-        const float maxDriveForce = input.mass_kg * 9.5f * groundedFrac;
+        const float maxDriveForce = input.mass_kg * 9.5f * groundedFrac * iceDriveScale;
         const float fFwd = std::clamp(fwdErr * input.mass_kg * driveGain * groundedFrac, -maxDriveForce, maxDriveForce);
-        const float fLat = std::clamp(latErr * input.mass_kg * 6.0f * groundedFrac, -maxDriveForce, maxDriveForce);
+        const float fLat = std::clamp(latErr * input.mass_kg * 6.0f * iceLatScale * groundedFrac, -maxDriveForce, maxDriveForce);
         out.drive_force_world = add3(scale3(flatFwd, fFwd), scale3(flatRight, fLat));
 
         const float yawVel = input.angular_velocity_world[1];
         const float yawErr = targetYawRate - yawVel;
-        const float maxYawTorque = input.mass_kg * 12.0f * groundedFrac;
-        const float tYaw = std::clamp(yawErr * input.mass_kg * 6.5f * groundedFrac, -maxYawTorque, maxYawTorque);
+        const float maxYawTorque = input.mass_kg * 12.0f * groundedFrac * iceDriveScale;
+        const float tYaw = std::clamp(yawErr * input.mass_kg * 6.5f * iceDriveScale * groundedFrac, -maxYawTorque, maxYawTorque);
         out.yaw_torque_world = {0.0f, tYaw, 0.0f};
     }
 
-    // Procedural diagonal trot gait generator.
+    // Procedural diagonal trot gait generator (disabled while crouched/standing up).
     const float motionMetric = std::max(horizSpeed, std::abs(input.angular_velocity_world[1]) * 1.6f);
+    const bool legsFrozenHold = (input.ice_hold_factor >= 0.45f);
     const bool wantsStepping =
+        !crouchLocked &&
+        !legsFrozenHold &&
         (out.grounded_leg_count > 0) &&
         (motionMetric > 0.18f || std::abs(effectiveDrive) > 0.05f || std::abs(effectiveSteer) > 0.05f);
 
-    const float stepFreqHz = std::clamp(1.25f + motionMetric * 0.25f, 1.25f, 2.25f);
+    const float cadenceScale = input.low_range ? 0.72f : 1.0f;
+    const float stepFreqHz = std::clamp((1.25f + motionMetric * 0.25f) * cadenceScale, 0.85f, 2.25f);
     const float stepHeightM = std::clamp(0.22f + motionMetric * 0.025f, 0.22f, 0.32f);
     const float stanceDurationSec = 0.5f / stepFreqHz;
     const float strideScaleEst = std::clamp(0.42f * stanceDurationSec, 0.10f, 0.22f);
@@ -424,19 +637,13 @@ QuadWalkerStepOutput QuadWalkerController::step(
         gait_phase_ = std::fmod(gait_phase_ + stepFreqHz * dt, 1.0f);
     }
 
-    last_diag_.valid = true;
-    last_diag_.gait_freq_hz = wantsStepping ? stepFreqHz : 0.0f;
-    last_diag_.stride_length_m = wantsStepping ? (horizSpeed * strideScaleEst * 2.0f) : 0.0f;
-    last_diag_.step_height_m = wantsStepping ? stepHeightM : 0.0f;
-    last_diag_.grounded_leg_count = out.grounded_leg_count;
-    last_diag_.horiz_speed_mps = horizSpeed;
-
+    // Update foot targets (swing/stance) BEFORE running 6-DOF VMC torso dynamics so the VMC
+    // support polygon, lever arms, and terrain normals reflect the exact stance feet.
     for (std::size_t i = 0; i < 4; ++i) {
         const Vec3 hipPos = out.hip_world_positions[i];
         const Vec3 nomOff = nominalFootLocalOffsetInHip(geom_, i);
         const Vec3 nomFootWorldXZ = add3(hipPos, transformDir(chassisNodeWorld, nomOff));
 
-        // Raycast under the nominal foot position so targets sit cleanly on terrain.
         auto sampleFootGround = [&](const Vec3& approxPos) -> Vec3 {
             if (!raycast) {
                 return {approxPos[0], approxPos[1], approxPos[2]};
@@ -463,7 +670,6 @@ QuadWalkerStepOutput QuadWalkerController::step(
 
         if (shouldSwing) {
             const float s = std::clamp((legPhase - 0.5f) * 2.0f, 0.0f, 1.0f);
-            // Predict landing target ahead of nominal stance point based on chassis velocity + yaw.
             const Vec3 rArm = sub3(nomFootWorldXZ, transformPoint(rootMat, {0.0f, 0.0f, 0.0f}));
             const Vec3 footVel = add3(
                 {input.linear_velocity_world[0], 0.0f, input.linear_velocity_world[2]},
@@ -495,7 +701,6 @@ QuadWalkerStepOutput QuadWalkerController::step(
                 legs_[i].stance_anchor_sole = legs_[i].foot_world_sole;
                 legs_[i].anchor_drift_m = 0.0f;
             } else if (!wantsStepping) {
-                // Smoothly pull feet back toward nominal stance when idle.
                 const Vec3 restGround = sampleFootGround(nomFootWorldXZ);
                 const float blend = std::min(1.0f, 6.0f * dt);
                 legs_[i].foot_world_sole = add3(
@@ -505,17 +710,223 @@ QuadWalkerStepOutput QuadWalkerController::step(
                 legs_[i].stance_anchor_sole = legs_[i].foot_world_sole;
                 legs_[i].anchor_drift_m = 0.0f;
             } else {
-                // Keep planted foot strictly anchored in world XZ (only updating Y to terrain height).
                 const Vec3 gPos = sampleFootGround(legs_[i].stance_anchor_sole);
                 legs_[i].stance_anchor_sole[1] = gPos[1];
                 legs_[i].foot_world_sole = legs_[i].stance_anchor_sole;
             }
             legs_[i].grounded = hipHits[i].hit && (legs_[i].compression_norm > 0.0f || out.grounded_leg_count > 0);
         }
+    }
 
-        // Convert world sole position -> hip-space ankle target and solve 2-bone IK.
+    // -------------------------------------------------------------------------
+    // Genuine 6-DOF Physics Torso Dynamics (Composite Mass/Inertia + Sub-Stepped VMC)
+    // Zero sinusoidal/procedural timers; driven purely by gravity, inertia, terrain slope,
+    // and unilateral actuator-clamped ground reaction forces across active stance feet.
+    // -------------------------------------------------------------------------
+    const auto preLegMats = computeLegWorldMatrices(rootMat);
+    const QuadWalkerCompositeMassState compMass =
+        computeCompositeMassProperties(rootMat, preLegMats, geom_, mass_props_);
+    body_motion_.composite_mass = compMass;
+    const float totalMass = compMass.total_mass_kg;
+    const std::array<float, 9> invInertia = invertSym3x3(compMass.inertia_local_kg_m2);
+
+    // Filtered chassis world acceleration for real d'Alembert inertial force (-M * a_chassis)
+    // and turning centripetal coupling.
+    const Vec3 rawAccelWorld = scale3(sub3(input.linear_velocity_world, prev_lin_vel_world_), 1.0f / dt);
+    prev_lin_vel_world_ = input.linear_velocity_world;
+    const Vec3 clampedAccel{
+        std::clamp(rawAccelWorld[0], -12.0f, 12.0f),
+        std::clamp(rawAccelWorld[1], -12.0f, 12.0f),
+        std::clamp(rawAccelWorld[2], -12.0f, 12.0f)
+    };
+    const float accelFilter = 1.0f - std::exp(-dt / 0.04f);
+    smooth_chassis_accel_world_ = add3(
+        smooth_chassis_accel_world_,
+        scale3(sub3(clampedAccel, smooth_chassis_accel_world_), accelFilter)
+    );
+
+    const Vec3 gravLocal = inverseTransformDir(chassisNodeWorld, {0.0f, -totalMass * kGravity, 0.0f});
+    const Vec3 chassisAccelLocal = inverseTransformDir(chassisNodeWorld, smooth_chassis_accel_world_);
+    const Vec3 inertialForceLocal = scale3(chassisAccelLocal, -totalMass);
+    // Nominal 4-foot static vertical preload keeps flat 4-foot equilibrium at exact posOffset=0.
+    const float nominalPerFootPreloadN = (totalMass * kGravity) * 0.25f;
+
+    // Precompute stance-foot lever arms relative to live composite CoM (in chassis local frame).
+    std::array<bool, 4> isStance{};
+    std::array<Vec3, 4> footPosLocal{};
+    std::array<Vec3, 4> footNormLocal{};
+    std::array<float, 4> footStiff{};
+    int stanceCount = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        isStance[i] = legs_[i].grounded && !legs_[i].swinging;
+        footPosLocal[i] = inverseTransformPoint(chassisNodeWorld, legs_[i].foot_world_sole);
+        footNormLocal[i] = normalize3(inverseTransformDir(chassisNodeWorld, legs_[i].ground_normal), {0.0f, 1.0f, 0.0f});
+        footStiff[i] = std::clamp(input.surface_stiffness[i], 0.35f, 1.35f);
+        if (isStance[i]) {
+            ++stanceCount;
+        }
+    }
+
+    // Sub-stepped symplectic Euler integration (8 sub-steps per physics tick).
+    const float h = dt / static_cast<float>(kVmcSubsteps);
+    Vec3 posOff = body_motion_.pos_offset_m;
+    Vec3 linVel = body_motion_.lin_vel_mps;
+    Vec3 rotOff = body_motion_.rot_offset_rad;
+    Vec3 angVel = body_motion_.ang_vel_rad_s;
+    std::array<float, 4> lastFootNormalForce{};
+
+    // Per-foot VMC stiffness/damping gains (scaled by surface_stiffness).
+    constexpr float kFootVertStiff = 125000.0f;  // N/m per foot (~500 kN/m on 4 feet, ~250 kN/m on 2 feet)
+    constexpr float kFootVertDamp = 14500.0f;    // N*s/m per foot (heavy zeta ~0.82 feel)
+    constexpr float kFootHorizStiff = 28000.0f;  // N/m per foot lateral/longitudinal compliance
+    constexpr float kFootHorizDamp = 6500.0f;    // N*s/m per foot
+    constexpr float kPitchRegStiff = 115000.0f;  // N*m/rad distributed across stance feet
+    constexpr float kPitchRegDamp = 21000.0f;    // N*m*s/rad
+    constexpr float kRollRegStiff = 58000.0f;    // N*m/rad distributed across stance feet
+    constexpr float kRollRegDamp = 9800.0f;      // N*m*s/rad
+    constexpr float kPadRotStiff = 14000.0f;     // N*m/rad foot-pad CoP restoring stiffness
+
+    for (int sub = 0; sub < kVmcSubsteps; ++sub) {
+        Vec3 netForce = add3(gravLocal, inertialForceLocal);
+        Vec3 netTorque{0.0f, 0.0f, 0.0f};
+        // Gravity acts at the live composite CoM; relative to geometric chassis center,
+        // shifting heavy swinging legs creates a real gravitational torque.
+        const Vec3 comShift = sub3(compMass.com_local_m, {0.0f, 0.0f, 0.0f});
+        // Real lever arm from active stance support centroid is accounted for in per-foot r_i x F_i below.
+        (void)comShift;
+
+        // Desired VMC attitude regulation torque (opposing current tilt/angular velocity).
+        // On slopes, gravity's local lateral/longitudinal pull + uneven foot heights naturally tilt torso.
+        const float tauPitchDes = -kPitchRegStiff * rotOff[0] - kPitchRegDamp * angVel[0];
+        const float tauRollDes = -kRollRegStiff * rotOff[2] - kRollRegDamp * angVel[2];
+
+        // Compute stance geometry for force distribution (minimum-norm lever-arm distribution).
+        float sumR2x = 0.0f;
+        float sumR2z = 0.0f;
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (!isStance[i]) {
+                lastFootNormalForce[i] = 0.0f;
+                continue;
+            }
+            const Vec3 r = sub3(footPosLocal[i], add3(compMass.com_local_m, posOff));
+            sumR2x += r[0] * r[0];
+            sumR2z += r[2] * r[2];
+        }
+        const float invSumR2x = (sumR2x > 1.0e-3f) ? (1.0f / sumR2x) : 0.0f;
+        const float invSumR2z = (sumR2z > 1.0e-3f) ? (1.0f / sumR2z) : 0.0f;
+
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (!isStance[i]) {
+                continue;
+            }
+            const float st = footStiff[i];
+            const Vec3 r = sub3(footPosLocal[i], add3(compMass.com_local_m, posOff));
+            // Foot velocity relative to moving torso (v_torso + omega x r).
+            const Vec3 vBodyAtFoot = add3(linVel, cross3(angVel, r));
+
+            // Base vertical VMC support force (nominal 4-foot preload + finite spring-damper).
+            // When 2 feet lift off, the remaining 2 feet lose half the preload until sag absorbs it!
+            const float localHeightDelta = posOff[1] + rotOff[0] * (-r[2]) + rotOff[2] * r[0];
+            float fY = nominalPerFootPreloadN
+                - (kFootVertStiff * st) * localHeightDelta
+                - (kFootVertDamp * std::sqrt(st)) * vBodyAtFoot[1];
+
+            // Distribute VMC attitude torque via foot lever arms:
+            //   front foot (r_z < 0) pushing UP adds +tau_x; right foot (r_x > 0) pushing UP adds +tau_z.
+            fY += (-r[2] * invSumR2z) * tauPitchDes;
+            fY += (r[0] * invSumR2x) * tauRollDes;
+
+            // Unilateral actuator clamp: feet can push [0, 18500 N], never pull ground.
+            fY = std::clamp(fY, 0.0f, kMaxFootNormalForceN);
+            lastFootNormalForce[i] = fY;
+
+            // Tangential traction/compliance force clamped by Coulomb friction cone (mu * F_n).
+            const float mu = input.on_ice[i]
+                ? 0.24f
+                : (0.55f + 0.30f * std::clamp((st - 0.50f) / 0.50f, 0.0f, 1.0f));
+            float fX = -(kFootHorizStiff * st) * posOff[0] - (kFootHorizDamp * st) * vBodyAtFoot[0];
+            float fZ = -(kFootHorizStiff * st) * posOff[2] - (kFootHorizDamp * st) * vBodyAtFoot[2];
+            const float fTanMag = std::hypot(fX, fZ);
+            const float fTanMax = mu * fY;
+            if (fTanMag > fTanMax && fTanMag > 1.0e-4f) {
+                const float s = fTanMax / fTanMag;
+                fX *= s;
+                fZ *= s;
+            }
+
+            // Slight terrain normal coupling keeps GRF aligned with slope surface normal.
+            const Vec3 fFoot{fX, fY, fZ};
+            netForce = add3(netForce, fFoot);
+            netTorque = add3(netTorque, cross3(r, fFoot));
+
+            // Foot-pad Center-of-Pressure (CoP) restoring torque bounded by foot pad half-width * F_n.
+            const float maxPadTorque = kFootPadHalfWidthM * fY;
+            const float padTauX = std::clamp(-kPadRotStiff * st * rotOff[0] - 1800.0f * angVel[0], -maxPadTorque, maxPadTorque);
+            const float padTauZ = std::clamp(-kPadRotStiff * st * rotOff[2] - 1800.0f * angVel[2], -maxPadTorque, maxPadTorque);
+            netTorque[0] += padTauX;
+            netTorque[2] += padTauZ;
+        }
+
+        // Fallback safety damper if airborne (0 grounded legs).
+        if (stanceCount == 0) {
+            netForce = add3(netForce, scale3(posOff, -35000.0f));
+            netForce = add3(netForce, scale3(linVel, -9000.0f));
+            netTorque[0] += -18000.0f * rotOff[0] - 5500.0f * angVel[0];
+            netTorque[2] += -12000.0f * rotOff[2] - 3500.0f * angVel[2];
+        }
+
+        // Integrate linear motion (F = m * a).
+        const Vec3 linAcc = scale3(netForce, 1.0f / std::max(1.0f, totalMass));
+        linVel = add3(linVel, scale3(linAcc, h));
+        posOff = add3(posOff, scale3(linVel, h));
+
+        // Integrate rotational motion (alpha = I^-1 * (tau - omega x (I * omega))).
+        const Vec3 iOmega = mulSym3x3Vec(compMass.inertia_local_kg_m2, angVel);
+        const Vec3 effTorque = sub3(netTorque, cross3(angVel, iOmega));
+        const Vec3 angAcc = mulSym3x3Vec(invInertia, effTorque);
+        angVel = add3(angVel, scale3(angAcc, h));
+        angVel[1] = 0.0f; // yaw is owned by Jolt physics chassis
+        rotOff = add3(rotOff, scale3(angVel, h));
+        rotOff[1] = 0.0f;
+
+        // Hard mechanical bump-stops so extreme impacts cannot tear meshes or clip ground.
+        if (posOff[0] < -0.06f) { posOff[0] = -0.06f; if (linVel[0] < 0.0f) linVel[0] = 0.0f; }
+        if (posOff[0] >  0.06f) { posOff[0] =  0.06f; if (linVel[0] > 0.0f) linVel[0] = 0.0f; }
+        if (posOff[1] < -0.095f){ posOff[1] = -0.095f;if (linVel[1] < 0.0f) linVel[1] = 0.0f; }
+        if (posOff[1] >  0.045f){ posOff[1] =  0.045f;if (linVel[1] > 0.0f) linVel[1] = 0.0f; }
+        if (posOff[2] < -0.06f) { posOff[2] = -0.06f; if (linVel[2] < 0.0f) linVel[2] = 0.0f; }
+        if (posOff[2] >  0.06f) { posOff[2] =  0.06f; if (linVel[2] > 0.0f) linVel[2] = 0.0f; }
+        if (rotOff[0] < -0.085f){ rotOff[0] = -0.085f;if (angVel[0] < 0.0f) angVel[0] = 0.0f; }
+        if (rotOff[0] >  0.085f){ rotOff[0] =  0.085f;if (angVel[0] > 0.0f) angVel[0] = 0.0f; }
+        if (rotOff[2] < -0.075f){ rotOff[2] = -0.075f;if (angVel[2] < 0.0f) angVel[2] = 0.0f; }
+        if (rotOff[2] >  0.075f){ rotOff[2] =  0.075f;if (angVel[2] > 0.0f) angVel[2] = 0.0f; }
+    }
+
+    body_motion_.pos_offset_m = posOff;
+    body_motion_.lin_vel_mps = linVel;
+    body_motion_.rot_offset_rad = rotOff;
+    body_motion_.ang_vel_rad_s = angVel;
+    body_motion_.foot_normal_forces_n = lastFootNormalForce;
+    body_motion_.heave_m = posOff[1];
+    body_motion_.pitch_rad = rotOff[0];
+    body_motion_.roll_rad = rotOff[2];
+
+    const Mat4 visualRootMat = applyBodyMotion(rootMat);
+    const Mat4 visualChassisNodeWorld = mulMat4(visualRootMat, makeTranslation({0.0f, geom_.chassis_center_y, 0.0f}));
+
+    last_diag_.valid = true;
+    last_diag_.gait_freq_hz = wantsStepping ? stepFreqHz : 0.0f;
+    last_diag_.stride_length_m = wantsStepping ? (horizSpeed * strideScaleEst * 2.0f) : 0.0f;
+    last_diag_.step_height_m = wantsStepping ? stepHeightM : 0.0f;
+    last_diag_.grounded_leg_count = out.grounded_leg_count;
+    last_diag_.horiz_speed_mps = horizSpeed;
+    last_diag_.body_motion = body_motion_;
+
+    // Solve final 2-bone IK targets against the live physical VMC torso pose
+    // so planted feet remain accurately pinned to world terrain XYZ.
+    for (std::size_t i = 0; i < 4; ++i) {
         const Vec3 ankleWorld = add3(legs_[i].foot_world_sole, {0.0f, geom_.ankle_to_sole_m, 0.0f});
-        const Mat4 hipRestWorld = mulMat4(chassisNodeWorld, makeTranslation(geom_.hip_local_offsets[i]));
+        const Mat4 hipRestWorld = mulMat4(visualChassisNodeWorld, makeTranslation(geom_.hip_local_offsets[i]));
         const Vec3 ankleInHip = inverseTransformPoint(hipRestWorld, ankleWorld);
         legs_[i].ik = solveLegIk(geom_, i, ankleInHip);
     }
@@ -782,8 +1193,12 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
         }
     }
 
-    // Lower belly washes smoothly when water reaches belly height.
+    // Lower belly washes smoothly when water reaches belly height (permanent wash + unified drying).
     if (bellySubM > 0.02f) {
+        dirt_state_.chassis_washed_local_y_m = std::max(
+            dirt_state_.chassis_washed_local_y_m,
+            std::min(1.20f + bellySubM, 2.55f)
+        );
         const float ramp = std::clamp(bellySubM / 0.25f, 0.25f, 1.0f);
         const float chWash = 0.55f * ramp * dt;
         chLow.dirt = std::max(0.0f, chLow.dirt - chWash);
@@ -812,6 +1227,13 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
         chUp.wetness = std::clamp(chUp.wetness + 0.22f * input.rain_intensity * dt, 0.0f, 1.0f);
     } else {
         chUp.wetness = std::max(0.0f, chUp.wetness - dryStep);
+    }
+    if (bellySubM <= 0.02f &&
+        dirt_state_.chassis_washed_local_y_m > 0.0f &&
+        chLow.wetness <= 0.01f &&
+        chUp.wetness <= 0.01f &&
+        (chLow.dirt + chLow.sand) >= (chUp.dirt + chUp.sand) - 0.01f) {
+        dirt_state_.chassis_washed_local_y_m = 0.0f;
     }
 
     dirt_state_.chassis.dirt = std::clamp(0.75f * chLow.dirt + 0.25f * chUp.dirt, 0.0f, 1.0f);

@@ -3223,14 +3223,17 @@ int main(int argc, char** argv) {
             }
         }
         if (toggleActions.toggle_four_wheel_drive && physicsWorld) {
-            if (!activeSlot().spec.is_tracked) {
+            if (!activeSlot().spec.is_tracked && !activeSlot().spec.is_walker) {
                 physicsWorld->toggleFourWheelDrive();
             }
         }
         if (toggleActions.toggle_diff_lock && physicsWorld) {
-            if (!activeSlot().spec.is_tracked) {
+            if (!activeSlot().spec.is_tracked && !activeSlot().spec.is_walker) {
                 physicsWorld->toggleDiffLocks();
             }
+        }
+        if (toggleActions.toggle_crouch && physicsWorld && physicsWorld->isWalkerVehicle()) {
+            physicsWorld->toggleWalkerCrouch();
         }
         if (toggleActions.recover_vehicle && physicsWorld && physicsWorld->hasChassisBody()) {
             physicsWorld->recoverVehicleInPlace();
@@ -3294,7 +3297,7 @@ int main(int argc, char** argv) {
             }
             physicsWorld->teleportVehicleTo({spawnX, safeSpawnY, spawnZ}, yawRad);
             physicsWorld->setPaused(wasPaused);
-            if (nextSlot.spec.is_tracked) {
+            if (nextSlot.spec.is_tracked || nextSlot.spec.is_walker) {
                 physicsWorld->setFourWheelDrive(true);
                 physicsWorld->setDiffLocks(true);
                 physicsWorld->setLowRange(false);
@@ -3313,8 +3316,8 @@ int main(int argc, char** argv) {
             vehicleSurfaceCoat.reset();
             if (auto* vHier = activeVehicle()) {
                 vHier->clearNodeWorldMatrixOverrides();
-                vHier->setRootMatrix(physicsWorld->chassisWorldMatrix());
                 if (physicsWorld->isWalkerVehicle()) {
+                    vHier->setRootMatrix(physicsWorld->interpolatedWalkerChassisVisualMatrix());
                     const auto legMats = physicsWorld->interpolatedWalkerLegWorldMatrices();
                     const auto& legNodes = nextSlot.walker_leg_nodes;
                     for (std::size_t leg = 0; leg < 4; ++leg) {
@@ -3323,13 +3326,16 @@ int main(int argc, char** argv) {
                         if (legNodes[leg][2].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][2], legMats[leg].lower);
                         if (legNodes[leg][3].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][3], legMats[leg].foot);
                     }
-                } else if (physicsWorld->hasVehicleConstraint()) {
-                    for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
-                        if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
-                            vHier->setNodeWorldMatrixOverride(
-                                *vehicleWheelNodeIndices[w],
-                                physicsWorld->wheelWorldMatrix(w)
-                            );
+                } else {
+                    vHier->setRootMatrix(physicsWorld->chassisWorldMatrix());
+                    if (physicsWorld->hasVehicleConstraint()) {
+                        for (std::size_t w = 0; w < vehicleWheelNodeIndices.size(); ++w) {
+                            if (vehicleWheelNodeIndices[w].has_value() && w < physicsWorld->wheelCount()) {
+                                vHier->setNodeWorldMatrixOverride(
+                                    *vehicleWheelNodeIndices[w],
+                                    physicsWorld->wheelWorldMatrix(w)
+                                );
+                            }
                         }
                     }
                 }
@@ -4237,8 +4243,8 @@ int main(int argc, char** argv) {
         if ((placementMoved || (physicsWorld && !physicsWorld->isPaused())) &&
             activeVehicle() && physicsWorld && physicsWorld->hasChassisBody()) {
             auto* vHier = activeVehicle();
-            vHier->setRootMatrix(physicsWorld->interpolatedChassisWorldMatrix());
             if (physicsWorld->isWalkerVehicle()) {
+                vHier->setRootMatrix(physicsWorld->interpolatedWalkerChassisVisualMatrix());
                 const auto legMats = physicsWorld->interpolatedWalkerLegWorldMatrices();
                 const auto& legNodes = activeSlot().walker_leg_nodes;
                 for (std::size_t leg = 0; leg < 4; ++leg) {
@@ -4247,7 +4253,9 @@ int main(int argc, char** argv) {
                     if (legNodes[leg][2].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][2], legMats[leg].lower);
                     if (legNodes[leg][3].has_value()) vHier->setNodeWorldMatrixOverride(*legNodes[leg][3], legMats[leg].foot);
                 }
-            } else if (physicsWorld->hasVehicleConstraint()) {
+            } else {
+                vHier->setRootMatrix(physicsWorld->interpolatedChassisWorldMatrix());
+                if (physicsWorld->hasVehicleConstraint()) {
                 const auto& vtRender = cachedTelemetry;
                 if (vtRender.is_articulated && vehicleRearFrameNodeIndex.has_value()) {
                     vHier->setNodeWorldMatrixOverride(
@@ -4318,6 +4326,7 @@ int main(int argc, char** argv) {
                             );
                         }
                     }
+                }
                 }
             }
             vHier->updateWorldTransforms();
@@ -4697,6 +4706,15 @@ int main(int argc, char** argv) {
                                 const float roofFade = 1.0f - 0.85f * smooth01(1.72f, 2.45f, localY);
                                 baseMud = upChMud * roofFade;
                                 baseWet = dState.chassis_upper.wetness * (1.0f - 0.40f * smooth01(1.72f, 2.45f, localY));
+                            }
+                            // Apply max torso waterline reached during crouching/deep wading so
+                            // submerged lower hull/vents/hazard strip stay visibly clean & damp
+                            // after standing back up while parts above the line remain dusty.
+                            if (dState.chassis_washed_local_y_m > 1.20f && localY >= 1.20f) {
+                                const float wLine = dState.chassis_washed_local_y_m;
+                                const float underCh = 1.0f - smooth01(wLine - 0.06f, wLine + 0.06f, localY);
+                                baseMud *= (1.0f - 0.92f * underCh);
+                                baseWet = std::max(baseWet, dState.chassis_lower.wetness * underCh);
                             }
                             for (std::uint32_t x = 0; x < kW; ++x) {
                                 const float xNorm = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);

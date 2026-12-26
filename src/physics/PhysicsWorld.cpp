@@ -83,6 +83,11 @@ struct PhysicsWorld::Impl {
     std::vector<QuadWalkerFootEvent> pending_walker_foot_events{};
     std::array<float, 4> walker_last_compaction{};
     std::array<float, 4> walker_water_submersion_m{};
+    std::array<float, 4> walker_leg_ice_freeze{};
+    std::array<bool, 4> walker_leg_frozen{};
+    float walker_belly_ice_freeze = 0.0f;
+    bool walker_belly_frozen = false;
+    float walker_ice_break_charge = 0.0f;
     float walker_air_temp_c = 10.0f;
     float walker_rain_intensity = 0.0f;
     std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
@@ -625,6 +630,11 @@ struct PhysicsWorld::Impl {
         pending_walker_foot_events.clear();
         walker_last_compaction.fill(0.0f);
         walker_water_submersion_m.fill(0.0f);
+        walker_leg_ice_freeze.fill(0.0f);
+        walker_leg_frozen.fill(false);
+        walker_belly_ice_freeze = 0.0f;
+        walker_belly_frozen = false;
+        walker_ice_break_charge = 0.0f;
         track_linear_vel_mps.fill(0.0f);
         track_scroll_dist_m.fill(0.0f);
         track_ratio = {1.0f, 1.0f};
@@ -942,6 +952,8 @@ bool PhysicsWorld::createSuspendedVehicle(
         impl_->is_walker = true;
         impl_->is_tracked = false;
         impl_->is_articulated = false;
+        impl_->four_wheel_drive_enabled = true;
+        impl_->diff_locks_enabled = true;
         impl_->last_wheel_velocities.fill(0.0f);
         impl_->last_wheel_forces.fill(0.0f);
         impl_->prev_chassis_vel = JPH::Vec3::sZero();
@@ -1288,6 +1300,34 @@ bool PhysicsWorld::stepFixed(float dt) {
                     hitOut.normal = {n.GetX(), n.GetY(), n.GetZ()};
                 }
             }
+            // Thick load-bearing lagoon ice supports walker suspension & foot rays at water_level_y,
+            // EXCEPT around legs that are already submerged below the ice surface (so refreezing ice
+            // traps submerged legs in place instead of popping them upward onto the sheet).
+            if (impl_->water_config.enabled && impl_->ice_system != nullptr) {
+                const float iceTopY = impl_->water_config.water_level_y;
+                if (origin[1] >= iceTopY && (!hitOut.hit || hitOut.position[1] < iceTopY)) {
+                    const auto iceS = impl_->ice_system->sampleAt(origin[0], origin[2]);
+                    if (iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg)) {
+                        bool legAlreadySubmergedHere = false;
+                        const auto& curLegs = impl_->walker_controller.legs();
+                        for (std::size_t li = 0; li < 4; ++li) {
+                            const float dx = curLegs[li].foot_world_sole[0] - origin[0];
+                            const float dz = curLegs[li].foot_world_sole[2] - origin[2];
+                            if ((dx * dx + dz * dz) < 0.85f * 0.85f &&
+                                curLegs[li].foot_world_sole[1] < iceTopY - 0.10f) {
+                                legAlreadySubmergedHere = true;
+                                break;
+                            }
+                        }
+                        if (!legAlreadySubmergedHere) {
+                            hitOut.hit = true;
+                            hitOut.position = {origin[0], iceTopY, origin[2]};
+                            hitOut.distance_m = origin[1] - iceTopY;
+                            hitOut.normal = {0.0f, 1.0f, 0.0f};
+                        }
+                    }
+                }
+            }
             return hitOut;
         };
 
@@ -1299,6 +1339,26 @@ bool PhysicsWorld::stepFixed(float dt) {
         stepIn.drive_input = impl_->current_forward_input;
         stepIn.steer_input = impl_->current_steering_input;
         stepIn.hand_brake_input = impl_->current_hand_brake_input;
+        stepIn.low_range = impl_->low_range_enabled;
+        for (std::size_t li = 0; li < 4; ++li) {
+            const auto& sole = impl_->walker_controller.legs()[li].foot_world_sole;
+            const float sandF = offroad::world::getSandFactor(sole[0], sole[2]);
+            const float snowDepthM = impl_->snow_system
+                ? impl_->snow_system->sampleAt(sole[0], sole[2]).effective_depth_m
+                : 0.0f;
+            float stiff = 1.0f - 0.38f * sandF;
+            if (snowDepthM > 0.04f) {
+                stiff *= std::clamp(1.0f - snowDepthM * 0.9f, 0.55f, 1.0f);
+            }
+            stepIn.surface_stiffness[li] = std::clamp(stiff, 0.45f, 1.0f);
+            if (impl_->water_config.enabled && impl_->ice_system != nullptr && snowDepthM <= 0.04f) {
+                const auto iceS = impl_->ice_system->sampleAt(sole[0], sole[2]);
+                stepIn.on_ice[li] = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg) &&
+                                    sole[1] >= impl_->water_config.water_level_y - 0.10f;
+            }
+        }
+        stepIn.ice_hold_factor = std::clamp(impl_->ice_entrapment, 0.0f, 1.0f);
+        stepIn.belly_frozen_hold = impl_->walker_belly_frozen;
         stepIn.dt = dt;
 
         const QuadWalkerStepOutput walkerOut = impl_->walker_controller.step(stepIn, raycastFn);
@@ -1398,6 +1458,204 @@ bool PhysicsWorld::stepFixed(float dt) {
             }
         }
 
+        // Per-foot & belly LagoonIceSystem fracture, freeze-in hold, break-free, and wake disturbance (walker-only).
+        if (impl_->water_config.enabled && impl_->ice_system != nullptr) {
+            const float iceTopY = impl_->water_config.water_level_y;
+            const float horizSpeed = std::hypot(linVel.GetX(), linVel.GetZ());
+            const float fwdX = -rootMat[8];
+            const float fwdZ = -rootMat[10];
+            const float fwdLen = std::hypot(fwdX, fwdZ);
+            const float nfx = (fwdLen > 1.0e-4f) ? (fwdX / fwdLen) : 0.0f;
+            const float nfz = (fwdLen > 1.0e-4f) ? (fwdZ / fwdLen) : -1.0f;
+            const float driveMag = std::abs(impl_->target_drive_input);
+            const float steerMag = std::abs(impl_->target_steering_input);
+            const bool wantsMove = (driveMag > 0.05f || steerMag > 0.05f || horizSpeed >= 0.25f);
+            const bool wantsStandUp = !impl_->walker_controller.isCrouchRequested() &&
+                                      (impl_->walker_controller.crouchAmount() > 0.05f);
+            const bool activelyTryingToMove = wantsMove || wantsStandUp;
+            bool brokeAnyIceThisStep = false;
+
+            auto breakDiscAt = [&](float fx, float fz, float radiusM, float loadKg) -> bool {
+                if (impl_->ice_system->fractureDisc(fx, fz, radiusM, nfx, nfz, horizSpeed, loadKg)) {
+                    if (impl_->snow_system) {
+                        impl_->snow_system->clearSnowDisc(fx, fz, radiusM + 0.15f);
+                    }
+                    impl_->has_pending_ice_break = true;
+                    impl_->pending_ice_break_xz = {fx, fz};
+                    brokeAnyIceThisStep = true;
+                    return true;
+                }
+                return false;
+            };
+
+            const auto& bm = impl_->walker_controller.bodyMotion();
+            // 1. Touchdown / slip-smear events always apply impact loading onto thin intact ice.
+            for (std::size_t ei = 0; ei < walkerOut.foot_event_count; ++ei) {
+                const auto& ev = walkerOut.foot_events[ei];
+                if (ev.is_touchdown || ev.is_slip_smear) {
+                    const float fx = ev.foot_sole_world[0];
+                    const float fy = ev.foot_sole_world[1];
+                    const float fz = ev.foot_sole_world[2];
+                    const auto iceS = impl_->ice_system->sampleAt(fx, fz);
+                    if (!iceS.in_domain) continue;
+                    const float fnKg = (ev.leg_index < 4) ? (bm.foot_normal_forces_n[ev.leg_index] / 9.81f) : 0.0f;
+                    const float impactLoadKg = ev.is_touchdown
+                        ? std::max(impl_->chassis_mass_kg, fnKg)
+                        : std::max(impl_->chassis_mass_kg * 0.5f, fnKg);
+                    if (iceS.intact_mask > 0.25f && iceS.thickness_m > 0.004f && fy <= iceTopY + 0.25f) {
+                        (void)breakDiscAt(fx, fz, 0.55f, impactLoadKg);
+                    } else if (iceS.intact_mask <= 0.25f && fy <= iceTopY + 0.08f) {
+                        impl_->ice_system->disturbWake(fx, fz, 0.65f, 2.5f);
+                    }
+                }
+            }
+
+            // 2. Per-leg freeze-in / break-free (do NOT clear/fracture endlessly while stationary!).
+            const bool anyFrozenBefore =
+                impl_->walker_leg_frozen[0] || impl_->walker_leg_frozen[1] ||
+                impl_->walker_leg_frozen[2] || impl_->walker_leg_frozen[3] ||
+                impl_->walker_belly_frozen;
+            const float effortInput = std::max({driveMag, steerMag, wantsStandUp ? 1.0f : 0.0f});
+            if (anyFrozenBefore && activelyTryingToMove) {
+                impl_->walker_ice_break_charge = std::min(1.5f, impl_->walker_ice_break_charge + (0.85f + effortInput * 0.90f) * dt);
+            } else {
+                impl_->walker_ice_break_charge = std::max(0.0f, impl_->walker_ice_break_charge - 2.0f * dt);
+            }
+            const float lowRangeBreakMult = impl_->low_range_enabled ? 1.35f : 1.0f;
+            const float walkerBreakForceN =
+                (activelyTryingToMove ? (effortInput * 12000.0f * lowRangeBreakMult + horizSpeed * impl_->chassis_mass_kg * 2.5f) : 0.0f) +
+                impl_->walker_ice_break_charge * 20000.0f * lowRangeBreakMult;
+
+            const auto& wLegsIce = impl_->walker_controller.legs();
+            float maxFreezeEnt = 0.0f;
+            for (std::size_t li = 0; li < 4; ++li) {
+                const float fx = wLegsIce[li].foot_world_sole[0];
+                const float fy = wLegsIce[li].foot_world_sole[1];
+                const float fz = wLegsIce[li].foot_world_sole[2];
+                const auto iceS = impl_->ice_system->sampleAt(fx, fz);
+                const bool legSubmerged = iceS.in_domain && (fy < iceTopY - 0.08f);
+                const bool legOnTopThin = iceS.in_domain && (fy >= iceTopY - 0.08f && fy <= iceTopY + 0.25f) &&
+                                          wLegsIce[li].grounded && !wLegsIce[li].swinging;
+                if (legOnTopThin && iceS.intact_mask > 0.25f && iceS.thickness_m > 0.004f) {
+                    const float fnKg = bm.foot_normal_forces_n[li] / 9.81f;
+                    const float loadKg = std::max(impl_->chassis_mass_kg, fnKg);
+                    if (loadKg > iceS.capacity_kg) {
+                        (void)breakDiscAt(fx, fz, 0.55f, loadKg);
+                    }
+                    impl_->walker_leg_ice_freeze[li] = std::max(0.0f, impl_->walker_leg_ice_freeze[li] - 3.0f * dt);
+                    impl_->walker_leg_frozen[li] = false;
+                } else if (legSubmerged) {
+                    if (activelyTryingToMove) {
+                        const float hCm = iceS.thickness_m * 100.0f;
+                        const float legBreakReqN = 180.0f * hCm * hCm;
+                        if (iceS.intact_mask > 0.25f && iceS.thickness_m > 0.015f) {
+                            if (walkerBreakForceN > legBreakReqN) {
+                                (void)breakDiscAt(fx, fz, 0.70f, 1.0e9f);
+                                impl_->walker_leg_ice_freeze[li] = 0.0f;
+                                impl_->walker_leg_frozen[li] = false;
+                            } else {
+                                // Still held while building breakout effort.
+                                const float targetF = std::clamp((iceS.thickness_m - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+                                impl_->walker_leg_ice_freeze[li] = std::max(impl_->walker_leg_ice_freeze[li], targetF);
+                                impl_->walker_leg_frozen[li] = (iceS.thickness_m >= 0.025f && impl_->walker_leg_ice_freeze[li] >= 0.40f);
+                            }
+                        } else {
+                            if (horizSpeed > 0.25f) {
+                                impl_->ice_system->disturbWake(fx, fz, 0.65f, 2.5f);
+                            }
+                            impl_->walker_leg_ice_freeze[li] = std::max(0.0f, impl_->walker_leg_ice_freeze[li] - 2.5f * dt);
+                            impl_->walker_leg_frozen[li] = false;
+                        }
+                    } else {
+                        // Completely stationary submerged leg: allow ice to refreeze tightly around it!
+                        if (iceS.thickness_m > 0.015f) {
+                            const float targetF = std::clamp((iceS.thickness_m - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+                            impl_->walker_leg_ice_freeze[li] = std::min(1.0f, std::max(impl_->walker_leg_ice_freeze[li], targetF * 0.5f) + 1.20f * dt);
+                            impl_->walker_leg_ice_freeze[li] = std::min(impl_->walker_leg_ice_freeze[li], targetF);
+                            impl_->walker_leg_frozen[li] = (iceS.thickness_m >= 0.025f && impl_->walker_leg_ice_freeze[li] >= 0.40f);
+                        } else {
+                            impl_->walker_leg_ice_freeze[li] = std::max(0.0f, impl_->walker_leg_ice_freeze[li] - 1.5f * dt);
+                            impl_->walker_leg_frozen[li] = false;
+                        }
+                    }
+                } else {
+                    impl_->walker_leg_ice_freeze[li] = std::max(0.0f, impl_->walker_leg_ice_freeze[li] - 3.0f * dt);
+                    impl_->walker_leg_frozen[li] = false;
+                }
+                impl_->wheel_frozen[li] = impl_->walker_leg_frozen[li];
+                impl_->wheel_ice_entrapment[li] = impl_->walker_leg_ice_freeze[li];
+                maxFreezeEnt = std::max(maxFreezeEnt, impl_->walker_leg_ice_freeze[li]);
+            }
+
+            // 3. Torso/belly ice-breaking (initial crouch drop onto thin ice or stand-up breakout) & freeze-in.
+            {
+                const auto visualRoot = impl_->walker_controller.applyBodyMotion(rootMat);
+                const float bellyWorldY = visualRoot[13] + impl_->walker_controller.geometry().belly_clearance_m;
+                const float cx = visualRoot[12];
+                const float cz = visualRoot[14];
+                constexpr std::array<float, 3> kBellyOffsets{-1.00f, 0.0f, 1.00f};
+                constexpr float kBellyDiscRadiusM = 1.15f;
+                const bool crouchLowering = impl_->walker_controller.isCrouchRequested() &&
+                                            (impl_->walker_controller.crouchAmount() < 0.99f);
+                const bool bellySubmerged = (bellyWorldY <= iceTopY + 0.08f);
+                if (bellySubmerged) {
+                    const auto centerIce = impl_->ice_system->sampleAt(cx, cz);
+                    if (crouchLowering) {
+                        // Actively crouching down onto/through thin ice: shatter belly discs & disturb wake.
+                        for (const float off : kBellyOffsets) {
+                            const float bx = cx + nfx * off;
+                            const float bz = cz + nfz * off;
+                            const auto iceS = impl_->ice_system->sampleAt(bx, bz);
+                            if (!iceS.in_domain) continue;
+                            if (iceS.intact_mask > 0.25f && iceS.thickness_m > 0.004f) {
+                                (void)breakDiscAt(bx, bz, kBellyDiscRadiusM, impl_->chassis_mass_kg);
+                            } else if (off == 0.0f && iceS.intact_mask <= 0.25f) {
+                                impl_->ice_system->disturbWake(bx, bz, kBellyDiscRadiusM, 2.5f);
+                            }
+                        }
+                        impl_->walker_belly_frozen = false;
+                        impl_->walker_belly_ice_freeze = std::max(0.0f, impl_->walker_belly_ice_freeze - 2.0f * dt);
+                    } else if (wantsStandUp || wantsMove) {
+                        const float hCm = centerIce.thickness_m * 100.0f;
+                        const float bellyBreakReqN = 180.0f * hCm * hCm;
+                        if (centerIce.in_domain && centerIce.intact_mask > 0.25f && centerIce.thickness_m > 0.015f) {
+                            if (walkerBreakForceN > bellyBreakReqN) {
+                                for (const float off : kBellyOffsets) {
+                                    (void)breakDiscAt(cx + nfx * off, cz + nfz * off, kBellyDiscRadiusM, 1.0e9f);
+                                }
+                                impl_->walker_belly_frozen = false;
+                                impl_->walker_belly_ice_freeze = 0.0f;
+                            } else {
+                                const float targetB = std::clamp((centerIce.thickness_m - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+                                impl_->walker_belly_ice_freeze = std::max(impl_->walker_belly_ice_freeze, targetB);
+                                impl_->walker_belly_frozen = (centerIce.thickness_m >= 0.025f && impl_->walker_belly_ice_freeze >= 0.40f);
+                            }
+                        } else {
+                            impl_->walker_belly_frozen = false;
+                            impl_->walker_belly_ice_freeze = std::max(0.0f, impl_->walker_belly_ice_freeze - 2.5f * dt);
+                        }
+                    } else if (centerIce.in_domain && centerIce.thickness_m > 0.015f) {
+                        // Lying completely still crouched in freezing water: refreeze around torso!
+                        const float targetB = std::clamp((centerIce.thickness_m - 0.015f) / (0.12f - 0.015f), 0.0f, 1.0f);
+                        impl_->walker_belly_ice_freeze = std::min(1.0f, std::max(impl_->walker_belly_ice_freeze, targetB * 0.5f) + 1.20f * dt);
+                        impl_->walker_belly_ice_freeze = std::min(impl_->walker_belly_ice_freeze, targetB);
+                        impl_->walker_belly_frozen = (centerIce.thickness_m >= 0.025f && impl_->walker_belly_ice_freeze >= 0.40f);
+                    }
+                    maxFreezeEnt = std::max(maxFreezeEnt, impl_->walker_belly_ice_freeze);
+                } else {
+                    impl_->walker_belly_frozen = false;
+                    impl_->walker_belly_ice_freeze = std::max(0.0f, impl_->walker_belly_ice_freeze - 3.0f * dt);
+                }
+            }
+
+            if (brokeAnyIceThisStep && !impl_->walker_leg_frozen[0] && !impl_->walker_leg_frozen[1] &&
+                !impl_->walker_leg_frozen[2] && !impl_->walker_leg_frozen[3] && !impl_->walker_belly_frozen) {
+                impl_->walker_ice_break_charge = 0.0f;
+            }
+            impl_->ice_entrapment = maxFreezeEnt;
+            impl_->ice_system->notifyBreakingThisStep(brokeAnyIceThisStep);
+        }
+
         // Update walker-specific water interaction sample for the 4 independent feet.
         if (impl_->water_config.enabled) {
             WaterInteractionSample ws{};
@@ -1418,8 +1676,10 @@ bool PhysicsWorld::stepFixed(float dt) {
                 bool onIce = false;
                 if (impl_->ice_system && inWaterBounds) {
                     const auto iceS = impl_->ice_system->sampleAt(fx, fz);
-                    onIce = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg);
+                    onIce = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg) &&
+                            (fy >= wLevel - 0.10f);
                 }
+                impl_->wheel_on_ice[li] = onIce;
                 const float subDepthM = (inWaterBounds && !onIce && fy < wLevel)
                     ? (wLevel - fy)
                     : 0.0f;
@@ -1451,9 +1711,12 @@ bool PhysicsWorld::stepFixed(float dt) {
             dirtIn.air_temperature_c = impl_->walker_air_temp_c;
             dirtIn.rain_intensity = impl_->walker_rain_intensity;
             if (impl_->water_config.enabled) {
-                const float rx = rootMat[12];
-                const float ry = rootMat[13];
-                const float rz = rootMat[14];
+                // Measure submersion against the LIVE crouched/VMC visual torso pose,
+                // not the un-crouched Jolt physics root height.
+                const auto visualRoot = impl_->walker_controller.applyBodyMotion(rootMat);
+                const float rx = visualRoot[12];
+                const float ry = visualRoot[13];
+                const float rz = visualRoot[14];
                 const bool chInWater =
                     rx >= impl_->water_config.world_min_x &&
                     rx <= impl_->water_config.world_min_x + impl_->water_config.world_size_x &&
@@ -1467,7 +1730,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                 if (chInWater && !chOnIce) {
                     const float wY = impl_->water_config.water_level_y;
                     dirtIn.chassis_belly_submersion_m = std::max(0.0f, wY - (ry + 1.20f));
-                    dirtIn.chassis_upper_submersion_m = std::max(0.0f, wY - (ry + 1.65f));
+                    dirtIn.chassis_upper_submersion_m = std::max(0.0f, wY - (ry + 1.55f));
                 }
             }
             for (std::size_t ei = 0; ei < walkerOut.foot_event_count; ++ei) {
@@ -2176,7 +2439,7 @@ void PhysicsWorld::setLowRange(bool enabled) noexcept {
         return;
     }
     impl_->low_range_enabled = enabled;
-    if (impl_->is_tracked) {
+    if (impl_->is_tracked || impl_->is_walker) {
         return;
     }
     if (impl_->vehicle_constraint) {
@@ -2260,7 +2523,7 @@ void PhysicsWorld::setFourWheelDrive(bool enabled) noexcept {
     if (!impl_) {
         return;
     }
-    if (impl_->is_tracked) {
+    if (impl_->is_tracked || impl_->is_walker) {
         impl_->four_wheel_drive_enabled = true;
         return;
     }
@@ -2286,21 +2549,21 @@ void PhysicsWorld::setFourWheelDrive(bool enabled) noexcept {
 }
 
 void PhysicsWorld::toggleFourWheelDrive() noexcept {
-    if (!impl_ || impl_->is_tracked) {
+    if (!impl_ || impl_->is_tracked || impl_->is_walker) {
         return;
     }
     setFourWheelDrive(!impl_->four_wheel_drive_enabled);
 }
 
 bool PhysicsWorld::isFourWheelDrive() const noexcept {
-    return impl_ ? impl_->four_wheel_drive_enabled : false;
+    return impl_ ? (impl_->is_walker ? true : impl_->four_wheel_drive_enabled) : false;
 }
 
 void PhysicsWorld::setDiffLocks(bool enabled) noexcept {
     if (!impl_) {
         return;
     }
-    if (impl_->is_tracked) {
+    if (impl_->is_tracked || impl_->is_walker) {
         impl_->diff_locks_enabled = true;
         return;
     }
@@ -2326,14 +2589,14 @@ void PhysicsWorld::setDiffLocks(bool enabled) noexcept {
 }
 
 void PhysicsWorld::toggleDiffLocks() noexcept {
-    if (!impl_ || impl_->is_tracked) {
+    if (!impl_ || impl_->is_tracked || impl_->is_walker) {
         return;
     }
     setDiffLocks(!impl_->diff_locks_enabled);
 }
 
 bool PhysicsWorld::isDiffLocksEnabled() const noexcept {
-    return impl_ ? impl_->diff_locks_enabled : false;
+    return impl_ ? (impl_->is_walker ? true : impl_->diff_locks_enabled) : false;
 }
 
 DrivetrainState PhysicsWorld::drivetrainState() const noexcept {
@@ -2887,6 +3150,13 @@ bool PhysicsWorld::isWalkerVehicle() const noexcept {
     return impl_ && impl_->is_walker;
 }
 
+std::array<float, 16> PhysicsWorld::interpolatedWalkerChassisVisualMatrix() const noexcept {
+    if (!impl_ || !impl_->is_walker) {
+        return interpolatedChassisWorldMatrix();
+    }
+    return impl_->walker_controller.applyBodyMotion(interpolatedChassisWorldMatrix());
+}
+
 std::array<QuadWalkerLegWorldMatrices, 4> PhysicsWorld::interpolatedWalkerLegWorldMatrices() const noexcept {
     if (!impl_ || !impl_->is_walker) {
         return {};
@@ -2911,7 +3181,11 @@ QuadWalkerDiagnostics PhysicsWorld::walkerDiagnostics() const noexcept {
     for (std::size_t i = 0; i < 4; ++i) {
         diag.legs[i].last_compaction = impl_->walker_last_compaction[i];
         diag.legs[i].water_submersion_m = impl_->walker_water_submersion_m[i];
+        diag.legs[i].ice_freeze = impl_->walker_leg_ice_freeze[i];
+        diag.legs[i].frozen_in_ice = impl_->walker_leg_frozen[i];
     }
+    diag.ice_entrapment = impl_->ice_entrapment;
+    diag.belly_frozen_in_ice = impl_->walker_belly_frozen;
     return diag;
 }
 
@@ -2921,6 +3195,24 @@ void PhysicsWorld::setWalkerWeather(float airTempC, float rainIntensity) noexcep
     }
     impl_->walker_air_temp_c = airTempC;
     impl_->walker_rain_intensity = std::clamp(rainIntensity, 0.0f, 1.0f);
+}
+
+void PhysicsWorld::setWalkerCrouch(bool crouched) noexcept {
+    if (!impl_ || !impl_->is_walker) {
+        return;
+    }
+    impl_->walker_controller.setCrouchRequested(crouched);
+}
+
+void PhysicsWorld::toggleWalkerCrouch() noexcept {
+    if (!impl_ || !impl_->is_walker) {
+        return;
+    }
+    impl_->walker_controller.toggleCrouch();
+}
+
+bool PhysicsWorld::isWalkerCrouched() const noexcept {
+    return (impl_ && impl_->is_walker) ? impl_->walker_controller.isCrouchRequested() : false;
 }
 
 bool PhysicsWorld::wheelHasContact(std::size_t wheelIndex) const noexcept {
@@ -2954,6 +3246,8 @@ VehicleTelemetry PhysicsWorld::vehicleTelemetry() const noexcept {
         t.brake_lights_on = (impl_->current_brake_input > 0.05f || impl_->current_hand_brake_input > 0.1f);
         t.current_gear = (impl_->current_forward_input < -0.05f) ? -1 : ((impl_->current_forward_input > 0.05f) ? 1 : 0);
         t.four_wheel_drive_enabled = true;
+        t.diff_locks_enabled = true;
+        t.low_range_enabled = impl_->low_range_enabled;
         t.force_budget = impl_->last_force_budget;
         t.damage = impl_->damage_state;
 

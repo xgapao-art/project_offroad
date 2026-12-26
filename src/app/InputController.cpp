@@ -25,6 +25,7 @@ RawToggleSnapshot InputController::captureWindowToggles(offroad::platform::Windo
     raw.handbrake_toggle = window.consumeHandbrakeToggleRequested();
     raw.four_wheel_drive_toggle = window.consumeFourWheelDriveToggleRequested();
     raw.diff_lock_toggle = window.consumeDiffLockToggleRequested();
+    raw.crouch_toggle = window.consumeCrouchToggleRequested();
     raw.vehicle_recover = window.consumeVehicleRecoverRequested();
     raw.vehicle_switch = window.consumeVehicleSwitchRequested();
     raw.scene_reset = window.consumeSceneResetRequested();
@@ -92,6 +93,7 @@ InputToggleActions InputController::processToggles(
     actions.toggle_handbrake = raw.handbrake_toggle;
     actions.toggle_four_wheel_drive = raw.four_wheel_drive_toggle;
     actions.toggle_diff_lock = raw.diff_lock_toggle;
+    actions.toggle_crouch = raw.crouch_toggle;
     actions.recover_vehicle = raw.vehicle_recover;
     actions.switch_vehicle = raw.vehicle_switch;
     actions.reset_scene = raw.scene_reset;

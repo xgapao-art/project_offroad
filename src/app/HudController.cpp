@@ -425,16 +425,26 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
         if (input.walker_diag != nullptr && input.walker_diag->valid &&
             textLen + 1 < text_buf_.size()) {
             const auto& wd = *input.walker_diag;
+            char frzBuf[32]{};
+            if (wd.ice_entrapment > 0.01f) {
+                std::snprintf(
+                    frzBuf,
+                    sizeof(frzBuf),
+                    wd.belly_frozen_in_ice ? " ICE=BELLY_FRZ(%.0f%%)" : " frz=%.0f%%",
+                    wd.ice_entrapment * 100.0f
+                );
+            }
             int wWritten = std::snprintf(
                 text_buf_.data() + textLen,
                 text_buf_.size() - textLen,
-                "\nWALKER: mode=TROT freq=%.2fHz stride=%.2fm stepH=%.2fm grnd=%d/4 v=%.2fm/s dirt=%.0f%%",
+                "\nWALKER: mode=TROT freq=%.2fHz stride=%.2fm stepH=%.2fm grnd=%d/4 v=%.2fm/s dirt=%.0f%%%s",
                 wd.gait_freq_hz,
                 wd.stride_length_m,
                 wd.step_height_m,
                 wd.grounded_leg_count,
                 wd.horiz_speed_mps,
-                wd.chassis_dirt * 100.0f
+                wd.chassis_dirt * 100.0f,
+                frzBuf
             );
             if (wWritten > 0) {
                 textLen = std::min(
@@ -445,9 +455,13 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
             static constexpr std::array<const char*, 4> kLegLabels{"FL", "FR", "RL", "RR"};
             for (std::size_t li = 0; li < 4 && textLen + 1 < text_buf_.size(); ++li) {
                 const auto& ld = wd.legs[li];
-                char subBuf[24]{};
-                if (ld.water_submersion_m > 0.001f) {
+                char subBuf[48]{};
+                if (ld.water_submersion_m > 0.001f && ld.frozen_in_ice) {
+                    std::snprintf(subBuf, sizeof(subBuf), " sub=%.2fm FROZEN", ld.water_submersion_m);
+                } else if (ld.water_submersion_m > 0.001f) {
                     std::snprintf(subBuf, sizeof(subBuf), " sub=%.2fm", ld.water_submersion_m);
+                } else if (ld.frozen_in_ice) {
+                    std::snprintf(subBuf, sizeof(subBuf), " FROZEN");
                 }
                 wWritten = std::snprintf(
                     text_buf_.data() + textLen,

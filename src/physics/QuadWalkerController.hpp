@@ -76,6 +76,8 @@ struct QuadWalkerLegDiagnostics {
     float last_compaction = 0.0f;    // last stamped footprint compaction [0, 1]
     float water_submersion_m = 0.0f; // meters below water_level_y (0 if dry)
     float dirt_amount = 0.0f;        // combined foot dirt+sand [0, 1]
+    float ice_freeze = 0.0f;         // [0, 1] freeze-in grip around submerged leg
+    bool frozen_in_ice = false;      // true when held by refrozen ice
 };
 
 struct QuadWalkerDirtSegment {
@@ -93,6 +95,7 @@ struct QuadWalkerDirtState {
     QuadWalkerDirtSegment chassis_lower{}; // belly/skirts/bumpers (y ~1.20-1.55 m)
     QuadWalkerDirtSegment chassis_upper{}; // upper hull/roof rack (y ~1.55-2.20 m)
     QuadWalkerDirtSegment chassis{};       // summary alias for HUD
+    float chassis_washed_local_y_m = 0.0f; // highest torso-local Y reached by water (0 if never submerged)
 };
 
 struct QuadWalkerDirtInput {
@@ -110,6 +113,39 @@ struct QuadWalkerDirtInput {
     std::array<bool, 4> on_solid_ice{};
 };
 
+struct QuadWalkerMassProperties {
+    float chassis_kg = 1760.0f;
+    float hip_kg = 25.0f;
+    float upper_kg = 65.0f;
+    float lower_kg = 50.0f;
+    float foot_kg = 20.0f;
+
+    [[nodiscard]] constexpr float totalMassKg() const noexcept {
+        return chassis_kg + 4.0f * (hip_kg + upper_kg + lower_kg + foot_kg);
+    }
+};
+
+struct QuadWalkerCompositeMassState {
+    float total_mass_kg = 2400.0f;
+    std::array<float, 3> com_local_m{0.0f, 0.0f, 0.0f}; // relative to chassis center (0, 1.70, 0)
+    std::array<float, 3> com_world_m{0.0f, 0.0f, 0.0f};
+    std::array<float, 9> inertia_local_kg_m2{}; // row-major symmetric 3x3 about com_local_m
+};
+
+struct QuadWalkerBodyMotionState {
+    // 6-DOF compliant state relative to physics chassis node center (0, 1.70, 0)
+    std::array<float, 3> pos_offset_m{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> lin_vel_mps{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> rot_offset_rad{0.0f, 0.0f, 0.0f}; // (pitch_x, yaw_y, roll_z)
+    std::array<float, 3> ang_vel_rad_s{0.0f, 0.0f, 0.0f};
+    std::array<float, 4> foot_normal_forces_n{0.0f, 0.0f, 0.0f, 0.0f};
+    QuadWalkerCompositeMassState composite_mass{};
+    // Convenience aliases matching pos_offset_m[1], rot_offset_rad[0], rot_offset_rad[2].
+    float heave_m = 0.0f;
+    float pitch_rad = 0.0f;    // +pitch = nose up around local +X (-Z forward)
+    float roll_rad = 0.0f;     // +roll = right side down around local -Z
+};
+
 struct QuadWalkerDiagnostics {
     bool valid = false;
     float gait_freq_hz = 0.0f;
@@ -118,6 +154,9 @@ struct QuadWalkerDiagnostics {
     int grounded_leg_count = 0;
     float horiz_speed_mps = 0.0f;
     float chassis_dirt = 0.0f;
+    float ice_entrapment = 0.0f;
+    bool belly_frozen_in_ice = false;
+    QuadWalkerBodyMotionState body_motion{};
     std::array<QuadWalkerLegDiagnostics, 4> legs{};
     QuadWalkerDirtState dirt_state{};
 };
@@ -185,6 +224,11 @@ struct QuadWalkerStepInput {
     float drive_input = 0.0f;     // [-1, +1]
     float steer_input = 0.0f;     // [-1 left, +1 right]
     float hand_brake_input = 0.0f;// [0, 1]
+    bool low_range = false;       // L mode: 0.5x walking/turn speed
+    std::array<float, 4> surface_stiffness{1.0f, 1.0f, 1.0f, 1.0f}; // 1.0=firm dirt, ~0.6=sand/mud
+    std::array<bool, 4> on_ice{false, false, false, false};         // true on bare supporting ice
+    float ice_hold_factor = 0.0f; // [0, 1] freeze-in resistance holding legs/belly in ice
+    bool belly_frozen_hold = false; // true while refrozen ice locks crouched torso down
     float dt = 1.0f / 60.0f;
 };
 
@@ -211,11 +255,32 @@ public:
     void reset(const std::array<float, 16>& chassisWorldMatrix);
 
     [[nodiscard]] const QuadWalkerGeometry& geometry() const noexcept { return geom_; }
+    [[nodiscard]] const QuadWalkerMassProperties& massProperties() const noexcept { return mass_props_; }
     [[nodiscard]] const std::array<QuadWalkerLegState, 4>& legs() const noexcept { return legs_; }
     [[nodiscard]] float gaitPhase() const noexcept { return gait_phase_; }
     [[nodiscard]] float currentForwardSpeedMps() const noexcept { return forward_speed_mps_; }
     [[nodiscard]] const QuadWalkerDiagnostics& diagnostics() const noexcept { return last_diag_; }
     [[nodiscard]] const QuadWalkerDirtState& dirtState() const noexcept { return dirt_state_; }
+    [[nodiscard]] const QuadWalkerBodyMotionState& bodyMotion() const noexcept { return body_motion_; }
+    void setCrouchRequested(bool crouched) noexcept { crouch_requested_ = crouched; }
+    void toggleCrouch() noexcept { crouch_requested_ = !crouch_requested_; }
+    [[nodiscard]] bool isCrouchRequested() const noexcept { return crouch_requested_; }
+    [[nodiscard]] float crouchAmount() const noexcept { return crouch_amount_; }
+    [[nodiscard]] float crouchDropMeters() const noexcept { return crouch_drop_m_; }
+
+    /// Computes composite mass, world/local CoM, and 3x3 parallel-axis inertia tensor
+    /// across chassis + all 16 solved leg segments.
+    [[nodiscard]] static QuadWalkerCompositeMassState computeCompositeMassProperties(
+        const std::array<float, 16>& chassisWorldMatrix,
+        const std::array<QuadWalkerLegWorldMatrices, 4>& legMats,
+        const QuadWalkerGeometry& geom = {},
+        const QuadWalkerMassProperties& massProps = {}
+    ) noexcept;
+
+    /// Applies 6-DOF VMC torso compliance (posOffset, pitch, roll) to the physics chassis world matrix.
+    [[nodiscard]] std::array<float, 16> applyBodyMotion(
+        const std::array<float, 16>& chassisWorldMatrix
+    ) const noexcept;
 
     /// Maps actual world water_level_y across a bent leg's (sole, ankle, knee, hip) world Y
     /// heights into segment-local leg height [0, 1.72 m] matching static_mesh.frag localLegY.
@@ -251,11 +316,19 @@ public:
 
 private:
     QuadWalkerGeometry geom_{};
+    QuadWalkerMassProperties mass_props_{};
     std::array<QuadWalkerLegState, 4> legs_{};
     QuadWalkerDiagnostics last_diag_{};
     QuadWalkerDirtState dirt_state_{};
+    QuadWalkerBodyMotionState body_motion_{};
+    std::array<float, 3> prev_lin_vel_world_{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> smooth_chassis_accel_world_{0.0f, 0.0f, 0.0f};
     float gait_phase_ = 0.0f;
     float forward_speed_mps_ = 0.0f;
+    bool crouch_requested_ = false;
+    float crouch_amount_ = 0.0f;
+    float crouch_drop_m_ = 0.0f;
+    float crouch_max_drop_m_ = 0.88f;
     bool initialized_ = false;
 };
 

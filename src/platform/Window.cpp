@@ -227,6 +227,7 @@ Window::Window(Window&& other) noexcept
     , handbrake_toggle_requested_(std::exchange(other.handbrake_toggle_requested_, false))
     , four_wheel_drive_toggle_requested_(std::exchange(other.four_wheel_drive_toggle_requested_, false))
     , diff_lock_toggle_requested_(std::exchange(other.diff_lock_toggle_requested_, false))
+    , crouch_toggle_requested_(std::exchange(other.crouch_toggle_requested_, false))
     , frame_pacing_diag_toggle_requested_(std::exchange(other.frame_pacing_diag_toggle_requested_, false))
     , vehicle_switch_requested_(std::exchange(other.vehicle_switch_requested_, false))
     , escape_key_requested_(std::exchange(other.escape_key_requested_, false))
@@ -262,6 +263,7 @@ Window& Window::operator=(Window&& other) noexcept {
         handbrake_toggle_requested_ = std::exchange(other.handbrake_toggle_requested_, false);
         four_wheel_drive_toggle_requested_ = std::exchange(other.four_wheel_drive_toggle_requested_, false);
         diff_lock_toggle_requested_ = std::exchange(other.diff_lock_toggle_requested_, false);
+        crouch_toggle_requested_ = std::exchange(other.crouch_toggle_requested_, false);
         vehicle_switch_requested_ = std::exchange(other.vehicle_switch_requested_, false);
         escape_key_requested_ = std::exchange(other.escape_key_requested_, false);
         frame_pacing_diag_toggle_requested_ = std::exchange(other.frame_pacing_diag_toggle_requested_, false);
@@ -458,6 +460,11 @@ void Window::processEvent(const SDL_Event& event) {
                            !SDL_TextInputActive(window_)) {
                     diff_lock_toggle_requested_ = true;
                 } else if (!event.key.repeat &&
+                           event.key.scancode == SDL_SCANCODE_X &&
+                           (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+                           !SDL_TextInputActive(window_)) {
+                    crouch_toggle_requested_ = true;
+                } else if (!event.key.repeat &&
                            event.key.scancode == SDL_SCANCODE_V &&
                            (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
                            !SDL_TextInputActive(window_)) {
@@ -595,6 +602,10 @@ bool Window::consumeFourWheelDriveToggleRequested() noexcept {
 
 bool Window::consumeDiffLockToggleRequested() noexcept {
     return std::exchange(diff_lock_toggle_requested_, false);
+}
+
+bool Window::consumeCrouchToggleRequested() noexcept {
+    return std::exchange(crouch_toggle_requested_, false);
 }
 
 bool Window::consumeFramePacingDiagToggleRequested() noexcept {

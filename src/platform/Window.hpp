@@ -101,6 +101,9 @@ public:
     bool consumeDiffLockToggleRequested() noexcept;
 
     [[nodiscard]]
+    bool consumeCrouchToggleRequested() noexcept;
+
+    [[nodiscard]]
     bool consumeFramePacingDiagToggleRequested() noexcept;
 
     [[nodiscard]]
@@ -177,6 +180,7 @@ private:
     bool handbrake_toggle_requested_ = false;
     bool four_wheel_drive_toggle_requested_ = false;
     bool diff_lock_toggle_requested_ = false;
+    bool crouch_toggle_requested_ = false;
     bool frame_pacing_diag_toggle_requested_ = false;
     bool vehicle_switch_requested_ = false;
     bool escape_key_requested_ = false;
