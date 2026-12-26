@@ -4693,35 +4693,45 @@ int main(int argc, char** argv) {
                             } else if (localY < 1.28f) {
                                 const float t = smooth01(1.05f, 1.28f, localY);
                                 baseMud = avgLowerMud * (1.0f - t) + std::max(avgUpperMud, lowChMud) * t;
-                                baseWet = avgLowerWet * (1.0f - t) + std::max(avgUpperWet, dState.chassis_lower.wetness) * t;
+                                baseWet = avgLowerWet * (1.0f - t) + dState.chassis_rain_wetness * t;
                             } else if (localY < 1.46f) {
                                 const float t = smooth01(1.28f, 1.46f, localY);
                                 baseMud = lowChMud * (1.0f - 0.35f * t);
-                                baseWet = dState.chassis_lower.wetness * (1.0f - 0.35f * t);
+                                baseWet = dState.chassis_rain_wetness;
                             } else if (localY < 1.72f) {
                                 const float t = smooth01(1.46f, 1.72f, localY);
                                 baseMud = (lowChMud * 0.65f) * (1.0f - t) + upChMud * t;
-                                baseWet = (dState.chassis_lower.wetness * 0.65f) * (1.0f - t) + dState.chassis_upper.wetness * t;
+                                baseWet = dState.chassis_rain_wetness;
                             } else {
                                 const float roofFade = 1.0f - 0.85f * smooth01(1.72f, 2.45f, localY);
                                 baseMud = upChMud * roofFade;
-                                baseWet = dState.chassis_upper.wetness * (1.0f - 0.40f * smooth01(1.72f, 2.45f, localY));
-                            }
-                            // Apply max torso waterline reached during crouching/deep wading so
-                            // submerged lower hull/vents/hazard strip stay visibly clean & damp
-                            // after standing back up while parts above the line remain dusty.
-                            if (dState.chassis_washed_local_y_m > 1.20f && localY >= 1.20f) {
-                                const float wLine = dState.chassis_washed_local_y_m;
-                                const float underCh = 1.0f - smooth01(wLine - 0.06f, wLine + 0.06f, localY);
-                                baseMud *= (1.0f - 0.92f * underCh);
-                                baseWet = std::max(baseWet, dState.chassis_lower.wetness * underCh);
+                                baseWet = dState.chassis_rain_wetness;
                             }
                             for (std::uint32_t x = 0; x < kW; ++x) {
                                 const float xNorm = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);
                                 const float xEdge = 0.88f + 0.12f * std::abs(xNorm * 2.0f - 1.0f);
                                 const float gentleVar = 0.92f + 0.08f * zWave * xEdge;
-                                const float m = std::clamp(baseMud * gentleVar, 0.0f, 1.0f);
-                                const float w = std::clamp(baseWet * (0.94f + 0.06f * zWave), 0.0f, 1.0f);
+                                float colMud = baseMud;
+                                float colWet = baseWet;
+                                // Apply per-(x,z) rest-frame tilted waterline plane strictly for hull voxels:
+                                // submerged surfaces wash cleanly & darken while everything above stays DRY (0).
+                                if (localY >= 1.20f) {
+                                    const std::size_t cellIdx =
+                                        static_cast<std::size_t>(z) * offroad::physics::QuadWalkerDirtState::kHullGridX + x;
+                                    const float washY = dState.chassis_washed_y_xz[cellIdx];
+                                    const float wetY = dState.chassis_wet_y_xz[cellIdx];
+                                    const float cellWaterWet = dState.chassis_water_wetness_xz[cellIdx];
+                                    if (washY > 1.20f) {
+                                        const float underWash = 1.0f - smooth01(washY - 0.03f, washY + 0.03f, localY);
+                                        colMud *= (1.0f - 0.92f * underWash);
+                                    }
+                                    if (wetY > 1.20f && cellWaterWet > 0.0f) {
+                                        const float underWet = 1.0f - smooth01(wetY - 0.03f, wetY + 0.03f, localY);
+                                        colWet = std::max(colWet, cellWaterWet * underWet);
+                                    }
+                                }
+                                const float m = std::clamp(colMud * gentleVar, 0.0f, 1.0f);
+                                const float w = std::clamp(colWet * (0.94f + 0.06f * zWave), 0.0f, 1.0f);
                                 const std::size_t idx = (static_cast<std::size_t>(z) * kH * kW + static_cast<std::size_t>(y) * kW + x) * 2u;
                                 walkerBytes[idx + 0u] = static_cast<std::uint8_t>(std::lround(w * 255.0f));
                                 walkerBytes[idx + 1u] = static_cast<std::uint8_t>(std::lround(m * 255.0f));
@@ -4778,7 +4788,23 @@ int main(int argc, char** argv) {
                         sceneUniforms.sand_dust[w] = std::clamp(dState.leg_unwashed_sand[w], 0.0f, 1.0f);
                         sceneUniforms.wheel_clean_inner_r[w] = std::clamp(dLegs[3].sand, 0.0f, 1.0f);
                         sceneUniforms.snow_coat[w] = std::clamp(dState.leg_washed_height_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_water[w][0] = std::clamp(dState.leg_live_sub_height_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_water[w][1] = std::clamp(dState.leg_wet_height_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_water[w][2] = std::clamp(dState.leg_exposed_wetness[w], 0.0f, 1.0f);
+                        sceneUniforms.walker_leg_water[w][3] = std::clamp(dState.leg_rain_wetness, 0.0f, 1.0f);
+                        sceneUniforms.walker_leg_upper_water[w][0] = std::clamp(dState.leg_upper_live_sub_start_y_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_upper_water[w][1] = std::clamp(dState.leg_upper_wet_start_y_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_upper_water[w][2] = std::clamp(dState.leg_upper_exposed_wetness[w], 0.0f, 1.0f);
+                        sceneUniforms.walker_leg_upper_water[w][3] = std::clamp(dState.leg_upper_washed_start_y_m[w], 0.0f, 1.72f);
                     } else {
+                        sceneUniforms.walker_leg_water[w][0] = 0.0f;
+                        sceneUniforms.walker_leg_water[w][1] = 0.0f;
+                        sceneUniforms.walker_leg_water[w][2] = 0.0f;
+                        sceneUniforms.walker_leg_water[w][3] = 0.0f;
+                        sceneUniforms.walker_leg_upper_water[w][0] = 0.0f;
+                        sceneUniforms.walker_leg_upper_water[w][1] = 0.0f;
+                        sceneUniforms.walker_leg_upper_water[w][2] = 0.0f;
+                        sceneUniforms.walker_leg_upper_water[w][3] = 0.0f;
                         sceneUniforms.wheel_inner_mud[w] = vehicleSurfaceCoat.wheelInnerMud()[w];
                         sceneUniforms.wheel_outer_mud[w] = vehicleSurfaceCoat.wheelOuterMud()[w];
                         sceneUniforms.wheel_wetness[w] = vehicleSurfaceCoat.wheelWetness()[w];

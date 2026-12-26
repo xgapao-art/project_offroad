@@ -455,13 +455,21 @@ void HudController::rebuildNormal(const HudNormalUpdateInput& input) {
             static constexpr std::array<const char*, 4> kLegLabels{"FL", "FR", "RL", "RR"};
             for (std::size_t li = 0; li < 4 && textLen + 1 < text_buf_.size(); ++li) {
                 const auto& ld = wd.legs[li];
-                char subBuf[48]{};
+                char subBuf[64]{};
                 if (ld.water_submersion_m > 0.001f && ld.frozen_in_ice) {
-                    std::snprintf(subBuf, sizeof(subBuf), " sub=%.2fm FROZEN", ld.water_submersion_m);
+                    if (ld.ice_pull_force_n > 100.0f) {
+                        std::snprintf(subBuf, sizeof(subBuf), " sub=%.2fm FROZEN pull=%.1fkN", ld.water_submersion_m, ld.ice_pull_force_n * 0.001f);
+                    } else {
+                        std::snprintf(subBuf, sizeof(subBuf), " sub=%.2fm FROZEN", ld.water_submersion_m);
+                    }
                 } else if (ld.water_submersion_m > 0.001f) {
                     std::snprintf(subBuf, sizeof(subBuf), " sub=%.2fm", ld.water_submersion_m);
                 } else if (ld.frozen_in_ice) {
-                    std::snprintf(subBuf, sizeof(subBuf), " FROZEN");
+                    if (ld.ice_pull_force_n > 100.0f) {
+                        std::snprintf(subBuf, sizeof(subBuf), " FROZEN pull=%.1fkN", ld.ice_pull_force_n * 0.001f);
+                    } else {
+                        std::snprintf(subBuf, sizeof(subBuf), " FROZEN");
+                    }
                 }
                 wWritten = std::snprintf(
                     text_buf_.data() + textLen,

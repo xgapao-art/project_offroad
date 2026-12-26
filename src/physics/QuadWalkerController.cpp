@@ -219,6 +219,8 @@ void QuadWalkerController::reset(const Mat4& chassisWorldMatrix) {
     body_motion_ = {};
     prev_lin_vel_world_ = {0.0f, 0.0f, 0.0f};
     smooth_chassis_accel_world_ = {0.0f, 0.0f, 0.0f};
+    smooth_strain_force_world_ = {0.0f, 0.0f, 0.0f};
+    smooth_strain_yaw_torque_ = 0.0f;
     dirt_state_ = QuadWalkerDirtState{};
     initialized_ = true;
 
@@ -580,9 +582,39 @@ QuadWalkerStepOutput QuadWalkerController::step(
     crouch_drop_m_ = ce * crouch_max_drop_m_;
     const bool crouchLocked = (crouch_requested_ || crouch_amount_ > 0.05f || input.belly_frozen_hold);
 
+    // Per-leg freeze-in anchor state (rigidly isolates frozen feet from free struggling legs).
+    std::array<bool, 4> legFrozen{};
+    int frozenLegCount = 0;
+    Vec3 frozenAnchorCentroid{0.0f, 0.0f, 0.0f};
+    for (std::size_t i = 0; i < 4; ++i) {
+        legFrozen[i] = input.leg_frozen[i];
+        if (legFrozen[i]) {
+            if (input.leg_has_anchor[i]) {
+                legs_[i].frozen_anchor_world_sole = input.leg_frozen_anchors[i];
+            } else if (!legs_[i].frozen_in_ice) {
+                legs_[i].frozen_anchor_world_sole = legs_[i].foot_world_sole;
+            }
+            legs_[i].frozen_in_ice = true;
+            frozenAnchorCentroid = add3(frozenAnchorCentroid, legs_[i].frozen_anchor_world_sole);
+            ++frozenLegCount;
+        } else {
+            legs_[i].frozen_in_ice = false;
+            legs_[i].ice_pull_force_n = 0.0f;
+        }
+    }
+    const bool anyLegFrozen = (frozenLegCount > 0);
+    const int freeLegCount = 4 - frozenLegCount;
+    const bool bellyFrozen = input.belly_frozen_hold;
+    const bool anyFrozen = anyLegFrozen || bellyFrozen;
+    if (frozenLegCount > 0) {
+        frozenAnchorCentroid = scale3(frozenAnchorCentroid, 1.0f / static_cast<float>(frozenLegCount));
+    }
+
     // Drive & steering velocity controller (W/A/S/D), scaled to 0.5x in Low Range (L mode).
     const float lowRangeScale = input.low_range ? 0.5f : 1.0f;
-    const float freezeHoldScale = 1.0f - std::clamp(input.ice_hold_factor, 0.0f, 1.0f) * 0.90f;
+    const float freezeHoldScale = anyFrozen
+        ? 0.0f
+        : (1.0f - std::clamp(input.ice_hold_factor, 0.0f, 1.0f) * 0.90f);
     const float effectiveDrive = (input.hand_brake_input > 0.1f || crouchLocked) ? 0.0f : input.drive_input;
     const float effectiveSteer = (input.hand_brake_input > 0.1f || crouchLocked) ? 0.0f : input.steer_input;
     const float maxFwdSpeed = 4.0f * lowRangeScale * freezeHoldScale;
@@ -602,34 +634,125 @@ QuadWalkerStepOutput QuadWalkerController::step(
     const float iceDriveScale = 1.0f - 0.45f * iceFrac; // slicker push on bare ice
     const float iceLatScale = 1.0f - 0.55f * iceFrac;   // gentler lateral grip on bare ice
 
-    if (groundedFrac > 0.0f) {
-        const float driveGain = ((std::abs(effectiveDrive) < 0.05f || crouchLocked) ? 5.5f : 3.6f) * iceDriveScale;
-        const float fwdErr = targetFwdSpeed - vFwd;
-        const float latErr = -vRight;
-        const float maxDriveForce = input.mass_kg * 9.5f * groundedFrac * iceDriveScale;
-        const float fFwd = std::clamp(fwdErr * input.mass_kg * driveGain * groundedFrac, -maxDriveForce, maxDriveForce);
-        const float fLat = std::clamp(latErr * input.mass_kg * 6.0f * iceLatScale * groundedFrac, -maxDriveForce, maxDriveForce);
-        out.drive_force_world = add3(scale3(flatFwd, fFwd), scale3(flatRight, fLat));
+    const bool hasMoveCmd = (std::abs(effectiveDrive) > 0.05f || std::abs(effectiveSteer) > 0.05f);
+    const bool strugglingAgainstIce =
+        anyLegFrozen && !bellyFrozen && !crouchLocked && (freeLegCount > 0) && hasMoveCmd;
+    const float effortMag = std::clamp(std::max(std::abs(effectiveDrive), std::abs(effectiveSteer)), 0.0f, 1.0f);
 
-        const float yawVel = input.angular_velocity_world[1];
-        const float yawErr = targetYawRate - yawVel;
-        const float maxYawTorque = input.mass_kg * 12.0f * groundedFrac * iceDriveScale;
-        const float tYaw = std::clamp(yawErr * input.mass_kg * 6.5f * iceDriveScale * groundedFrac, -maxYawTorque, maxYawTorque);
-        out.yaw_torque_world = {0.0f, tYaw, 0.0f};
+    // Strain vector fed into 6-DOF VMC torso dynamics when free legs tug against frozen anchor(s).
+    Vec3 vmcStrainForceWorld{0.0f, 0.0f, 0.0f};
+    float vmcStrainYawTorque = 0.0f;
+
+    if (!anyFrozen) {
+        if (groundedFrac > 0.0f) {
+            const float driveGain = ((std::abs(effectiveDrive) < 0.05f || crouchLocked) ? 5.5f : 3.6f) * iceDriveScale;
+            const float fwdErr = targetFwdSpeed - vFwd;
+            const float latErr = -vRight;
+            const float maxDriveForce = input.mass_kg * 9.5f * groundedFrac * iceDriveScale;
+            const float fFwd = std::clamp(fwdErr * input.mass_kg * driveGain * groundedFrac, -maxDriveForce, maxDriveForce);
+            const float fLat = std::clamp(latErr * input.mass_kg * 6.0f * iceLatScale * groundedFrac, -maxDriveForce, maxDriveForce);
+            out.drive_force_world = add3(scale3(flatFwd, fFwd), scale3(flatRight, fLat));
+
+            const float yawVel = input.angular_velocity_world[1];
+            const float yawErr = targetYawRate - yawVel;
+            const float maxYawTorque = input.mass_kg * 12.0f * groundedFrac * iceDriveScale;
+            const float tYaw = std::clamp(yawErr * input.mass_kg * 6.5f * iceDriveScale * groundedFrac, -maxYawTorque, maxYawTorque);
+            out.yaw_torque_world = {0.0f, tYaw, 0.0f};
+        }
+    } else {
+        // Frozen anchor mode: emit ZERO explicit spring-damper force/torque to avoid
+        // unstable explicit-Euler oscillation (PhysicsWorld enforces an unconditionally
+        // stable velocity-space anchor constraint). Compute honest, balanced pull/pry
+        // forces and filtered VMC strain vectors instead.
+        const float lowBreakBoost = input.low_range ? 1.35f : 1.0f;
+        const Vec3 chPos = transformPoint(rootMat, {0.0f, 0.0f, 0.0f});
+
+        if (bellyFrozen) {
+            const float standEffort = (!crouch_requested_ && crouch_amount_ > 0.05f) ? 1.0f : 0.0f;
+            const float rawEffort = std::max({std::abs(input.drive_input), std::abs(input.steer_input), standEffort});
+            if (rawEffort > 0.05f) {
+                out.belly_break_pull_force_n = rawEffort * 18500.0f * lowBreakBoost;
+            }
+            out.free_pull_effort = rawEffort;
+        } else {
+            // Pull force exerted by free legs currently trying to heave the torso.
+            Vec3 netFreePullWorld{0.0f, 0.0f, 0.0f};
+            float netFreeYawTorque = 0.0f;
+            for (std::size_t i = 0; i < 4; ++i) {
+                if (legFrozen[i]) {
+                    continue;
+                }
+                const float st = std::clamp(input.surface_stiffness[i], 0.45f, 1.0f);
+                const float legTraction = input.on_ice[i] ? 0.32f : (0.70f + 0.30f * st);
+                // Smooth, bounded tug cycle so pull force & VMC strain never jump violently.
+                const float legPulse = (!legs_[i].swinging)
+                    ? (0.86f + 0.14f * std::sin(kTwoPi * std::clamp(legs_[i].phase * 2.0f, 0.0f, 1.0f)))
+                    : 0.55f;
+                const float perLegMag = 6800.0f * lowBreakBoost * legTraction * legPulse * effortMag;
+                Vec3 legDir = scale3(flatFwd, effectiveDrive);
+                const Vec3 rArm = sub3(out.hip_world_positions[i], chPos);
+                const Vec3 rXZ{rArm[0], 0.0f, rArm[2]};
+                const Vec3 turnTan = normalize3(cross3({0.0f, -effectiveSteer, 0.0f}, rXZ), {0.0f, 0.0f, 0.0f});
+                if (std::abs(effectiveSteer) > 0.05f) {
+                    legDir = add3(legDir, scale3(turnTan, std::abs(effectiveSteer) * 0.85f));
+                }
+                const float dLen = len3(legDir);
+                if (dLen > 1.0e-3f) {
+                    const Vec3 legForce = scale3(legDir, perLegMag / dLen);
+                    netFreePullWorld = add3(netFreePullWorld, legForce);
+                    netFreeYawTorque += (rXZ[2] * legForce[0] - rXZ[0] * legForce[2]);
+                }
+            }
+            vmcStrainForceWorld = netFreePullWorld;
+            vmcStrainYawTorque = netFreeYawTorque;
+            out.free_pull_dir_world = normalize3(netFreePullWorld, {0.0f, 0.0f, 0.0f});
+            out.free_pull_effort = effortMag;
+            out.free_yaw_torque = netFreeYawTorque;
+
+            // Distribute axial pull evenly across ALL frozen anchors, plus smooth steering yaw leverage.
+            const float freePullMag = len3(netFreePullWorld);
+            const float baseShareN = (frozenLegCount > 0)
+                ? (freePullMag / static_cast<float>(frozenLegCount))
+                : 0.0f;
+            const float steerYawShareN = (frozenLegCount > 0 && std::abs(effectiveSteer) > 0.05f)
+                ? (std::abs(netFreeYawTorque) / (1.45f * static_cast<float>(frozenLegCount)))
+                : 0.0f;
+            const float actuatorPryN = (frozenLegCount >= 4 && hasMoveCmd)
+                ? (effortMag * 11500.0f * lowBreakBoost)
+                : (hasMoveCmd ? (effortMag * 2800.0f * lowBreakBoost / static_cast<float>(frozenLegCount)) : 0.0f);
+            const float balancedPullN = hasMoveCmd ? (baseShareN + steerYawShareN * 0.65f + actuatorPryN) : 0.0f;
+
+            for (std::size_t i = 0; i < 4; ++i) {
+                if (!legFrozen[i]) {
+                    continue;
+                }
+                out.frozen_leg_pull_forces_n[i] = balancedPullN;
+                legs_[i].ice_pull_force_n = balancedPullN;
+            }
+        }
+
+        // Unconditionally stable: let PhysicsWorld enforce velocity-space anchor constraint.
+        out.drive_force_world = {0.0f, 0.0f, 0.0f};
+        out.yaw_torque_world = {0.0f, 0.0f, 0.0f};
     }
 
-    // Procedural diagonal trot gait generator (disabled while crouched/standing up).
+    // Procedural diagonal trot gait generator (per-leg: unfrozen legs stay alive during ice struggle!).
     const float motionMetric = std::max(horizSpeed, std::abs(input.angular_velocity_world[1]) * 1.6f);
-    const bool legsFrozenHold = (input.ice_hold_factor >= 0.45f);
     const bool wantsStepping =
         !crouchLocked &&
-        !legsFrozenHold &&
+        !bellyFrozen &&
+        (freeLegCount > 0) &&
         (out.grounded_leg_count > 0) &&
-        (motionMetric > 0.18f || std::abs(effectiveDrive) > 0.05f || std::abs(effectiveSteer) > 0.05f);
+        (strugglingAgainstIce ||
+         (!anyLegFrozen && (motionMetric > 0.18f || std::abs(effectiveDrive) > 0.05f || std::abs(effectiveSteer) > 0.05f)));
 
     const float cadenceScale = input.low_range ? 0.72f : 1.0f;
-    const float stepFreqHz = std::clamp((1.25f + motionMetric * 0.25f) * cadenceScale, 0.85f, 2.25f);
-    const float stepHeightM = std::clamp(0.22f + motionMetric * 0.025f, 0.22f, 0.32f);
+    const float stepFreqHz = strugglingAgainstIce
+        ? std::clamp((1.10f + effortMag * 0.35f) * cadenceScale, 0.85f, 1.55f)
+        : std::clamp((1.25f + motionMetric * 0.25f) * cadenceScale, 0.85f, 2.25f);
+    const float stepHeightM = strugglingAgainstIce
+        ? std::clamp(0.14f + effortMag * 0.06f, 0.12f, 0.22f)
+        : std::clamp(0.22f + motionMetric * 0.025f, 0.22f, 0.32f);
     const float stanceDurationSec = 0.5f / stepFreqHz;
     const float strideScaleEst = std::clamp(0.42f * stanceDurationSec, 0.10f, 0.22f);
 
@@ -659,24 +782,49 @@ QuadWalkerStepOutput QuadWalkerController::step(
             return {approxPos[0], hipPos[1] - targetHipHeight, approxPos[2]};
         };
 
-        const float legPhase = std::fmod(gait_phase_ + kLegPhaseOffset[i], 1.0f);
-        const bool shouldSwing = wantsStepping && (legPhase >= 0.5f);
-        legs_[i].phase = legPhase;
-
         legs_[i].was_grounded = legs_[i].grounded;
         legs_[i].prev_foot_world_sole = legs_[i].foot_world_sole;
         legs_[i].foot_forward_xz = {flatFwd[0], flatFwd[2]};
         legs_[i].foot_right_xz = {flatRight[0], flatRight[2]};
 
+        // Hard-pin frozen legs to their immutable ice anchor (NEVER re-sample or blend!).
+        if (legFrozen[i]) {
+            legs_[i].swinging = false;
+            legs_[i].grounded = true;
+            legs_[i].swing_progress = 0.0f;
+            legs_[i].stance_anchor_sole = legs_[i].frozen_anchor_world_sole;
+            legs_[i].foot_world_sole = legs_[i].frozen_anchor_world_sole;
+            legs_[i].ground_normal = {0.0f, 1.0f, 0.0f};
+            continue;
+        }
+
+        const float legPhase = std::fmod(gait_phase_ + kLegPhaseOffset[i], 1.0f);
+        const bool shouldSwing = wantsStepping && (legPhase >= 0.5f);
+        legs_[i].phase = legPhase;
+
         if (shouldSwing) {
             const float s = std::clamp((legPhase - 0.5f) * 2.0f, 0.0f, 1.0f);
-            const Vec3 rArm = sub3(nomFootWorldXZ, transformPoint(rootMat, {0.0f, 0.0f, 0.0f}));
-            const Vec3 footVel = add3(
-                {input.linear_velocity_world[0], 0.0f, input.linear_velocity_world[2]},
-                cross3({0.0f, input.angular_velocity_world[1], 0.0f}, rArm)
-            );
-            const float strideScale = std::clamp(0.42f * stanceDurationSec, 0.10f, 0.22f);
-            const Vec3 predicted = add3(nomFootWorldXZ, scale3(footVel, strideScale));
+            Vec3 predicted = nomFootWorldXZ;
+            if (strugglingAgainstIce) {
+                // Free legs reach in the commanded pull/steer direction to dig in and heave!
+                const Vec3 chPos = transformPoint(rootMat, {0.0f, 0.0f, 0.0f});
+                const Vec3 rArm = sub3(nomFootWorldXZ, chPos);
+                const Vec3 turnTan = normalize3(cross3({0.0f, -effectiveSteer, 0.0f}, {rArm[0], 0.0f, rArm[2]}), {0.0f, 0.0f, 0.0f});
+                Vec3 pullDir = scale3(flatFwd, effectiveDrive);
+                if (std::abs(effectiveSteer) > 0.05f) {
+                    pullDir = add3(pullDir, scale3(turnTan, std::abs(effectiveSteer) * 0.75f));
+                }
+                pullDir = normalize3(pullDir, {0.0f, 0.0f, 0.0f});
+                predicted = add3(nomFootWorldXZ, scale3(pullDir, 0.18f * effortMag));
+            } else {
+                const Vec3 rArm = sub3(nomFootWorldXZ, transformPoint(rootMat, {0.0f, 0.0f, 0.0f}));
+                const Vec3 footVel = add3(
+                    {input.linear_velocity_world[0], 0.0f, input.linear_velocity_world[2]},
+                    cross3({0.0f, input.angular_velocity_world[1], 0.0f}, rArm)
+                );
+                const float strideScale = std::clamp(0.42f * stanceDurationSec, 0.10f, 0.22f);
+                predicted = add3(nomFootWorldXZ, scale3(footVel, strideScale));
+            }
             const Vec3 landingGround = sampleFootGround(predicted);
 
             if (!legs_[i].swinging) {
@@ -748,6 +896,28 @@ QuadWalkerStepOutput QuadWalkerController::step(
     const Vec3 gravLocal = inverseTransformDir(chassisNodeWorld, {0.0f, -totalMass * kGravity, 0.0f});
     const Vec3 chassisAccelLocal = inverseTransformDir(chassisNodeWorld, smooth_chassis_accel_world_);
     const Vec3 inertialForceLocal = scale3(chassisAccelLocal, -totalMass);
+    // Low-pass filter struggle pull force & yaw torque so VMC torso leans smoothly without vibrating.
+    const float strainFilter = 1.0f - std::exp(-dt / 0.11f);
+    const Vec3 targetStrainForce = strugglingAgainstIce ? vmcStrainForceWorld : Vec3{0.0f, 0.0f, 0.0f};
+    const float targetStrainYaw = strugglingAgainstIce ? vmcStrainYawTorque : 0.0f;
+    smooth_strain_force_world_ = add3(
+        smooth_strain_force_world_,
+        scale3(sub3(targetStrainForce, smooth_strain_force_world_), strainFilter)
+    );
+    smooth_strain_yaw_torque_ += (targetStrainYaw - smooth_strain_yaw_torque_) * strainFilter;
+
+    // Feed filtered free-leg struggle pulling force into the 6-DOF VMC torso dynamics so the body
+    // leans back steadily against the frozen anchor(s) with zero jitter!
+    const Vec3 strainForceLocal = anyFrozen
+        ? scale3(inverseTransformDir(chassisNodeWorld, smooth_strain_force_world_), 0.12f)
+        : Vec3{0.0f, 0.0f, 0.0f};
+    const Vec3 strainTorqueLocal = anyFrozen
+        ? Vec3{
+              strainForceLocal[2] * 0.50f,
+              0.0f,
+              -strainForceLocal[0] * 0.40f + std::clamp(smooth_strain_yaw_torque_ * 0.04f, -900.0f, 900.0f)
+          }
+        : Vec3{0.0f, 0.0f, 0.0f};
     // Nominal 4-foot static vertical preload keeps flat 4-foot equilibrium at exact posOffset=0.
     const float nominalPerFootPreloadN = (totalMass * kGravity) * 0.25f;
 
@@ -787,8 +957,8 @@ QuadWalkerStepOutput QuadWalkerController::step(
     constexpr float kPadRotStiff = 14000.0f;     // N*m/rad foot-pad CoP restoring stiffness
 
     for (int sub = 0; sub < kVmcSubsteps; ++sub) {
-        Vec3 netForce = add3(gravLocal, inertialForceLocal);
-        Vec3 netTorque{0.0f, 0.0f, 0.0f};
+        Vec3 netForce = add3(add3(gravLocal, inertialForceLocal), strainForceLocal);
+        Vec3 netTorque = strainTorqueLocal;
         // Gravity acts at the live composite CoM; relative to geometric chassis center,
         // shifting heavy swinging legs creates a real gravitational torque.
         const Vec3 comShift = sub3(compMass.com_local_m, {0.0f, 0.0f, 0.0f});
@@ -985,6 +1155,8 @@ QuadWalkerStepOutput QuadWalkerController::step(
         ld.phase = legs_[i].phase;
         ld.anchor_drift_m = legs_[i].anchor_drift_m;
         ld.ik_reach_pct = std::clamp((legs_[i].ik.target_distance_m / maxTotalReach) * 100.0f, 0.0f, 100.0f);
+        ld.frozen_in_ice = legs_[i].frozen_in_ice;
+        ld.ice_pull_force_n = legs_[i].ice_pull_force_n;
     }
 
     return out;
@@ -1034,6 +1206,32 @@ float QuadWalkerController::computeBentLegWaterlineHeightM(
     return std::clamp(localH, 0.0f, 1.72f);
 }
 
+float QuadWalkerController::computeBentLegUpperSubmersionStartYM(
+    float waterLevelY,
+    float kneeWorldY,
+    float hipWorldY,
+    const QuadWalkerGeometry& geom
+) noexcept {
+    constexpr float kInactive = QuadWalkerDirtState::kLegMaxLocalY;
+    if (waterLevelY <= hipWorldY) {
+        return kInactive;
+    }
+    const float ankleLocalY = geom.ankle_to_sole_m;                        // 0.1400 m
+    const float kneeLocalY = ankleLocalY - geom.foot_local_offsets[0][1];  // 1.119272 m
+    const float hipLocalY = kneeLocalY - geom.lower_local_offsets[0][1];   // 1.480000 m
+
+    // Knee at or below water means the entire upper arm and hip are submerged.
+    if (kneeWorldY <= waterLevelY + 0.01f) {
+        return kneeLocalY;
+    }
+    const float spanY = kneeWorldY - hipWorldY;
+    if (spanY <= 0.01f) {
+        return kneeLocalY;
+    }
+    const float t = std::clamp((waterLevelY - hipWorldY) / spanY, 0.0f, 1.0f);
+    return hipLocalY - t * (hipLocalY - kneeLocalY);
+}
+
 void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept {
     const float dt = std::clamp(input.dt, 0.0f, 0.10f);
     if (dt <= 0.0f) {
@@ -1066,10 +1264,21 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
     float sumFootDirt = 0.0f;
     float sumFootSand = 0.0f;
 
+    // Track uniform rainfall wetness separately from lagoon dunking on legs.
+    if (rainWet > 0.01f) {
+        dirt_state_.leg_rain_wetness = std::clamp(dirt_state_.leg_rain_wetness + 0.22f * rainWet * dt, 0.0f, 1.0f);
+    } else {
+        dirt_state_.leg_rain_wetness = std::max(0.0f, dirt_state_.leg_rain_wetness - dryStep);
+    }
+
     for (std::size_t li = 0; li < 4; ++li) {
         const float subM = std::max(0.0f, input.water_submersion_m[li]);
+        const float liveSub = (subM > 0.01f) ? std::min(subM, 1.72f) : 0.0f;
+        const float prevLiveSub = dirt_state_.leg_live_sub_height_m[li];
+        dirt_state_.leg_live_sub_height_m[li] = liveSub;
+
         if (subM > 0.01f) {
-            const float clampedSub = std::min(subM, 1.72f);
+            const float clampedSub = liveSub;
             // If a previous wade has already dried and the lower leg re-soiled on dry land,
             // a new shallower dip establishes a fresh waterline at the new depth.
             const auto& footPrev = dirt_state_.legs[li][3];
@@ -1082,6 +1291,75 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
                     dirt_state_.leg_washed_height_m[li],
                     clampedSub
                 );
+            }
+        }
+
+        // Separate active wet band top and exposed-zone drying from permanent wash height.
+        // Only raise/refresh exposed wetness to 1.0 when water rises above the current wet band
+        // or actually recedes off a previously submerged edge (never reset while steady!).
+        const float movingDryStep = (!input.on_solid_ice[li] && input.horiz_speed_mps > 0.10f)
+            ? (input.horiz_speed_mps * 0.12f * dt)
+            : 0.0f;
+        if (liveSub > dirt_state_.leg_wet_height_m[li] + 0.001f) {
+            dirt_state_.leg_wet_height_m[li] = liveSub;
+            dirt_state_.leg_exposed_wetness[li] = 1.0f;
+        } else if (dirt_state_.leg_wet_height_m[li] > liveSub + 0.01f) {
+            if (prevLiveSub > liveSub + 1e-4f && prevLiveSub >= dirt_state_.leg_wet_height_m[li] - 0.02f) {
+                dirt_state_.leg_exposed_wetness[li] = 1.0f;
+            }
+            dirt_state_.leg_exposed_wetness[li] = std::max(
+                0.0f,
+                dirt_state_.leg_exposed_wetness[li] - dryStep - movingDryStep
+            );
+            if (dirt_state_.leg_exposed_wetness[li] <= 0.005f) {
+                dirt_state_.leg_exposed_wetness[li] = 0.0f;
+                dirt_state_.leg_wet_height_m[li] = liveSub;
+            }
+        }
+
+        // Top-down hip/upper-leg submersion state machine (inverted-V crouch: hip < water < knee).
+        // Values start at kLegMaxLocalY (1.72 = inactive) and decrease toward kneeLocalY (~1.1193).
+        constexpr float kMaxLegY = QuadWalkerDirtState::kLegMaxLocalY;
+        const float kneeLocalY = geom_.ankle_to_sole_m - geom_.foot_local_offsets[0][1];
+        const float hipLocalY = kneeLocalY - geom_.lower_local_offsets[0][1];
+        const float rawUpperStart = input.upper_sub_start_y_m[li];
+        const float liveUpperStart = (rawUpperStart > 0.0f && rawUpperStart < kMaxLegY - 0.01f)
+            ? std::clamp(rawUpperStart, kneeLocalY, hipLocalY)
+            : kMaxLegY;
+        const float prevLiveUpperStart = dirt_state_.leg_upper_live_sub_start_y_m[li];
+        dirt_state_.leg_upper_live_sub_start_y_m[li] = liveUpperStart;
+        const bool upperSubActive = (liveUpperStart < kMaxLegY - 0.01f);
+
+        if (upperSubActive) {
+            const auto& footPrev = dirt_state_.legs[li][3];
+            if (liveUpperStart > dirt_state_.leg_upper_washed_start_y_m[li] &&
+                footPrev.wetness < 0.05f &&
+                dirt_state_.leg_upper_exposed_wetness[li] < 0.05f &&
+                (footPrev.dirt + footPrev.sand) > 0.12f) {
+                dirt_state_.leg_upper_washed_start_y_m[li] = liveUpperStart;
+            } else {
+                dirt_state_.leg_upper_washed_start_y_m[li] = std::min(
+                    dirt_state_.leg_upper_washed_start_y_m[li],
+                    liveUpperStart
+                );
+            }
+        }
+
+        if (liveUpperStart < dirt_state_.leg_upper_wet_start_y_m[li] - 0.001f) {
+            dirt_state_.leg_upper_wet_start_y_m[li] = liveUpperStart;
+            dirt_state_.leg_upper_exposed_wetness[li] = 1.0f;
+        } else if (dirt_state_.leg_upper_wet_start_y_m[li] < liveUpperStart - 0.01f) {
+            if (prevLiveUpperStart < liveUpperStart - 1e-4f &&
+                prevLiveUpperStart <= dirt_state_.leg_upper_wet_start_y_m[li] + 0.02f) {
+                dirt_state_.leg_upper_exposed_wetness[li] = 1.0f;
+            }
+            dirt_state_.leg_upper_exposed_wetness[li] = std::max(
+                0.0f,
+                dirt_state_.leg_upper_exposed_wetness[li] - dryStep - movingDryStep
+            );
+            if (dirt_state_.leg_upper_exposed_wetness[li] <= 0.005f) {
+                dirt_state_.leg_upper_exposed_wetness[li] = 0.0f;
+                dirt_state_.leg_upper_wet_start_y_m[li] = liveUpperStart;
             }
         }
         const float sandF = std::clamp(input.sand_factor[li], 0.0f, 1.0f);
@@ -1136,20 +1414,28 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
             if (subM > segSubThreshold) {
                 const float subRamp = std::clamp((subM - segSubThreshold) / 0.25f, 0.35f, 1.0f);
                 wash = segWashRate * subRamp * dt;
+            } else if (si <= 1 && upperSubActive) {
+                const float upperFrac = std::clamp((hipLocalY - liveUpperStart) / std::max(0.05f, hipLocalY - kneeLocalY), 0.0f, 1.0f);
+                const float ramp = (si == 0)
+                    ? std::clamp((hipLocalY - liveUpperStart) / 0.20f, 0.45f, 1.0f)
+                    : std::max(0.35f, upperFrac);
+                wash = segWashRate * ramp * dt;
             } else if (input.rain_intensity > 0.01f) {
                 wash = 0.08f * input.rain_intensity * dt;
             }
-            if (subM > 0.01f) {
-                const float wetRamp = std::clamp(subM / 0.20f, 0.45f, 1.0f);
+            const bool segSubmerged = (si <= 1)
+                ? (upperSubActive || subM > segSubThreshold)
+                : (subM > 0.01f);
+            if (segSubmerged) {
+                const float wetRamp = (si <= 1 && upperSubActive)
+                    ? std::clamp((hipLocalY - liveUpperStart) / 0.15f, 0.45f, 1.0f)
+                    : std::clamp(subM / 0.20f, 0.45f, 1.0f);
                 seg.wetness = std::clamp(seg.wetness + kWetAddRatePerSec * wetRamp * dt, 0.0f, 1.0f);
             } else if (input.rain_intensity > 0.01f) {
                 seg.wetness = std::clamp(seg.wetness + 0.22f * input.rain_intensity * dt, 0.0f, 1.0f);
             } else {
                 // Match VehicleSurfaceCoatSystem drying: temperature/rain-scaled baseline dryStep
                 // plus moving airflow/stride bonus (analogous to wheel rollingDry = angSpeed * 0.12f * dt).
-                const float movingDryStep = (!input.on_solid_ice[li] && input.horiz_speed_mps > 0.10f)
-                    ? (input.horiz_speed_mps * 0.12f * dt)
-                    : 0.0f;
                 seg.wetness = std::max(0.0f, seg.wetness - dryStep - movingDryStep);
             }
             if (wash > 0.0f) {
@@ -1160,24 +1446,89 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
 
         const auto& footSeg = dirt_state_.legs[li][3];
         // Once completely dry and freshly re-soiled to match the unwashed upper zone,
-        // collapse leg_washed_height_m seamlessly with zero visual jump.
+        // collapse leg_washed_height_m and leg_upper_washed_start_y_m seamlessly with zero visual jump.
         if (subM <= 0.01f &&
-            dirt_state_.leg_washed_height_m[li] > 0.0f &&
+            !upperSubActive &&
+            dirt_state_.leg_upper_exposed_wetness[li] <= 0.01f &&
             footSeg.wetness <= 0.01f &&
             footSeg.dirt >= dirt_state_.leg_unwashed_dirt[li] - 0.01f &&
             footSeg.sand >= dirt_state_.leg_unwashed_sand[li] - 0.01f) {
-            dirt_state_.leg_washed_height_m[li] = 0.0f;
+            if (dirt_state_.leg_washed_height_m[li] > 0.0f) {
+                dirt_state_.leg_washed_height_m[li] = 0.0f;
+            }
+            dirt_state_.leg_upper_washed_start_y_m[li] = kMaxLegY;
         }
         sumFootDirt += footSeg.dirt;
         sumFootSand += footSeg.sand;
         last_diag_.legs[li].dirt_amount = std::clamp(footSeg.dirt + footSeg.sand, 0.0f, 1.0f);
     }
 
-    // Chassis lower belly/skirts/bumpers vs. upper armor/roof rack (separate waterline wash-off!).
+    // Chassis lower belly/skirts/bumpers vs. upper armor/roof rack (separate tilted waterline wash-off & wetness!).
     const float avgFootDirt = sumFootDirt * 0.25f;
     const float avgFootSand = sumFootSand * 0.25f;
     const float bellySubM = std::max(0.0f, input.chassis_belly_submersion_m);
     const float upperSubM = std::max(0.0f, input.chassis_upper_submersion_m);
+
+    // Track per-(x,z) tilted waterline plane directly in rest-frame chassis-local space
+    // so pitch/roll/crouch/stand-up NEVER wets unsubmerged upper armor, roof chamfer, or high front end.
+    constexpr std::uint32_t kGX = QuadWalkerDirtState::kHullGridX;
+    constexpr std::uint32_t kGZ = QuadWalkerDirtState::kHullGridZ;
+    constexpr float kSpanX = QuadWalkerDirtState::kHullMaxX - QuadWalkerDirtState::kHullMinX;
+    constexpr float kSpanZ = QuadWalkerDirtState::kHullMaxZ - QuadWalkerDirtState::kHullMinZ;
+    const Mat4& visM = input.chassis_visual_world_matrix;
+    const bool validPlane = input.chassis_water_plane_valid && (visM[5] > 0.20f);
+    bool anyHullWet = false;
+    float maxLocalWaterY = 0.0f;
+    for (std::uint32_t z = 0; z < kGZ; ++z) {
+        const float lz = QuadWalkerDirtState::kHullMinZ +
+                         (static_cast<float>(z) + 0.5f) / static_cast<float>(kGZ) * kSpanZ;
+        for (std::uint32_t x = 0; x < kGX; ++x) {
+            const float lx = QuadWalkerDirtState::kHullMinX +
+                             (static_cast<float>(x) + 0.5f) / static_cast<float>(kGX) * kSpanX;
+            const std::size_t cellIdx = static_cast<std::size_t>(z) * kGX + x;
+            float colWaterY = 0.0f;
+            if (validPlane) {
+                colWaterY = (input.chassis_water_level_y - (visM[1] * lx + visM[9] * lz + visM[13])) / visM[5];
+            }
+            if (validPlane && colWaterY > 1.20f) {
+                const float clampedY = std::min(colWaterY, 2.58f);
+                maxLocalWaterY = std::max(maxLocalWaterY, clampedY);
+                dirt_state_.chassis_washed_y_xz[cellIdx] = std::max(
+                    dirt_state_.chassis_washed_y_xz[cellIdx],
+                    clampedY
+                );
+                dirt_state_.chassis_wet_y_xz[cellIdx] = std::max(
+                    dirt_state_.chassis_wet_y_xz[cellIdx],
+                    clampedY
+                );
+                const float ramp = std::clamp((clampedY - 1.20f) / 0.25f, 0.30f, 1.0f);
+                dirt_state_.chassis_water_wetness_xz[cellIdx] = std::clamp(
+                    dirt_state_.chassis_water_wetness_xz[cellIdx] + 1.60f * ramp * dt,
+                    0.0f,
+                    1.0f
+                );
+                anyHullWet = true;
+            } else {
+                // Unified VehicleSurfaceCoatSystem evaporation curve (permanent wash height preserved).
+                float& w = dirt_state_.chassis_water_wetness_xz[cellIdx];
+                w = std::max(0.0f, w - dryStep);
+                if (w <= 0.005f) {
+                    w = 0.0f;
+                    dirt_state_.chassis_wet_y_xz[cellIdx] = 0.0f;
+                } else {
+                    anyHullWet = true;
+                }
+            }
+        }
+    }
+    if (rainWet > 0.01f) {
+        dirt_state_.chassis_rain_wetness = std::clamp(dirt_state_.chassis_rain_wetness + 0.20f * rainWet * dt, 0.0f, 1.0f);
+    } else {
+        dirt_state_.chassis_rain_wetness = std::max(0.0f, dirt_state_.chassis_rain_wetness - dryStep);
+    }
+    if (maxLocalWaterY > 1.20f) {
+        dirt_state_.chassis_washed_local_y_m = std::max(dirt_state_.chassis_washed_local_y_m, maxLocalWaterY);
+    }
 
     auto& chLow = dirt_state_.chassis_lower;
     auto& chUp = dirt_state_.chassis_upper;
@@ -1193,7 +1544,7 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
         }
     }
 
-    // Lower belly washes smoothly when water reaches belly height (permanent wash + unified drying).
+    // Lower belly summary scalars (kept consistent for HUD & existing tests).
     if (bellySubM > 0.02f) {
         dirt_state_.chassis_washed_local_y_m = std::max(
             dirt_state_.chassis_washed_local_y_m,
@@ -1213,9 +1564,11 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
         chLow.wetness = std::max(0.0f, chLow.wetness - dryStep);
     }
 
-    // Upper hull & roof rack do NOT wash off when water only reaches the belly!
-    if (upperSubM > 0.05f) {
-        const float ramp = std::clamp((upperSubM - 0.05f) / 0.25f, 0.25f, 1.0f);
+    // Upper hull & roof rack only wash/wet if water ACTUALLY reaches the upper olive wall (> 1.76 m)
+    // or during rain — never from shallow/mid crouched dunking at 1.55-1.60 m!
+    const bool upperTrulySubmerged = (upperSubM > 0.21f);
+    if (upperTrulySubmerged) {
+        const float ramp = std::clamp((upperSubM - 0.21f) / 0.30f, 0.25f, 1.0f);
         const float uWash = 0.50f * ramp * dt;
         chUp.dirt = std::max(0.0f, chUp.dirt - uWash);
         chUp.sand = std::max(0.0f, chUp.sand - uWash);
@@ -1228,12 +1581,13 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
     } else {
         chUp.wetness = std::max(0.0f, chUp.wetness - dryStep);
     }
-    if (bellySubM <= 0.02f &&
+    if (bellySubM <= 0.02f && !anyHullWet &&
         dirt_state_.chassis_washed_local_y_m > 0.0f &&
         chLow.wetness <= 0.01f &&
         chUp.wetness <= 0.01f &&
         (chLow.dirt + chLow.sand) >= (chUp.dirt + chUp.sand) - 0.01f) {
         dirt_state_.chassis_washed_local_y_m = 0.0f;
+        dirt_state_.chassis_washed_y_xz.fill(0.0f);
     }
 
     dirt_state_.chassis.dirt = std::clamp(0.75f * chLow.dirt + 0.25f * chUp.dirt, 0.0f, 1.0f);

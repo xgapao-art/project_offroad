@@ -78,6 +78,7 @@ struct QuadWalkerLegDiagnostics {
     float dirt_amount = 0.0f;        // combined foot dirt+sand [0, 1]
     float ice_freeze = 0.0f;         // [0, 1] freeze-in grip around submerged leg
     bool frozen_in_ice = false;      // true when held by refrozen ice
+    float ice_pull_force_n = 0.0f;   // instantaneous pull/pry force on this frozen anchor
 };
 
 struct QuadWalkerDirtSegment {
@@ -87,15 +88,41 @@ struct QuadWalkerDirtSegment {
 };
 
 struct QuadWalkerDirtState {
+    static constexpr std::uint32_t kHullGridX = 12u;
+    static constexpr std::uint32_t kHullGridZ = 24u;
+    static constexpr std::size_t kHullCellCount = static_cast<std::size_t>(kHullGridX) * static_cast<std::size_t>(kHullGridZ);
+    static constexpr float kHullMinX = -1.25f;
+    static constexpr float kHullMaxX =  1.25f;
+    static constexpr float kHullMinZ = -2.45f;
+    static constexpr float kHullMaxZ =  2.45f;
+
+    static constexpr float kLegMaxLocalY = 1.72f;
     // [leg: fl,fr,rl,rr][segment: hip,upper,lower,foot]
     std::array<std::array<QuadWalkerDirtSegment, 4>, 4> legs{};
     std::array<float, 4> leg_washed_height_m{}; // highest waterline reached per leg above foot sole (segment-local)
+    std::array<float, 4> leg_live_sub_height_m{}; // live bent-leg height currently underwater (0 if out of water)
+    std::array<float, 4> leg_wet_height_m{};      // active wet band top (collapses to live_sub when exposed dries)
+    std::array<float, 4> leg_exposed_wetness{};   // wetness [0,1] of emerged zone (live_sub..wet_height]
+    // Top-down hip/upper-leg submersion envelope (inverted-V crouch where hip < water < knee).
+    // Values start at kLegMaxLocalY (1.72 = inactive) and decrease toward kneeLocalY (~1.1193)
+    // as water climbs from hip down toward knee.
+    std::array<float, 4> leg_upper_washed_start_y_m{kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY};
+    std::array<float, 4> leg_upper_live_sub_start_y_m{kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY};
+    std::array<float, 4> leg_upper_wet_start_y_m{kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY};
+    std::array<float, 4> leg_upper_exposed_wetness{};
+    float leg_rain_wetness = 0.0f;                // uniform rainfall wetness on legs (separate from lagoon dunking)
     std::array<float, 4> leg_unwashed_dirt{};   // dirt above leg_washed_height_m (preserved when lower leg washes)
     std::array<float, 4> leg_unwashed_sand{};   // sand above leg_washed_height_m (preserved when lower leg washes)
     QuadWalkerDirtSegment chassis_lower{}; // belly/skirts/bumpers (y ~1.20-1.55 m)
     QuadWalkerDirtSegment chassis_upper{}; // upper hull/roof rack (y ~1.55-2.20 m)
     QuadWalkerDirtSegment chassis{};       // summary alias for HUD
+    float chassis_rain_wetness = 0.0f;     // uniform rain wetness (strictly separate from lagoon waterline dunking)
     float chassis_washed_local_y_m = 0.0f; // highest torso-local Y reached by water (0 if never submerged)
+    // Per-(x,z) hull column waterline envelope anchored in rest-frame chassis-local space
+    // so pitch/roll/crouch/stand-up never wets unsubmerged upper armor or slides the wet line.
+    std::array<float, kHullCellCount> chassis_washed_y_xz{};
+    std::array<float, kHullCellCount> chassis_wet_y_xz{};
+    std::array<float, kHullCellCount> chassis_water_wetness_xz{};
 };
 
 struct QuadWalkerDirtInput {
@@ -105,9 +132,18 @@ struct QuadWalkerDirtInput {
     float rain_intensity = 0.0f;
     float chassis_belly_submersion_m = 0.0f;
     float chassis_upper_submersion_m = 0.0f;
+    bool chassis_water_plane_valid = false;
+    float chassis_water_level_y = 0.0f;
+    std::array<float, 16> chassis_visual_world_matrix{};
     std::array<float, 4> sand_factor{};
     std::array<float, 4> snow_depth_m{};
     std::array<float, 4> water_submersion_m{};
+    std::array<float, 4> upper_sub_start_y_m{
+        QuadWalkerDirtState::kLegMaxLocalY,
+        QuadWalkerDirtState::kLegMaxLocalY,
+        QuadWalkerDirtState::kLegMaxLocalY,
+        QuadWalkerDirtState::kLegMaxLocalY
+    };
     std::array<bool, 4> touchdown_event{};
     std::array<bool, 4> slip_event{};
     std::array<bool, 4> on_solid_ice{};
@@ -182,6 +218,9 @@ struct QuadWalkerLegState {
     float anchor_drift_m = 0.0f;
     std::array<float, 3> ground_normal{0.0f, 1.0f, 0.0f};
     std::array<float, 3> contact_point_world{0.0f, 0.0f, 0.0f};
+    bool frozen_in_ice = false;
+    std::array<float, 3> frozen_anchor_world_sole{0.0f, 0.0f, 0.0f};
+    float ice_pull_force_n = 0.0f;
     float knee_world_y = 1.119272f;
     float hip_world_y = 1.4800f;
     QuadWalkerLegIkAngles ik{};
@@ -229,6 +268,12 @@ struct QuadWalkerStepInput {
     std::array<bool, 4> on_ice{false, false, false, false};         // true on bare supporting ice
     float ice_hold_factor = 0.0f; // [0, 1] freeze-in resistance holding legs/belly in ice
     bool belly_frozen_hold = false; // true while refrozen ice locks crouched torso down
+    std::array<bool, 4> leg_frozen{false, false, false, false};
+    std::array<float, 4> leg_ice_freeze{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<bool, 4> leg_has_anchor{false, false, false, false};
+    std::array<std::array<float, 3>, 4> leg_frozen_anchors{};
+    bool belly_has_anchor = false;
+    std::array<float, 3> belly_frozen_anchor{0.0f, 0.0f, 0.0f};
     float dt = 1.0f / 60.0f;
 };
 
@@ -238,6 +283,11 @@ struct QuadWalkerStepOutput {
     std::array<float, 3> drive_force_world{0.0f, 0.0f, 0.0f};
     std::array<float, 3> stabilization_torque_world{0.0f, 0.0f, 0.0f};
     std::array<float, 3> yaw_torque_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 4> frozen_leg_pull_forces_n{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 3> free_pull_dir_world{0.0f, 0.0f, 0.0f};
+    float free_pull_effort = 0.0f;
+    float free_yaw_torque = 0.0f;
+    float belly_break_pull_force_n = 0.0f;
     int grounded_leg_count = 0;
     std::array<QuadWalkerFootEvent, 4> foot_events{};
     std::size_t foot_event_count = 0;
@@ -293,6 +343,15 @@ public:
         const QuadWalkerGeometry& geom = {}
     ) noexcept;
 
+    /// Maps top-down hip/upper-leg submersion during inverted-V crouch (hip < water < knee)
+    /// into segment-local legAxisY start [kneeLocalY..hipLocalY], or kLegMaxLocalY (1.72) if dry.
+    [[nodiscard]] static float computeBentLegUpperSubmersionStartYM(
+        float waterLevelY,
+        float kneeWorldY,
+        float hipWorldY,
+        const QuadWalkerGeometry& geom = {}
+    ) noexcept;
+
     /// Updates per-segment dirt/sand/wetness accumulation and water wash-off.
     void updateDirt(const QuadWalkerDirtInput& input) noexcept;
 
@@ -323,6 +382,8 @@ private:
     QuadWalkerBodyMotionState body_motion_{};
     std::array<float, 3> prev_lin_vel_world_{0.0f, 0.0f, 0.0f};
     std::array<float, 3> smooth_chassis_accel_world_{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> smooth_strain_force_world_{0.0f, 0.0f, 0.0f};
+    float smooth_strain_yaw_torque_ = 0.0f;
     float gait_phase_ = 0.0f;
     float forward_speed_mps_ = 0.0f;
     bool crouch_requested_ = false;

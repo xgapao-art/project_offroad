@@ -75,6 +75,8 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 damageWheelDeflation;  // xyzw=per-wheel tire_deflation [0..1]
     vec4 treeWindParams;        // xy=dir_xz, z=smoothed_speed_mps, w=continuous_phase
     vec4 treeFrostParams;       // x=cold_frost_factor [0..1] (matches grass)
+    vec4 walkerLegWater[4];      // walker-only: x=live_sub_h_m, y=wet_h_m, z=exposed_wetness, w=rain_wetness
+    vec4 walkerLegUpperWater[4]; // walker-only: x=u_live_start_y, y=u_wet_start_y, z=u_exposed_wet, w=u_wash_start_y
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
@@ -1197,19 +1199,74 @@ void main() {
             // so both the mud gradient and wet/washed waterline stay glued to the leg mesh during stepping.
             float segBaseY = (wSegIdx == 3u) ? 0.1400 : ((wSegIdx == 2u) ? 1.1193 : 1.4800);
             float localLegY = max(0.0, inLocalPos.y + segBaseY);
+            // For upper leg (wSegIdx == 1), project onto bone axis (hip=1.4800 -> knee=1.1193)
+            // so armor thickness across the diagonal thigh slices cleanly along the inverted-V waterline.
+            float legAxisY = localLegY;
+            if (wSegIdx == 1u) {
+                float kneeSign = (wLegIdx < 2u) ? -1.0 : 1.0;
+                vec3 upperAxis = vec3(0.0, -0.360728, kneeSign * 0.878849);
+                float uAlong = clamp(dot(inLocalPos, upperAxis) / dot(upperAxis, upperAxis), 0.0, 1.0);
+                legAxisY = mix(1.4800, 1.1193, uAlong);
+            }
             float heightGrad = mix(1.0, 0.34, smoothstep(0.05, 1.65, localLegY));
             // Permanent washed zone below washedH (wheelOuterMud / wheelCleanInnerR) vs.
             // preserved unwashed upper leg (wheelInnerMud / sandDust); temporary wetness dries slowly.
             float washedH = scene.snowCoat[wLegIdx];
             float lineNoise = (washedH > 0.01) ? ((fbm3D(noisePos * 5.0) - 0.5) * 0.05) : 0.0;
             float underWaterline = (washedH > 0.01)
-                ? (1.0 - smoothstep(washedH - 0.04, washedH + 0.04, localLegY + lineNoise))
+                ? (1.0 - smoothstep(washedH - 0.04, washedH + 0.04, legAxisY + lineNoise))
                 : 0.0;
+            float liveSubH = scene.walkerLegWater[wLegIdx].x;
+            float wetH = scene.walkerLegWater[wLegIdx].y;
+            float exposedWet = scene.walkerLegWater[wLegIdx].z;
+            float legRainWet = scene.walkerLegWater[wLegIdx].w;
+            float wetLineNoise = (wetH > 0.01) ? ((fbm3D(noisePos * 5.0) - 0.5) * 0.05) : 0.0;
+            float liveWetMask = (liveSubH > 0.01)
+                ? (1.0 - smoothstep(liveSubH - 0.04, liveSubH + 0.04, legAxisY + wetLineNoise))
+                : 0.0;
+            float wetBandMask = (wetH > 0.01)
+                ? (1.0 - smoothstep(wetH - 0.04, wetH + 0.04, legAxisY + wetLineNoise))
+                : 0.0;
+            float exposedBandMask = max(0.0, wetBandMask - liveWetMask);
+            float legWaterWet = clamp(liveWetMask + exposedWet * exposedBandMask, 0.0, 1.0);
+
+            // Top-down hip/upper-leg interval for inverted-V crouch (hip < water < knee).
+            // Gated strictly to hip (0) and upper (1) so dry knee caps on lower (2) stay dry.
+            if (wSegIdx <= 1u) {
+                float uLiveStart = scene.walkerLegUpperWater[wLegIdx].x;
+                float uWetStart = scene.walkerLegUpperWater[wLegIdx].y;
+                float uExposedWet = scene.walkerLegUpperWater[wLegIdx].z;
+                float uWashStart = scene.walkerLegUpperWater[wLegIdx].w;
+                if (wSegIdx == 0u) {
+                    float uWashHip = (uWashStart < 1.70) ? 1.0 : 0.0;
+                    float uLiveHip = (uLiveStart < 1.70) ? 1.0 : 0.0;
+                    float uWetHip = (uWetStart < 1.70) ? 1.0 : 0.0;
+                    underWaterline = max(underWaterline, uWashHip);
+                    float uExpHip = max(0.0, uWetHip - uLiveHip);
+                    legWaterWet = clamp(max(legWaterWet, uLiveHip + uExposedWet * uExpHip), 0.0, 1.0);
+                } else {
+                    float uNoise = (uWashStart < 1.70 || uWetStart < 1.70)
+                        ? ((fbm3D(noisePos * 5.0) - 0.5) * 0.015)
+                        : 0.0;
+                    float uWashMask = (uWashStart < 1.70)
+                        ? smoothstep(uWashStart - 0.02, uWashStart + 0.02, legAxisY + uNoise)
+                        : 0.0;
+                    float uLiveMask = (uLiveStart < 1.70)
+                        ? smoothstep(uLiveStart - 0.02, uLiveStart + 0.02, legAxisY + uNoise)
+                        : 0.0;
+                    float uWetMask = (uWetStart < 1.70)
+                        ? smoothstep(uWetStart - 0.02, uWetStart + 0.02, legAxisY + uNoise)
+                        : 0.0;
+                    underWaterline = max(underWaterline, uWashMask);
+                    float uExpMask = max(0.0, uWetMask - uLiveMask);
+                    legWaterWet = clamp(max(legWaterWet, uLiveMask + uExposedWet * uExpMask), 0.0, 1.0);
+                }
+            }
+
             float legDirt = mix(scene.wheelInnerMud[wLegIdx], scene.wheelOuterMud[wLegIdx], underWaterline);
             float legSand = mix(scene.sandDust[wLegIdx], scene.wheelCleanInnerR[wLegIdx], underWaterline);
-            float wetMask = pow(underWaterline, 1.25);
             rawMud = clamp(legDirt * heightGrad, 0.0, 1.0);
-            rawWetness = clamp(scene.wheelWetness[wLegIdx] * wetMask, 0.0, 1.0);
+            rawWetness = clamp(max(legWaterWet, legRainWet), 0.0, 1.0);
             sandDustLevel = clamp(legSand * heightGrad, 0.0, 1.0);
             snowCoatLevel = 0.0;
         } else if (isRotatingWheel) {

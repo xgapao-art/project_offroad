@@ -908,6 +908,636 @@ void testLagoonIceSupportAndBreaking() {
     }
 }
 
+void testPerLegFreezeBreakoutAndBellyLock() {
+    auto flatRay = [](const std::array<float, 3>& o, const std::array<float, 3>& d) {
+        offroad::physics::QuadWalkerRaycastHit h{};
+        if (o[1] >= 0.0f && o[1] + d[1] <= 0.0f) {
+            h.hit = true;
+            h.distance_m = o[1];
+            h.position = {o[0], 0.0f, o[2]};
+            h.normal = {0.0f, 1.0f, 0.0f};
+        }
+        return h;
+    };
+
+    // 1. Single-leg freeze (FR only frozen, FL/RL/RR dry):
+    //    - FR stays hard-pinned to its immutable anchor (zero sliding/sub jumps).
+    //    - The 3 unfrozen legs stay alive (freq > 0, phase advancing, swinging).
+    //    - Pull force on FR and VMC torso strain are non-zero.
+    //    - Zero leaking creep drive force pushes chassis backward past tether.
+    {
+        offroad::physics::QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+        const std::array<float, 3> frAnchor{1.05f, -0.35f, -1.35f};
+
+        offroad::physics::QuadWalkerStepInput in{};
+        in.chassis_world_matrix = kIdentity;
+        in.drive_input = -1.0f; // holding full reverse
+        in.leg_frozen = {false, true, false, false};
+        in.leg_ice_freeze = {0.0f, 1.0f, 0.0f, 0.0f};
+        in.leg_has_anchor = {false, true, false, false};
+        in.leg_frozen_anchors[1] = frAnchor;
+        in.ice_hold_factor = 1.0f;
+        in.dt = 1.0f / 60.0f;
+
+        const float startPhase = ctrl.legs()[0].phase;
+        bool sawFreeLegSwing = false;
+        float maxPullN = 0.0f;
+        float maxStrainPitch = 0.0f;
+        float maxFrAnchorDrift = 0.0f;
+        float maxFrYDelta = 0.0f;
+        for (int s = 0; s < 90; ++s) {
+            const auto out = ctrl.step(in, flatRay);
+            const auto& legs = ctrl.legs();
+            const auto& d = ctrl.diagnostics();
+            CHECK(d.gait_freq_hz > 0.5f);
+            CHECK(!legs[1].swinging);
+            CHECK(legs[1].frozen_in_ice);
+            maxFrAnchorDrift = std::max(maxFrAnchorDrift, legs[1].anchor_drift_m);
+            maxFrYDelta = std::max(maxFrYDelta, std::abs(legs[1].foot_world_sole[1] - frAnchor[1]));
+            maxPullN = std::max(maxPullN, out.frozen_leg_pull_forces_n[1]);
+            maxStrainPitch = std::max(maxStrainPitch, std::abs(ctrl.bodyMotion().pitch_rad));
+            if (legs[0].swinging || legs[2].swinging || legs[3].swinging) {
+                sawFreeLegSwing = true;
+            }
+            // Anchor tether pulls strictly toward equilibrium (never leaking backward push along +Z).
+            CHECK(out.drive_force_world[2] <= 50.0f);
+        }
+        const float endPhase = ctrl.legs()[0].phase;
+        CHECK(sawFreeLegSwing);
+        CHECK(std::abs(endPhase - startPhase) > 0.05f);
+        CHECK(maxPullN > 5000.0f);
+        CHECK(maxStrainPitch > 0.002f);
+        CHECK(maxFrYDelta < 1.0e-4f);
+        CHECK(maxFrAnchorDrift < 0.12f);
+    }
+
+    // 2. Single-leg freeze in PhysicsWorld on THICK ice (~20 cm):
+    //    Holding reverse keeps FR locked with zero net backward creep & zero sub= jumps.
+    {
+        std::string err;
+        offroad::world::TerrainData terrain{};
+        terrain.config.sample_count_x = 65;
+        terrain.config.sample_count_z = 65;
+        terrain.config.cell_size = 2.0f;
+        terrain.config.origin_x = -64.0f;
+        terrain.config.origin_z = -64.0f;
+        terrain.heights.assign(
+            static_cast<std::size_t>(terrain.config.sample_count_x) *
+                static_cast<std::size_t>(terrain.config.sample_count_z),
+            -0.65f
+        );
+        // Only FR side has deep lagoon water (-0.80 m); FL/RL/RR stand on dry sand at Y=0.
+        for (int z = 0; z < terrain.config.sample_count_z; ++z) {
+            const float wz = terrain.config.origin_z + static_cast<float>(z) * terrain.config.cell_size;
+            for (int x = 0; x < terrain.config.sample_count_x; ++x) {
+                const float wx = terrain.config.origin_x + static_cast<float>(x) * terrain.config.cell_size;
+                const bool frPit = (wx > 0.1f && wx < 3.8f && wz < 0.2f && wz > -4.5f);
+                terrain.heights[static_cast<std::size_t>(z) * terrain.config.sample_count_x + x] =
+                    frPit ? -0.80f : 0.0f;
+            }
+        }
+
+        offroad::physics::WaterPhysicsConfig wc{};
+        wc.enabled = true;
+        wc.water_level_y = -0.15f;
+        wc.world_min_x = 0.0f;
+        wc.world_min_z = -4.0f;
+        wc.world_size_x = 4.0f;
+        wc.world_size_z = 4.0f;
+
+        offroad::world::LagoonIceConfig iceCfg{};
+        iceCfg.resolution = 32;
+        iceCfg.world_min_x = wc.world_min_x;
+        iceCfg.world_min_z = wc.world_min_z;
+        iceCfg.world_size_x = wc.world_size_x;
+        iceCfg.world_size_z = wc.world_size_z;
+        iceCfg.water_level_y = wc.water_level_y;
+
+        offroad::world::LagoonIceSystem thickIce;
+        thickIce.configure(iceCfg, &terrain);
+        thickIce.setUniformThickness(0.20f); // ~72 kN breakout limit -> holds firmly!
+        // Punch hole directly under FR so its foot plunges into water and then refreezes.
+        thickIce.fractureDisc(1.05f, -1.35f, 0.70f, 0.0f, -1.0f, 0.0f, 1.0e9f);
+
+        offroad::physics::PhysicsConfig pc{};
+        auto world = offroad::physics::PhysicsWorld::create(pc, err);
+        CHECK(world.has_value());
+        CHECK(world->createTerrainCollider(terrain, err));
+        world->setWaterPhysicsConfig(wc);
+        world->setLagoonIceSystem(&thickIce);
+
+        const auto spec = offroad::vehicle::quadWalkerSpec();
+        offroad::physics::VehicleSuspensionConfig vc{};
+        vc.is_walker = true;
+        vc.chassis.mass_kg = spec.mass_kg;
+        vc.chassis.half_extents = spec.chassis_half_extents;
+        vc.chassis.center_offset_y = spec.chassis_center_offset_y;
+        vc.chassis.com_offset_y = spec.com_offset_y;
+        vc.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+        CHECK(world->createSuspendedVehicle(vc, err));
+        world->setPaused(false);
+
+        // Settle FR submerged in the pit, then refreeze to thick ~20 cm ice.
+        for (int i = 0; i < 45; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        thickIce.setUniformThickness(0.20f);
+        for (int i = 0; i < 120; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        const auto frFrozen = world->walkerDiagnostics();
+        CHECK(frFrozen.legs[1].frozen_in_ice);
+        CHECK(!frFrozen.legs[0].frozen_in_ice);
+        CHECK(!frFrozen.legs[2].frozen_in_ice);
+        CHECK(!frFrozen.legs[3].frozen_in_ice);
+
+        const float anchorSubM = frFrozen.legs[1].water_submersion_m;
+        const float startZ = world->chassisPosition()[2];
+        float maxBackDriftM = 0.0f;
+        float maxSubJumpM = 0.0f;
+        bool sawActiveGait = false;
+        world->setDriveTarget(-1.0f); // full reverse against thick ~20 cm ice
+        for (int i = 0; i < 180; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+            const auto d = world->walkerDiagnostics();
+            maxBackDriftM = std::max(maxBackDriftM, std::abs(world->chassisPosition()[2] - startZ));
+            maxSubJumpM = std::max(maxSubJumpM, std::abs(d.legs[1].water_submersion_m - anchorSubM));
+            if (d.gait_freq_hz > 0.5f && (d.legs[0].swinging || d.legs[2].swinging || d.legs[3].swinging)) {
+                sawActiveGait = true;
+            }
+        }
+        const auto afterPull = world->walkerDiagnostics();
+        CHECK(afterPull.legs[1].frozen_in_ice); // thick 20 cm ice holds firmly!
+        CHECK(maxBackDriftM < 0.14f);           // zero backward creep!
+        CHECK(maxSubJumpM < 0.01f);             // zero sub= plateau jumps!
+        CHECK(sawActiveGait);                   // 3 unfrozen legs actively struggle!
+        CHECK(world->vehicleTelemetry().force_budget.tire_drive_force_n < 1.0f);
+
+        // 2b. Thinner refrozen ice (~9 cm, ~14.6 kN breakout limit):
+        //     Pulling with the 3 free legs cracks FR free, calls fractureDisc, and resumes walking!
+        thickIce.setUniformThickness(0.09f);
+        bool sawThinBreak = false;
+        world->setDriveTarget(-1.0f);
+        for (int i = 0; i < 180; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+            std::array<float, 2> brkXZ{};
+            if (world->consumeIceBreakImpulseXZ(brkXZ)) {
+                sawThinBreak = true;
+            }
+        }
+        const auto afterBreak = world->walkerDiagnostics();
+        CHECK(sawThinBreak);
+        CHECK(!afterBreak.legs[1].frozen_in_ice);
+        CHECK(world->chassisPosition()[2] > startZ + 0.50f); // actually walked backward after breaking free!
+    }
+
+    // 3. Belly freeze (X) on thick ice stays rigidly locked until breakout.
+    {
+        offroad::physics::QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+        ctrl.setCrouchRequested(true);
+        offroad::physics::QuadWalkerStepInput in{};
+        in.chassis_world_matrix = kIdentity;
+        in.dt = 1.0f / 60.0f;
+        for (int i = 0; i < 70; ++i) {
+            (void)ctrl.step(in, flatRay);
+        }
+        const std::array<float, 3> bellyAnchor{0.0f, 0.0f, 0.0f};
+        in.belly_frozen_hold = true;
+        in.belly_has_anchor = true;
+        in.belly_frozen_anchor = bellyAnchor;
+        in.drive_input = 1.0f;
+        const auto out = ctrl.step(in, flatRay);
+        CHECK(out.belly_break_pull_force_n > 10000.0f);
+        CHECK(ctrl.diagnostics().gait_freq_hz == 0.0f);
+        CHECK(std::abs(out.drive_force_world[2]) < 1.0f); // zero leaking forward creep force!
+    }
+
+    // 4. Two-frozen / two-free stability (FL & FR frozen in thick ~24 cm ice, RL & RR free):
+    //    - Idle: suspension forces and chassis settle cleanly (zero 4.2 <-> 7.2 kN oscillation).
+    //    - Reverse pull: BOTH FL and FR report balanced pull > 0, zero HIT<->AIR flicker,
+    //      smooth bounded frame-to-frame force deltas, and zero backward creep.
+    {
+        std::string err;
+        offroad::world::TerrainData terrain{};
+        terrain.config.sample_count_x = 65;
+        terrain.config.sample_count_z = 65;
+        terrain.config.cell_size = 2.0f;
+        terrain.config.origin_x = -64.0f;
+        terrain.config.origin_z = -64.0f;
+        terrain.heights.assign(
+            static_cast<std::size_t>(terrain.config.sample_count_x) *
+                static_cast<std::size_t>(terrain.config.sample_count_z),
+            0.0f
+        );
+        // Front half (z < 0) is deep lagoon bed (-1.05 m); rear half (z >= 0) is shallower (-0.55 m).
+        for (int z = 0; z < terrain.config.sample_count_z; ++z) {
+            const float wz = terrain.config.origin_z + static_cast<float>(z) * terrain.config.cell_size;
+            for (int x = 0; x < terrain.config.sample_count_x; ++x) {
+                const float wx = terrain.config.origin_x + static_cast<float>(x) * terrain.config.cell_size;
+                const bool inFrontPit = (wx > -2.5f && wx < 2.5f && wz < -0.3f && wz > -3.5f);
+                terrain.heights[static_cast<std::size_t>(z) * terrain.config.sample_count_x + x] =
+                    inFrontPit ? -1.05f : 0.0f;
+            }
+        }
+
+        offroad::physics::WaterPhysicsConfig wc{};
+        wc.enabled = true;
+        wc.water_level_y = -0.10f;
+        wc.world_min_x = -4.0f;
+        wc.world_min_z = -4.0f;
+        wc.world_size_x = 8.0f;
+        wc.world_size_z = 4.2f;
+
+        offroad::world::LagoonIceConfig iceCfg{};
+        iceCfg.resolution = 32;
+        iceCfg.world_min_x = wc.world_min_x;
+        iceCfg.world_min_z = wc.world_min_z;
+        iceCfg.world_size_x = wc.world_size_x;
+        iceCfg.world_size_z = wc.world_size_z;
+        iceCfg.water_level_y = wc.water_level_y;
+
+        offroad::world::LagoonIceSystem ice24;
+        ice24.configure(iceCfg, &terrain);
+        ice24.setUniformThickness(0.24f);
+        // Break holes directly under FL & FR so front pair plunges and refreezes.
+        ice24.fractureDisc(-0.85f, -1.35f, 0.70f, 0.0f, -1.0f, 0.0f, 1.0e9f);
+        ice24.fractureDisc(+0.85f, -1.35f, 0.70f, 0.0f, -1.0f, 0.0f, 1.0e9f);
+
+        offroad::physics::PhysicsConfig pc{};
+        auto world = offroad::physics::PhysicsWorld::create(pc, err);
+        CHECK(world.has_value());
+        CHECK(world->createTerrainCollider(terrain, err));
+        world->setWaterPhysicsConfig(wc);
+        world->setLagoonIceSystem(&ice24);
+
+        const auto spec = offroad::vehicle::quadWalkerSpec();
+        offroad::physics::VehicleSuspensionConfig vc{};
+        vc.is_walker = true;
+        vc.chassis.mass_kg = spec.mass_kg;
+        vc.chassis.half_extents = spec.chassis_half_extents;
+        vc.chassis.center_offset_y = spec.chassis_center_offset_y;
+        vc.chassis.com_offset_y = spec.com_offset_y;
+        vc.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+        CHECK(world->createSuspendedVehicle(vc, err));
+        world->setPaused(false);
+
+        // Settle FL & FR into the front pit, then refreeze to thick ~24 cm ice.
+        for (int i = 0; i < 60; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        ice24.setUniformThickness(0.24f);
+        for (int i = 0; i < 120; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        const auto dIdleInit = world->walkerDiagnostics();
+        CHECK(dIdleInit.legs[0].frozen_in_ice);
+        CHECK(dIdleInit.legs[1].frozen_in_ice);
+        CHECK(!dIdleInit.legs[2].frozen_in_ice);
+        CHECK(!dIdleInit.legs[3].frozen_in_ice);
+
+        // Idle stability check: 60 frames with thr=0, steer=0.
+        std::array<float, 4> prevF{};
+        float maxIdleForceDeltaN = 0.0f;
+        for (int i = 0; i < 60; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+            const auto vt = world->vehicleTelemetry();
+            for (std::size_t li = 0; li < 4; ++li) {
+                if (i > 0) {
+                    maxIdleForceDeltaN = std::max(maxIdleForceDeltaN, std::abs(vt.wheels[li].spring_force_n - prevF[li]));
+                }
+                prevF[li] = vt.wheels[li].spring_force_n;
+            }
+        }
+        CHECK(maxIdleForceDeltaN < 250.0f);
+
+        // Reverse pull stability check: 180 frames at full reverse against thick ~24 cm ice.
+        const float startZ = world->chassisPosition()[2];
+        float maxPullForceDeltaN = 0.0f;
+        float maxDriftZ = 0.0f;
+        bool sawBalancedPull = false;
+        bool sawAirFlicker = false;
+        bool sawRearActive = false;
+        world->setDriveTarget(-1.0f);
+        for (int i = 0; i < 180; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+            const auto vt = world->vehicleTelemetry();
+            const auto wd = world->walkerDiagnostics();
+            maxDriftZ = std::max(maxDriftZ, std::abs(world->chassisPosition()[2] - startZ));
+            if (wd.legs[2].swinging || wd.legs[3].swinging) {
+                sawRearActive = true;
+            }
+            if (i >= 30) {
+                if (wd.legs[0].ice_pull_force_n > 1000.0f &&
+                    wd.legs[1].ice_pull_force_n > 1000.0f &&
+                    std::abs(wd.legs[0].ice_pull_force_n - wd.legs[1].ice_pull_force_n) < 1.0f) {
+                    sawBalancedPull = true;
+                }
+                for (std::size_t li = 0; li < 4; ++li) {
+                    if (!wd.legs[li].swinging && !vt.wheels[li].has_contact) {
+                        sawAirFlicker = true;
+                    }
+                    maxPullForceDeltaN = std::max(maxPullForceDeltaN, std::abs(vt.wheels[li].spring_force_n - prevF[li]));
+                }
+            }
+            for (std::size_t li = 0; li < 4; ++li) {
+                prevF[li] = vt.wheels[li].spring_force_n;
+            }
+        }
+        std::cout << "[QuadWalker 2Frz] idleDF=" << maxIdleForceDeltaN
+                  << "N pullDF=" << maxPullForceDeltaN
+                  << "N driftZ=" << maxDriftZ << "m\n";
+        CHECK(sawBalancedPull);
+        CHECK(!sawAirFlicker);
+        CHECK(sawRearActive);
+        CHECK(maxDriftZ < 0.08f);
+        CHECK(maxPullForceDeltaN < 1200.0f);
+        CHECK(world->walkerDiagnostics().legs[0].frozen_in_ice);
+        CHECK(world->walkerDiagnostics().legs[1].frozen_in_ice);
+    }
+}
+
+void testTiltedWaterlineChassisWetting() {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    constexpr std::uint32_t kGX = offroad::physics::QuadWalkerDirtState::kHullGridX;
+    constexpr std::uint32_t kGZ = offroad::physics::QuadWalkerDirtState::kHullGridZ;
+
+    // 1. Level mid-depth crouch (water at local Y = 1.62 m: belly & hazard strip submerged,
+    //    upper olive armor & roof [1.72..2.58 m] clearly above water).
+    {
+        offroad::physics::QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+
+        // Soil upper hull & lower hull first on dry land.
+        offroad::physics::QuadWalkerDirtInput dryWalk{};
+        dryWalk.dt = 1.0f / 60.0f;
+        dryWalk.horiz_speed_mps = 3.2f;
+        for (int i = 0; i < 480; ++i) {
+            dryWalk.touchdown_event.fill((i % 30) == 0);
+            ctrl.updateDirt(dryWalk);
+        }
+        const float upperDirtBefore = ctrl.dirtState().chassis_upper.dirt;
+        const float lowerDirtBefore = ctrl.dirtState().chassis_lower.dirt;
+        CHECK(upperDirtBefore > 0.005f);
+        CHECK(lowerDirtBefore > 0.02f);
+
+        // Dunk level hull to Y = 1.62 m (bellySub = 0.42 m, upperSub = 0.07 m < 0.21 m upper olive wall).
+        offroad::physics::QuadWalkerDirtInput dunkIn{};
+        dunkIn.dt = 1.0f / 60.0f;
+        dunkIn.air_temperature_c = 10.0f;
+        dunkIn.chassis_belly_submersion_m = 0.42f;
+        dunkIn.chassis_upper_submersion_m = 0.07f;
+        dunkIn.chassis_water_plane_valid = true;
+        dunkIn.chassis_water_level_y = 1.62f;
+        dunkIn.chassis_visual_world_matrix = kIdentity;
+        for (int i = 0; i < 90; ++i) {
+            ctrl.updateDirt(dunkIn);
+        }
+        const auto& ds = ctrl.dirtState();
+        CHECK(ds.chassis_upper.wetness == 0.0f);            // upper olive wall/roof stays DRY!
+        CHECK(ds.chassis_upper.dirt >= upperDirtBefore * 0.99f); // upper dust intact!
+        CHECK(ds.chassis_rain_wetness == 0.0f);             // lagoon dunk never triggers rain wetness!
+        CHECK(ds.chassis_lower.dirt < lowerDirtBefore * 0.25f);
+        const std::size_t midCell = (kGZ / 2u) * kGX + (kGX / 2u);
+        CHECK(ds.chassis_washed_y_xz[midCell] >= 1.59f && ds.chassis_washed_y_xz[midCell] <= 1.65f);
+        CHECK(ds.chassis_wet_y_xz[midCell] >= 1.59f && ds.chassis_wet_y_xz[midCell] <= 1.65f);
+        CHECK(ds.chassis_water_wetness_xz[midCell] > 0.70f);
+
+        // Standing back up on dry land (10 C, 5 s): water evaporates at ~0.04/s while wash height persists.
+        const float washedLineBeforeDry = ds.chassis_washed_y_xz[midCell];
+        const float wetBeforeDry = ds.chassis_water_wetness_xz[midCell];
+        offroad::physics::QuadWalkerDirtInput standDry{};
+        standDry.dt = 1.0f / 60.0f;
+        standDry.air_temperature_c = 10.0f;
+        for (int i = 0; i < 300; ++i) {
+            ctrl.updateDirt(standDry);
+        }
+        const auto& dsDry = ctrl.dirtState();
+        CHECK(std::abs((wetBeforeDry - dsDry.chassis_water_wetness_xz[midCell]) - 0.20f) < 0.03f);
+        CHECK(dsDry.chassis_washed_y_xz[midCell] == washedLineBeforeDry);
+    }
+
+    // 2. Pitched nose-up crouch (+12 deg about +X, matching video_1.mp4):
+    //    Rear (+Z) sits much deeper underwater than Front (-Z); upper hull above plane stays dry.
+    {
+        offroad::physics::QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+        const float pitchRad = 12.0f * kDegToRad;
+        const float c = std::cos(pitchRad);
+        const float s = std::sin(pitchRad);
+        // Right-handed makeRotX(+pitch): nose (-Z) lifts UP (+Y), rear (+Z) sinks DOWN (-Y).
+        const std::array<float, 16> noseUpMat{
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, c,    s,    0.0f,
+            0.0f, -s,   c,    0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        offroad::physics::QuadWalkerDirtInput dunkPitch{};
+        dunkPitch.dt = 1.0f / 60.0f;
+        dunkPitch.chassis_belly_submersion_m = 0.28f;
+        dunkPitch.chassis_upper_submersion_m = 0.0f;
+        dunkPitch.chassis_water_plane_valid = true;
+        dunkPitch.chassis_water_level_y = 1.48f;
+        dunkPitch.chassis_visual_world_matrix = noseUpMat;
+        for (int i = 0; i < 90; ++i) {
+            ctrl.updateDirt(dunkPitch);
+        }
+        const auto& ds = ctrl.dirtState();
+        const std::size_t frontCell = 2u * kGX + (kGX / 2u);            // z near -2.0 m (high front)
+        const std::size_t rearCell = (kGZ - 3u) * kGX + (kGX / 2u);     // z near +2.0 m (deep rear)
+        CHECK(ds.chassis_washed_y_xz[rearCell] > 1.80f);                // rear vents/hazard strip deep underwater
+        CHECK(ds.chassis_wet_y_xz[rearCell] > 1.80f);
+        CHECK(ds.chassis_water_wetness_xz[rearCell] > 0.70f);
+        CHECK(ds.chassis_washed_y_xz[frontCell] < 1.25f);               // high front stays dry!
+        CHECK(ds.chassis_wet_y_xz[frontCell] < 1.25f);
+        CHECK(ds.chassis_water_wetness_xz[frontCell] < 0.01f);
+        CHECK(ds.chassis_upper.wetness == 0.0f);                        // unsubmerged upper armor stays dry!
+        CHECK(ds.chassis_rain_wetness == 0.0f);
+    }
+
+    // 3. Exposed leg drying after crouching in lagoon (~0.35 m standing foot sub, crouch >= 1.25 m):
+    //    - Emerged upper leg/knee/shin dries via unified 0.04/s curve at 10 C while foot stays wet (~1.0).
+    //    - Permanent wash height stays >= 1.25 m so old dirt never pops back out!
+    {
+        offroad::physics::QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+
+        offroad::physics::QuadWalkerDirtInput crouchIn{};
+        crouchIn.dt = 1.0f / 60.0f;
+        crouchIn.air_temperature_c = 10.0f;
+        crouchIn.water_submersion_m.fill(1.35f);
+        for (int i = 0; i < 90; ++i) { // 1.5 s crouched in lagoon
+            ctrl.updateDirt(crouchIn);
+        }
+
+        // Stand back up in the lagoon (~0.35 m standing foot submersion).
+        offroad::physics::QuadWalkerDirtInput standIn{};
+        standIn.dt = 1.0f / 60.0f;
+        standIn.air_temperature_c = 10.0f;
+        standIn.water_submersion_m.fill(0.35f);
+        ctrl.updateDirt(standIn);
+        {
+            const auto& ds = ctrl.dirtState();
+            for (std::size_t li = 0; li < 4; ++li) {
+                CHECK(std::abs(ds.leg_live_sub_height_m[li] - 0.35f) < 0.02f);
+                CHECK(ds.leg_wet_height_m[li] >= 1.25f);
+                CHECK(ds.leg_exposed_wetness[li] > 0.95f);
+                CHECK(ds.leg_washed_height_m[li] >= 1.25f);
+            }
+        }
+
+        // 18 s standing still in lagoon at 10 C (no rain): exposed leg dries to ~0.28.
+        for (int i = 0; i < 18 * 60; ++i) {
+            ctrl.updateDirt(standIn);
+        }
+        {
+            const auto& ds = ctrl.dirtState();
+            for (std::size_t li = 0; li < 4; ++li) {
+                CHECK(ds.leg_exposed_wetness[li] > 0.18f && ds.leg_exposed_wetness[li] < 0.38f);
+                CHECK(ds.legs[li][3].wetness > 0.95f); // submerged foot stays wet!
+                CHECK(ds.leg_washed_height_m[li] >= 1.25f); // permanent wash intact!
+            }
+        }
+
+        // 10 more seconds (28 s total): exposed wetness hits 0.0 and wet_height collapses to live_sub.
+        for (int i = 0; i < 10 * 60; ++i) {
+            ctrl.updateDirt(standIn);
+        }
+        {
+            const auto& ds = ctrl.dirtState();
+            for (std::size_t li = 0; li < 4; ++li) {
+                CHECK(ds.leg_exposed_wetness[li] == 0.0f);
+                CHECK(std::abs(ds.leg_wet_height_m[li] - ds.leg_live_sub_height_m[li]) < 0.02f);
+                CHECK(ds.legs[li][3].wetness > 0.95f);
+                CHECK(ds.leg_washed_height_m[li] >= 1.25f);
+            }
+        }
+    }
+}
+
+void testInvertedVCrouchUpperLegAndHipWetting() {
+    using offroad::physics::QuadWalkerController;
+    using offroad::physics::QuadWalkerDirtInput;
+    using offroad::physics::QuadWalkerDirtState;
+    using offroad::physics::QuadWalkerGeometry;
+    const QuadWalkerGeometry geom{};
+    const float kneeLocalY = geom.ankle_to_sole_m - geom.foot_local_offsets[0][1];
+    const float hipLocalY = kneeLocalY - geom.lower_local_offsets[0][1];
+
+    // 1. Geometry helper checks: dry/standing, inverted-V crouch (hip < water < knee), and deep merge.
+    {
+        // Standing in lagoon (water=0.85, knee=1.12, hip=1.48): upper/hip stays inactive (1.72).
+        CHECK(QuadWalkerController::computeBentLegUpperSubmersionStartYM(0.85f, 1.12f, 1.48f, geom) == QuadWalkerDirtState::kLegMaxLocalY);
+        // Inverted-V crouch (hip=0.60 < water=0.85 < knee=1.12): maps ~48% from hip toward knee.
+        const float invV = QuadWalkerController::computeBentLegUpperSubmersionStartYM(0.85f, 1.12f, 0.60f, geom);
+        CHECK(invV > kneeLocalY && invV < hipLocalY);
+        const float expectedT = (0.85f - 0.60f) / (1.12f - 0.60f);
+        CHECK(std::abs(invV - (hipLocalY - expectedT * (hipLocalY - kneeLocalY))) < 0.005f);
+        // Deep submersion (knee <= water): collapses to kneeLocalY for seamless merge with bottom-up interval.
+        CHECK(std::abs(QuadWalkerController::computeBentLegUpperSubmersionStartYM(1.30f, 1.12f, 0.60f, geom) - kneeLocalY) < 0.001f);
+        // Bottom-up helper confirms knee stays dry (< kneeLocalY) during inverted-V crouch.
+        const float bottomH = QuadWalkerController::computeBentLegWaterlineHeightM(0.85f, 0.0f, 1.12f, 0.60f, 0.0f, geom);
+        CHECK(bottomH > 0.70f && bottomH < kneeLocalY - 0.15f);
+    }
+
+    // 2. Full cycle: soil legs -> inverted-V crouch in lagoon -> stand back up -> dry over ~25 s at 10 C.
+    {
+        QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+
+        // Build mud on dry land first (including upper leg / knee).
+        QuadWalkerDirtInput soilIn{};
+        soilIn.dt = 1.0f / 60.0f;
+        soilIn.air_temperature_c = 10.0f;
+        soilIn.touchdown_event.fill(true);
+        for (int i = 0; i < 6; ++i) {
+            ctrl.updateDirt(soilIn);
+        }
+        const auto dirtyBefore = ctrl.dirtState();
+        CHECK(dirtyBefore.leg_unwashed_dirt[0] > 0.30f);
+        CHECK(dirtyBefore.legs[0][0].dirt > 0.05f);
+        CHECK(dirtyBefore.legs[0][1].dirt > 0.15f);
+
+        // Inverted-V crouch in lagoon: sole=0, water=0.85, knee=1.12 (DRY), hip=0.60 (SUBMERGED).
+        const float crouchUpperStart =
+            QuadWalkerController::computeBentLegUpperSubmersionStartYM(0.85f, 1.12f, 0.60f, geom);
+        const float crouchLowerSub =
+            QuadWalkerController::computeBentLegWaterlineHeightM(0.85f, 0.0f, 1.12f, 0.60f, 0.0f, geom);
+        QuadWalkerDirtInput crouchIn{};
+        crouchIn.dt = 1.0f / 60.0f;
+        crouchIn.air_temperature_c = 10.0f;
+        crouchIn.water_submersion_m.fill(crouchLowerSub);
+        crouchIn.upper_sub_start_y_m.fill(crouchUpperStart);
+        for (int i = 0; i < 90; ++i) { // 1.5 s crouched
+            ctrl.updateDirt(crouchIn);
+        }
+        {
+            const auto& ds = ctrl.dirtState();
+            for (std::size_t li = 0; li < 4; ++li) {
+                CHECK(std::abs(ds.leg_upper_live_sub_start_y_m[li] - crouchUpperStart) < 0.01f);
+                CHECK(std::abs(ds.leg_upper_wet_start_y_m[li] - crouchUpperStart) < 0.01f);
+                CHECK(std::abs(ds.leg_upper_washed_start_y_m[li] - crouchUpperStart) < 0.01f);
+                CHECK(ds.leg_upper_exposed_wetness[li] > 0.95f);
+                CHECK(ds.legs[li][0].wetness > 0.95f); // hip wet underwater
+                CHECK(ds.legs[li][1].wetness > 0.95f); // upper leg wet underwater
+                CHECK(ds.legs[li][0].dirt < dirtyBefore.legs[li][0].dirt * 0.5f); // hip washed
+                CHECK(ds.legs[li][1].dirt < dirtyBefore.legs[li][1].dirt * 0.5f); // upper washed
+                CHECK(ds.leg_live_sub_height_m[li] < kneeLocalY - 0.15f); // dry knee NOT falsely submerged
+                CHECK(ds.leg_unwashed_dirt[li] > 0.30f); // dry knee keeps old dirt
+            }
+        }
+
+        // Stand back up in lagoon: feet remain at 0.85 m, hips & upper legs emerge into dry air.
+        QuadWalkerDirtInput standIn{};
+        standIn.dt = 1.0f / 60.0f;
+        standIn.air_temperature_c = 10.0f;
+        standIn.water_submersion_m.fill(crouchLowerSub);
+        // upper_sub_start_y_m defaults to kLegMaxLocalY (1.72 = inactive/emerged).
+        ctrl.updateDirt(standIn);
+        {
+            const auto& ds = ctrl.dirtState();
+            for (std::size_t li = 0; li < 4; ++li) {
+                CHECK(ds.leg_upper_live_sub_start_y_m[li] == QuadWalkerDirtState::kLegMaxLocalY);
+                CHECK(std::abs(ds.leg_upper_wet_start_y_m[li] - crouchUpperStart) < 0.01f);
+                CHECK(ds.leg_upper_exposed_wetness[li] > 0.95f);
+                CHECK(std::abs(ds.leg_upper_washed_start_y_m[li] - crouchUpperStart) < 0.01f);
+            }
+        }
+
+        // 18 s standing at 10 C (dry): hip & inner upper dry along unified 0.04/s curve (~0.28).
+        for (int i = 0; i < 18 * 60; ++i) {
+            ctrl.updateDirt(standIn);
+        }
+        {
+            const auto& ds = ctrl.dirtState();
+            for (std::size_t li = 0; li < 4; ++li) {
+                CHECK(ds.leg_upper_exposed_wetness[li] > 0.18f && ds.leg_upper_exposed_wetness[li] < 0.38f);
+                CHECK(ds.legs[li][0].wetness > 0.18f && ds.legs[li][0].wetness < 0.38f);
+                CHECK(ds.legs[li][1].wetness > 0.18f && ds.legs[li][1].wetness < 0.38f);
+                CHECK(ds.legs[li][3].wetness > 0.95f); // submerged foot stays wet
+                CHECK(std::abs(ds.leg_upper_washed_start_y_m[li] - crouchUpperStart) < 0.01f); // permanent wash intact
+            }
+        }
+
+        // 10 more seconds (28 s total): upper exposed wetness hits 0.0 & collapses, permanent wash persists.
+        for (int i = 0; i < 10 * 60; ++i) {
+            ctrl.updateDirt(standIn);
+        }
+        {
+            const auto& ds = ctrl.dirtState();
+            for (std::size_t li = 0; li < 4; ++li) {
+                CHECK(ds.leg_upper_exposed_wetness[li] == 0.0f);
+                CHECK(ds.leg_upper_wet_start_y_m[li] == QuadWalkerDirtState::kLegMaxLocalY);
+                CHECK(ds.legs[li][0].wetness == 0.0f);
+                CHECK(ds.legs[li][1].wetness == 0.0f);
+                CHECK(ds.legs[li][3].wetness > 0.95f);
+                CHECK(std::abs(ds.leg_upper_washed_start_y_m[li] - crouchUpperStart) < 0.01f); // old dirt does NOT return
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -919,6 +1549,9 @@ int main() {
     testCompositeMassAndVmcDynamics();
     testCrouchLocksAndLowRange();
     testLagoonIceSupportAndBreaking();
+    testPerLegFreezeBreakoutAndBellyLock();
+    testTiltedWaterlineChassisWetting();
+    testInvertedVCrouchUpperLegAndHipWetting();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";
