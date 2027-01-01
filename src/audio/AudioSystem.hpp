@@ -3,6 +3,7 @@
 #include "audio/AudioClipLoader.hpp"
 #include "audio/AudioTelemetry.hpp"
 #include "audio/DieselEngineSynth.hpp"
+#include "audio/QuadWalkerAudioSynth.hpp"
 #include "audio/SampledDieselEngine.hpp"
 
 #include <cstddef>
@@ -48,6 +49,57 @@ EngineClipSetLoadResult loadEngineClipSet(
     std::uint32_t targetSampleRate
 );
 
+struct AudioDistanceConfig {
+    float ref_dist_m = 8.0f;
+    float rolloff = 0.06f;
+    float max_dist_m = 110.0f;
+    float tail_fade_start_fraction = 0.75f;
+    float near_cutoff_hz = 18000.0f;
+    float far_cutoff_hz = 900.0f;
+    float smoothing_tau_s = 0.030f;
+};
+
+/// Shared deterministic distance attenuator + 1-pole air-absorption low-pass filter
+/// applied centrally after summing diesel and walker audio outputs.
+class DistanceAttenuator {
+public:
+    explicit DistanceAttenuator(AudioDistanceConfig config = {}) noexcept;
+
+    [[nodiscard]] static float computeTargetGain(
+        float distanceM,
+        const AudioDistanceConfig& config = {}
+    ) noexcept;
+
+    [[nodiscard]] static float computeTargetCutoffHz(
+        float distanceM,
+        const AudioDistanceConfig& config = {}
+    ) noexcept;
+
+    void reset() noexcept;
+    void setDistance(float distanceM) noexcept;
+
+    /// Processes interleaved stereo samples in place with smoothed gain and air-absorption LP.
+    void process(
+        float* interleavedStereo,
+        std::size_t frameCount,
+        std::uint32_t sampleRate
+    ) noexcept;
+
+    [[nodiscard]] float targetDistance() const noexcept { return target_distance_m_; }
+    [[nodiscard]] float smoothedGain() const noexcept { return smoothed_gain_; }
+    [[nodiscard]] float smoothedCutoffHz() const noexcept { return smoothed_cutoff_hz_; }
+    [[nodiscard]] const AudioDistanceConfig& config() const noexcept { return config_; }
+
+private:
+    AudioDistanceConfig config_{};
+    float target_distance_m_ = 0.0f;
+    float smoothed_gain_ = 1.0f;
+    float smoothed_cutoff_hz_ = 18000.0f;
+    float lp_state_l_ = 0.0f;
+    float lp_state_r_ = 0.0f;
+    bool initialized_ = false;
+};
+
 struct AudioSystemConfig {
     EngineAudioMode mode = EngineAudioMode::SampledWithSynthFallback;
     EngineAudioClipsPaths clip_paths{};
@@ -79,6 +131,10 @@ public:
     /// Main-thread producer: publishes a telemetry snapshot to the audio callback.
     /// Returns false if the SPSC ring buffer is full (dropped) or device is inactive.
     bool publishTelemetry(const AudioTelemetry& telemetry) noexcept;
+
+    /// Main-thread producer: publishes a one-shot quad_walker foot event to the audio callback.
+    /// Uses a separate SPSC ring buffer so transient stomps are never dropped by drainLatest().
+    bool publishWalkerFootEvent(const WalkerFootEventTelemetry& event) noexcept;
 
     [[nodiscard]] bool isInitialized() const noexcept;
     [[nodiscard]] bool isPlaying() const noexcept;

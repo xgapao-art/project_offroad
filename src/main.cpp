@@ -3576,9 +3576,33 @@ int main(int argc, char** argv) {
                     const bool onSolidIce = waterLagoonConfig.enabled && iceS.in_domain &&
                         iceS.supportsLoadKg(activeSlot().spec.mass_kg);
                     const bool inWater = waterLagoonConfig.enabled && !onSolidIce &&
-                        fy <= waterLagoonConfig.water_level_y + 0.08f;
+                        iceS.hasWaterAtPoint(waterLagoonConfig.water_level_y, fy);
                     const bool onSnow = snowAccumulationSystem.sampleAt(fx, fz).effective_depth_m > 0.04f;
                     const float sandF = offroad::world::getSandFactor(fx, fz);
+                    if (audioSystem && appState == offroad::app::AppState::Playing) {
+                        offroad::audio::WalkerFootEventTelemetry aev{};
+                        aev.leg_index = ev.leg_index;
+                        aev.is_touchdown = ev.is_touchdown;
+                        aev.is_liftoff = ev.is_liftoff;
+                        aev.is_slip_smear = ev.is_slip_smear;
+                        if (onSolidIce) {
+                            aev.surface = offroad::audio::WalkerSurfaceType::Ice;
+                        } else if (inWater) {
+                            aev.surface = offroad::audio::WalkerSurfaceType::Water;
+                        } else if (onSnow) {
+                            aev.surface = offroad::audio::WalkerSurfaceType::Snow;
+                        } else if (sandF > 0.35f) {
+                            aev.surface = offroad::audio::WalkerSurfaceType::MudSand;
+                        } else {
+                            aev.surface = offroad::audio::WalkerSurfaceType::FirmGround;
+                        }
+                        aev.impact_speed_mps = std::abs(ev.vertical_vel_mps);
+                        aev.horiz_speed_mps = ev.horiz_speed_mps;
+                        aev.spring_force_n = ev.spring_force_n;
+                        aev.snow_depth_m = onSnow ? snowAccumulationSystem.sampleAt(fx, fz).effective_depth_m : 0.0f;
+                        aev.water_depth_m = inWater ? std::max(0.0f, waterLagoonConfig.water_level_y - fy) : 0.0f;
+                        (void)audioSystem->publishWalkerFootEvent(aev);
+                    }
                     if (!onSolidIce && !inWater && !onSnow) {
                         if (ev.is_touchdown) {
                             const float amp = std::clamp(0.35f + std::abs(ev.vertical_vel_mps) * 0.25f, 0.35f, 1.0f);
@@ -3927,14 +3951,64 @@ int main(int argc, char** argv) {
                 offroad::audio::AudioTelemetry at{};
                 at.valid = vt.valid;
                 at.paused = !audioActive;
-                at.engine_running = vt.valid && !vt.damage.engine_disabled;
-                at.engine_rpm = vt.damage.engine_disabled ? 0.0f : vt.engine_rpm;
-                at.throttle = vt.damage.engine_disabled ? 0.0f : vt.throttle_input;
-                at.gear = vt.current_gear;
-                // Initial acoustic-load approximation from throttle, gear engagement,
-                // and normalized RPM (not actual Jolt engine torque).
-                at.acoustic_load = vt.damage.engine_disabled ? 0.0f : acousticLoad;
-                at.master_gain = (audioActive && !vt.damage.engine_disabled) ? 1.0f : 0.0f;
+                if (physicsWorld->hasChassisBody()) {
+                    const auto camPos = camera.position();
+                    std::array<float, 3> srcPos = physicsWorld->interpolatedChassisPosition();
+                    if (physicsWorld->isWalkerVehicle()) {
+                        const auto wm = physicsWorld->interpolatedWalkerChassisVisualMatrix();
+                        srcPos = {wm[12], wm[13], wm[14]};
+                    }
+                    const float dx = camPos[0] - srcPos[0];
+                    const float dy = camPos[1] - srcPos[1];
+                    const float dz = camPos[2] - srcPos[2];
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    at.listener_distance = std::isfinite(dist) ? dist : 0.0f;
+                }
+                if (physicsWorld->isWalkerVehicle()) {
+                    static float sPrevWalkerCrouch = 0.0f;
+                    const auto wDiag = physicsWorld->walkerDiagnostics();
+                    const float crouchNow = physicsWorld->isWalkerCrouched() ? 1.0f : 0.0f;
+                    // Track approximate crouch transition smoothly from controller state.
+                    const float crouchDt = std::max(1.0e-4f, deltaSeconds);
+                    const float crouchStep = std::clamp((crouchNow - sPrevWalkerCrouch) * std::min(1.0f, crouchDt * 1.45f), -1.0f, 1.0f);
+                    const float nextCrouch = std::clamp(sPrevWalkerCrouch + crouchStep, 0.0f, 1.0f);
+                    const float crouchVel = (nextCrouch - sPrevWalkerCrouch) / crouchDt;
+                    sPrevWalkerCrouch = nextCrouch;
+
+                    at.is_walker = true;
+                    at.engine_running = vt.valid;
+                    at.master_gain = audioActive ? 1.0f : 0.0f;
+                    at.walker.horiz_speed_mps = wDiag.horiz_speed_mps;
+                    at.walker.gait_freq_hz = wDiag.gait_freq_hz;
+                    at.walker.drive_input = vt.throttle_input;
+                    at.walker.crouch_amount = nextCrouch;
+                    at.walker.crouch_velocity = audioActive ? crouchVel : 0.0f;
+                    at.walker.low_range = vt.low_range_enabled;
+                    at.walker.belly_frozen_in_ice = wDiag.belly_frozen_in_ice;
+                    at.walker.ice_entrapment = wDiag.ice_entrapment;
+                    at.walker.snow_plow_drag_n = vt.force_budget.plow_drag_n;
+                    at.walker.snow_belly_drag_n = vt.force_budget.belly_drag_n;
+                    for (std::size_t li = 0; li < 4; ++li) {
+                        const auto& src = wDiag.legs[li];
+                        auto& dst = at.walker.legs[li];
+                        dst.swinging = src.swinging;
+                        dst.grounded = src.grounded;
+                        dst.frozen_in_ice = src.frozen_in_ice;
+                        dst.phase = src.phase;
+                        dst.ice_pull_force_n = src.ice_pull_force_n;
+                        dst.water_submersion_m = src.water_submersion_m;
+                    }
+                } else {
+                    at.is_walker = false;
+                    at.engine_running = vt.valid && !vt.damage.engine_disabled;
+                    at.engine_rpm = vt.damage.engine_disabled ? 0.0f : vt.engine_rpm;
+                    at.throttle = vt.damage.engine_disabled ? 0.0f : vt.throttle_input;
+                    at.gear = vt.current_gear;
+                    // Initial acoustic-load approximation from throttle, gear engagement,
+                    // and normalized RPM (not actual Jolt engine torque).
+                    at.acoustic_load = vt.damage.engine_disabled ? 0.0f : acousticLoad;
+                    at.master_gain = (audioActive && !vt.damage.engine_disabled) ? 1.0f : 0.0f;
+                }
                 (void)audioSystem->publishTelemetry(at);
             }
 

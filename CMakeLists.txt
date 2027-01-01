@@ -256,6 +256,8 @@ add_library(project_offroad_audio STATIC
     src/audio/AudioTelemetry.hpp
     src/audio/DieselEngineSynth.cpp
     src/audio/DieselEngineSynth.hpp
+    src/audio/QuadWalkerAudioSynth.cpp
+    src/audio/QuadWalkerAudioSynth.hpp
     src/audio/SampledDieselEngine.cpp
     src/audio/SampledDieselEngine.hpp
     src/audio/SpscRingBuffer.hpp

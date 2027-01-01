@@ -578,5 +578,36 @@ int main() {
     assert(!iceFastPath.hasAnyIce());
     assert(!iceFastPath.hasFracturedOpenWater());
 
+    // Authoritative water-presence check: dry depressions below y=0 or pond level
+    // outside active water bounds (or with zero water depth) must NEVER report water.
+    {
+        const float outX = lagoon.center_x + lagoon.world_size_x + 25.0f;
+        const float outZ = lagoon.center_z + lagoon.world_size_z + 25.0f;
+        const IceSample outsideSample = iceFastPath.sampleAt(outX, outZ);
+        if (outsideSample.in_domain || outsideSample.hasWaterAtPoint(lagoon.water_level_y, -2.5f)) {
+            std::cerr << "FAIL: dry point below water_level_y outside lagoon bounds reported water\n";
+            return 1;
+        }
+
+        IceSample dryBankSample{};
+        dryBankSample.in_domain = true;
+        dryBankSample.water_depth_m = 0.0f;
+        if (dryBankSample.hasWaterAtPoint(lagoon.water_level_y, lagoon.water_level_y - 0.5f)) {
+            std::cerr << "FAIL: dry bank cell with water_depth_m == 0 reported water\n";
+            return 1;
+        }
+
+        const IceSample insideWaterSample = iceFastPath.sampleAt(deepX, deepZ);
+        if (!insideWaterSample.in_domain || insideWaterSample.water_depth_m <= 0.0f ||
+            !insideWaterSample.hasWaterAtPoint(lagoon.water_level_y, lagoon.water_level_y - 0.15f)) {
+            std::cerr << "FAIL: point inside active lagoon with depth > 0 did not report water\n";
+            return 1;
+        }
+        if (insideWaterSample.hasWaterAtPoint(lagoon.water_level_y, lagoon.water_level_y + 0.50f)) {
+            std::cerr << "FAIL: point high above water surface reported water\n";
+            return 1;
+        }
+    }
+
     return 0;
 }

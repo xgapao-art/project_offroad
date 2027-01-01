@@ -60,6 +60,14 @@ struct IceSample {
     bool supportsLoadKg(float loadKg) const noexcept {
         return in_domain && intact_mask > 0.5f && (grounded || capacity_kg >= loadKg);
     }
+
+    /// True only when the query point is inside an active water body (in domain,
+    /// positive water depth over terrain bed) and at/below waterLevelY + surfaceMarginM.
+    /// Prevents dry ditches below y = 0 or distant pond elevation from reporting water.
+    [[nodiscard]]
+    bool hasWaterAtPoint(float waterLevelY, float pointY, float surfaceMarginM = 0.08f) const noexcept {
+        return in_domain && water_depth_m > 0.0f && pointY <= waterLevelY + surfaceMarginM;
+    }
 };
 
 struct IceChunk {

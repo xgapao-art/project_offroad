@@ -510,6 +510,21 @@ add_test(
     COMMAND sampled_diesel_engine_tests "${CMAKE_SOURCE_DIR}/assets/audio"
 )
 
+add_executable(quad_walker_audio_tests
+    quad_walker_audio_test.cpp
+)
+
+target_link_libraries(quad_walker_audio_tests
+    PRIVATE
+        project_offroad_audio
+        project_offroad_warnings
+)
+
+add_test(
+    NAME "Audio.QuadWalkerAudio"
+    COMMAND quad_walker_audio_tests
+)
+
 add_executable(exhaust_smoke_tests
     exhaust_smoke_test.cpp
 )
