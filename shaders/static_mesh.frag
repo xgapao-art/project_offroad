@@ -77,6 +77,8 @@ layout(set = 0, binding = 1) uniform SceneUniforms {
     vec4 treeFrostParams;       // x=cold_frost_factor [0..1] (matches grass)
     vec4 walkerLegWater[4];      // walker-only: x=live_sub_h_m, y=wet_h_m, z=exposed_wetness, w=rain_wetness
     vec4 walkerLegUpperWater[4]; // walker-only: x=u_live_start_y, y=u_wet_start_y, z=u_exposed_wet, w=u_wash_start_y
+    vec4 walkerLegSnow[4];       // walker-only: x=snow_pack, y=snow_h_m, z=u_snow_start_y_m, w=travel_sign
+    vec4 walkerHullSnow;         // walker-only: x=splash, y=height_m, z=fall_coat, w=travel_sign
 } scene;
 layout(set = 0, binding = 2) uniform sampler2D trackMask;
 layout(set = 0, binding = 5) uniform sampler2D sceneColorSampler;
@@ -779,7 +781,9 @@ void main() {
         // Use undisplaced bare-terrain slope so steep carved snow trench walls remain shaded snow
         // instead of exposing bare dark brown dirt/soil.
         float slopeCover = smoothstep(0.42, 0.72, inBaseNormalY);
-        float effDepth = snowDepth * (1.0 - cleared) + bermNorm * 0.90;
+        // Match vertex-shader snow displacement (1.0 - cleared * 0.92) on land so cleared
+        // deep-snow walls/floors never paint brown dirt onto remaining 3D snow geometry.
+        float effDepth = snowDepth * (1.0 - cleared * 0.92) + bermNorm * 0.90;
         float frozenSubstrateMask = 0.0;
         if (snowDepth > 0.001) {
             float inLagoon = 0.0;
@@ -1190,6 +1194,7 @@ void main() {
         float beltClumps = 0.0;
         float beltStreaks = 0.0;
         float beltLinkRecess = 1.0;
+        float walkerLegPackedSnow = 0.0;
         if (isWalkerLeg) {
             uint wLegIdx = (pc.flags.w >> 24u) & 0x3u;
             uint wSegIdx = (pc.flags.w >> 26u) & 0x3u; // 0=hip, 1=upper, 2=lower, 3=foot
@@ -1269,6 +1274,48 @@ void main() {
             rawWetness = clamp(max(legWaterWet, legRainWet), 0.0, 1.0);
             sandDustLevel = clamp(legSand * heightGrad, 0.0, 1.0);
             snowCoatLevel = 0.0;
+
+            // Dynamic packed snow clinging to vertical sides, leading plowing edges, joints & hip/upper during crouch.
+            float legSnowPack = scene.walkerLegSnow[wLegIdx].x;
+            if (legSnowPack > 0.005) {
+                float legSnowH = scene.walkerLegSnow[wLegIdx].y;
+                float legSnowUpStart = scene.walkerLegSnow[wLegIdx].z;
+                float legSnowTravelSign = clamp(scene.walkerLegSnow[wLegIdx].w, -1.0, 1.0);
+                float sEdgeNoise = (fbm3D(noisePos * 6.5) - 0.5) * 0.11;
+                float sBotMask = (legSnowH > 0.03)
+                    ? (1.0 - smoothstep(legSnowH - 0.09, legSnowH + 0.07, legAxisY + sEdgeNoise))
+                    : 0.0;
+                float sUpMask = 0.0;
+                if (wSegIdx == 0u) {
+                    sUpMask = (legSnowUpStart < 1.70) ? 1.0 : 0.0;
+                } else if (wSegIdx == 1u) {
+                    sUpMask = (legSnowUpStart < 1.70)
+                        ? smoothstep(legSnowUpStart - 0.04, legSnowUpStart + 0.04, legAxisY + sEdgeNoise * 0.35)
+                        : 0.0;
+                }
+                float sZoneMask = max(sBotMask, sUpMask);
+                if (sZoneMask > 0.005) {
+                    // Use strictly node-local rest normal (never world geomNormal.y) so packed snow
+                    // stays glued with zero flashing during leg SWING/STANCE pitching and stop/reverse.
+                    vec3 legLocalNorm = normalize(transpose(mat3(pc.model)) * geomNormal);
+                    // Walker faces -Z forward (+Z rear); wrap snow around all sides (0.68 base) with boost on plow edge.
+                    float leadBias = smoothstep(-0.35, 0.85, -legLocalNorm.z * legSnowTravelSign);
+                    float upBias = smoothstep(-0.25, 0.65, legLocalNorm.y);
+                    float sideStick = mix(0.68, 1.0, max(leadBias, upBias * 0.85));
+                    float snowHTaper = mix(1.0, 0.72, smoothstep(0.08, 1.55, localLegY));
+                    float sClumpA = fbm3D(noisePos * 9.5) / 0.875;
+                    float sClumpB = noise3D(noisePos * 24.0);
+                    float sPattern = smoothstep(0.18, 0.68, sClumpA * 0.65 + sClumpB * 0.35);
+                    float footCuff = (1.0 - smoothstep(0.05, 0.42, localLegY)) * 0.45;
+                    float wetSuppress = 1.0 - smoothstep(0.25, 0.80, rawWetness);
+                    walkerLegPackedSnow = clamp(
+                        legSnowPack * sZoneMask * sideStick * snowHTaper *
+                        (0.58 + 0.68 * sPattern + footCuff) * wetSuppress,
+                        0.0,
+                        0.97
+                    );
+                }
+            }
         } else if (isRotatingWheel) {
             int wheelIdx = 0;
             if (packedWheel >= 1u && packedWheel <= 4u) {
@@ -1462,6 +1509,14 @@ void main() {
         tireRoughness = mix(mix(tireRoughness, 0.30, effectiveWetness), mudRough, mudMask);
         pbrRoughness = mix(mix(pbrRoughness, (pc.flags.z == 1u) ? 0.14 : 0.24, effectiveWetness), mudRough, mudMask);
         pbrMetallic = mix(pbrMetallic, 0.0, mudMask);
+        if (walkerLegPackedSnow > 0.01) {
+            vec3 packedSnowCol = mix(vec3(0.93, 0.96, 0.99), vec3(0.72, 0.77, 0.84), scene.snowParams.y);
+            packedSnowCol *= mix(0.90, 1.04, smoothstep(0.25, 0.85, walkerLegPackedSnow));
+            baseAlbedo = mix(baseAlbedo, packedSnowCol, walkerLegPackedSnow);
+            float packedRough = mix(0.90, 0.52, scene.snowParams.y);
+            pbrRoughness = mix(pbrRoughness, packedRough, walkerLegPackedSnow);
+            pbrMetallic = mix(pbrMetallic, 0.0, walkerLegPackedSnow);
+        }
     }
 #else
     float effectiveWetness = 0.0;
@@ -1507,8 +1562,11 @@ void main() {
     float grillePack = (pc.emissiveColor.w > 0.5) ? scene.vehicleBoundsMin.w : 0.0;
     float hoodWave = (pc.emissiveColor.w > 0.5) ? scene.wheelCenterLocal[0].w : 0.0;
     float windshieldDust = (pc.emissiveColor.w > 0.5) ? scene.wheelCenterLocal[1].w : 0.0;
+    bool isWalkerChassisSnow = (pc.emissiveColor.w > 0.5)
+        && ((pc.flags.w & 0xC0000000u) != 0xC0000000u)
+        && (scene.walkerHullSnow.x > 0.005 || scene.walkerHullSnow.y > 0.5 || scene.walkerHullSnow.z > 0.005);
     if (pc.flags.y == 0u && snowEligibleObj && !isEmissiveLit &&
-        (scene.snowParams.x > 0.004 || grillePack > 0.004 || hoodWave > 0.004 || windshieldDust > 0.004)) {
+        (scene.snowParams.x > 0.004 || grillePack > 0.004 || hoodWave > 0.004 || windshieldDust > 0.004 || isWalkerChassisSnow)) {
         uint packedWheelSnow = ((pc.flags.w & 0x40u) == 0u) ? ((pc.flags.w >> 24u) & 0xFu) : 0u;
         bool isWheelSnowMesh = (pc.emissiveColor.w > 0.5) && (packedWheelSnow >= 1u && packedWheelSnow <= 4u);
         bool isTrackedVehicleSnow = (pc.emissiveColor.w > 0.5) && (scene.trackUvScroll.z > 0.10);
@@ -1640,6 +1698,46 @@ void main() {
             snowPat = mix(snowPat, 1.0, smoothstep(0.06, 0.20, scene.snowParams.x));
         }
         modelSnowMask = clamp(max(modelSnowMask * modelSnowScale * snowPat, frontPlowMask * (0.94 + 0.06 * snowPat)), 0.0, 0.99);
+        // quad_walker chassis only: lower-hull plow splashes + broken falling-snow dusting & bevel frost.
+        if (isWalkerChassisSnow) {
+            vec3 chLocal = (scene.vehicleInvWorld * vec4(inWorldPos, 1.0)).xyz;
+            vec3 chNorm = normalize(mat3(scene.vehicleInvWorld) * geomNormal);
+            float chSplash = scene.walkerHullSnow.x;
+            float chSnowH = scene.walkerHullSnow.y;
+            float chFallCoat = max(scene.walkerHullSnow.z, scene.snowParams.z * smoothstep(0.004, 0.08, scene.snowParams.x));
+            float chTravelSign = clamp(scene.walkerHullSnow.w, -1.0, 1.0);
+
+            // Layer B: Soft broken top cap (no razor-flat edge) + wind-blown bevel/rail/vent dusting.
+            float topBreak = smoothstep(0.18, 0.80, fbm3D(chLocal * 4.5) / 0.875);
+            float fineBreak = noise3D(chLocal * 18.0);
+            float topMask = smoothstep(0.32, 0.78, chNorm.y) * mix(0.42, 1.0, topBreak * 0.75 + fineBreak * 0.25);
+            float bevelBand = smoothstep(0.06, 0.52, chNorm.y);
+            float edgeFrost = bevelBand * smoothstep(0.30, 0.76, fbm3D(chLocal * 9.0) / 0.875) * 0.65;
+            float upperSideBand = smoothstep(1.50, 2.38, chLocal.y);
+            float sideFleckNoise = fbm3D(chLocal * 13.0) / 0.875 * 0.60 + noise3D(chLocal * 32.0) * 0.40;
+            float sideDust = upperSideBand * smoothstep(0.48, 0.84, sideFleckNoise) * 0.34;
+            float walkerFallMask = max(topMask, max(edgeFrost, sideDust)) * chFallCoat;
+
+            // Layer A: Lower-hull plowing snow/skirts/bumpers + subtle scattered upward flecks.
+            float sBandNoise = (fbm3D(chLocal * 5.2) - 0.5) * 0.16;
+            float lowerBand = (chSnowH > 1.20)
+                ? (1.0 - smoothstep(chSnowH - 0.24, chSnowH + 0.08, chLocal.y + sBandNoise))
+                : 0.0;
+            float skirtBoost = 1.0 - smoothstep(1.22, 1.56, chLocal.y);
+            float endBoost = smoothstep(0.95, 1.65, abs(chLocal.z));
+            float leadBiasCh = smoothstep(-0.35, 0.85, -chNorm.z * chTravelSign);
+            float plowWrap = mix(0.55, 1.0, max(leadBiasCh, max(skirtBoost * 0.72, endBoost * 0.65)));
+            float clumpyLower = smoothstep(0.24, 0.74, fbm3D(chLocal * 9.5) / 0.875 * 0.65 + noise3D(chLocal * 24.0) * 0.35);
+            float hullLowerSnow = lowerBand * plowWrap * (0.34 + 0.66 * clumpyLower) * mix(0.85, 1.0, skirtBoost);
+
+            float fleckZone = smoothstep(1.24, 1.48, chLocal.y) * (1.0 - smoothstep(1.75, 2.22, chLocal.y));
+            float fleckN = fbm3D(chLocal * 12.0) / 0.875 * 0.45 + noise3D(chLocal * 36.0) * 0.55;
+            float fleckMask = fleckZone * smoothstep(0.58, 0.86, fleckN) * mix(0.45, 0.90, max(endBoost, leadBiasCh * 0.8)) * 0.72;
+            float walkerSplashMask = chSplash * clamp(max(hullLowerSnow, fleckMask), 0.0, 0.90);
+
+            float wetChSuppress = 1.0 - smoothstep(0.22, 0.78, effectiveWetness);
+            modelSnowMask = clamp(max(walkerFallMask, walkerSplashMask) * wetChSuppress, 0.0, 0.94);
+        }
         if (modelSnowMask > 0.01) {
             vec3 modelSnowCol = mix(vec3(0.92, 0.95, 0.98), vec3(0.72, 0.76, 0.82), scene.snowParams.y);
             baseAlbedo = mix(baseAlbedo, modelSnowCol, modelSnowMask);

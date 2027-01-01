@@ -634,7 +634,7 @@ public:
     [[nodiscard]]
     QuadWalkerDiagnostics walkerDiagnostics() const noexcept;
 
-    void setWalkerWeather(float airTempC, float rainIntensity) noexcept;
+    void setWalkerWeather(float airTempC, float rainIntensity, float snowFallRate = 0.0f) noexcept;
 
     void setWalkerCrouch(bool crouched) noexcept;
     void toggleWalkerCrouch() noexcept;

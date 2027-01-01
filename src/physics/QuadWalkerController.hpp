@@ -110,6 +110,11 @@ struct QuadWalkerDirtState {
     std::array<float, 4> leg_upper_live_sub_start_y_m{kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY};
     std::array<float, 4> leg_upper_wet_start_y_m{kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY};
     std::array<float, 4> leg_upper_exposed_wetness{};
+    // Dynamic packed snow clinging to legs/hips during snow wading and crouch (X).
+    std::array<float, 4> leg_snow_pack{};        // packed snow intensity [0..1]
+    std::array<float, 4> leg_snow_height_m{};    // bottom-up packed snow height [0..1.72 m]
+    std::array<float, 4> leg_upper_snow_start_y_m{kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY, kLegMaxLocalY};
+    std::array<float, 4> leg_snow_travel_sign{1.0f, 1.0f, 1.0f, 1.0f}; // +1 forward plow, -1 reverse plow
     float leg_rain_wetness = 0.0f;                // uniform rainfall wetness on legs (separate from lagoon dunking)
     std::array<float, 4> leg_unwashed_dirt{};   // dirt above leg_washed_height_m (preserved when lower leg washes)
     std::array<float, 4> leg_unwashed_sand{};   // sand above leg_washed_height_m (preserved when lower leg washes)
@@ -118,6 +123,11 @@ struct QuadWalkerDirtState {
     QuadWalkerDirtSegment chassis{};       // summary alias for HUD
     float chassis_rain_wetness = 0.0f;     // uniform rain wetness (strictly separate from lagoon waterline dunking)
     float chassis_washed_local_y_m = 0.0f; // highest torso-local Y reached by water (0 if never submerged)
+    // Dynamic chassis snow splashes, lower-hull plow buildup & falling-snow dusting.
+    float chassis_snow_splash = 0.0f;      // [0..1] lower-hull/bumper/skirt snow splash intensity
+    float chassis_snow_height_m = 0.0f;    // persistent max hull-local height (starts ~1.28 m when active)
+    float chassis_snow_fall_coat = 0.0f;   // [0..1] accumulated falling-snow dusting (even when parked)
+    float chassis_snow_travel_sign = 1.0f; // smoothed +1 forward / -1 reverse plow bias
     // Per-(x,z) hull column waterline envelope anchored in rest-frame chassis-local space
     // so pitch/roll/crouch/stand-up never wets unsubmerged upper armor or slides the wet line.
     std::array<float, kHullCellCount> chassis_washed_y_xz{};
@@ -130,6 +140,9 @@ struct QuadWalkerDirtInput {
     float horiz_speed_mps = 0.0f;
     float air_temperature_c = 10.0f;
     float rain_intensity = 0.0f;
+    float snow_fall_rate = 0.0f;             // [0..1] active snowfall intensity (for chassis dusting)
+    float chassis_snow_belly_depth_m = 0.0f; // live belly immersion into central snow ridge (m)
+    float chassis_global_snow_depth_m = 0.0f;// global snow depth at chassis (for bare-ground shed gate)
     float chassis_belly_submersion_m = 0.0f;
     float chassis_upper_submersion_m = 0.0f;
     bool chassis_water_plane_valid = false;
@@ -144,6 +157,16 @@ struct QuadWalkerDirtInput {
         QuadWalkerDirtState::kLegMaxLocalY,
         QuadWalkerDirtState::kLegMaxLocalY
     };
+    std::array<float, 4> snow_leg_height_m{};    // bent-leg snow waterline height [0..1.72 m]
+    std::array<float, 4> snow_upper_start_y_m{
+        QuadWalkerDirtState::kLegMaxLocalY,
+        QuadWalkerDirtState::kLegMaxLocalY,
+        QuadWalkerDirtState::kLegMaxLocalY,
+        QuadWalkerDirtState::kLegMaxLocalY
+    };
+    std::array<bool, 4> leg_is_leading{true, true, false, false};
+    float travel_sign = 1.0f;                    // +1 forward (-Z), -1 reverse (+Z)
+    bool crouch_in_snow = false;
     std::array<bool, 4> touchdown_event{};
     std::array<bool, 4> slip_event{};
     std::array<bool, 4> on_solid_ice{};
@@ -274,6 +297,10 @@ struct QuadWalkerStepInput {
     std::array<std::array<float, 3>, 4> leg_frozen_anchors{};
     bool belly_has_anchor = false;
     std::array<float, 3> belly_frozen_anchor{0.0f, 0.0f, 0.0f};
+    float snow_leg_depth_m = 0.0f;    // average live leg immersion below snow top (m)
+    float snow_belly_depth_m = 0.0f;  // live hull belly immersion into central snow ridge (m)
+    float snow_ahead_depth_m = 0.0f;  // live uncleared snow depth ahead in travel direction (m)
+    float snow_wetness = 0.0f;        // [0..1] snow wetness (wet snow adds plowing drag)
     float dt = 1.0f / 60.0f;
 };
 
@@ -288,6 +315,9 @@ struct QuadWalkerStepOutput {
     float free_pull_effort = 0.0f;
     float free_yaw_torque = 0.0f;
     float belly_break_pull_force_n = 0.0f;
+    float snow_leg_plow_drag_n = 0.0f;
+    float snow_belly_drag_n = 0.0f;
+    std::array<float, 3> snow_drag_force_world{0.0f, 0.0f, 0.0f};
     int grounded_leg_count = 0;
     std::array<QuadWalkerFootEvent, 4> foot_events{};
     std::size_t foot_event_count = 0;

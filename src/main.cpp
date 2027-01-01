@@ -3577,8 +3577,9 @@ int main(int argc, char** argv) {
                         iceS.supportsLoadKg(activeSlot().spec.mass_kg);
                     const bool inWater = waterLagoonConfig.enabled && !onSolidIce &&
                         fy <= waterLagoonConfig.water_level_y + 0.08f;
+                    const bool onSnow = snowAccumulationSystem.sampleAt(fx, fz).effective_depth_m > 0.04f;
                     const float sandF = offroad::world::getSandFactor(fx, fz);
-                    if (!onSolidIce && !inWater) {
+                    if (!onSolidIce && !inWater && !onSnow) {
                         if (ev.is_touchdown) {
                             const float amp = std::clamp(0.35f + std::abs(ev.vertical_vel_mps) * 0.25f, 0.35f, 1.0f);
                             tireMudSystem.spawnFootBurst(ev.foot_sole_world, ev.foot_forward_xz, sandF, amp, 5, 0, true);
@@ -3858,7 +3859,10 @@ int main(int argc, char** argv) {
                 const float walkerRainWet = (pdWalker.intensity > 0.0f && pdWalker.rain_weight > 0.0f)
                     ? (pdWalker.intensity * pdWalker.rain_weight)
                     : 0.0f;
-                physicsWorld->setWalkerWeather(windSystem.state().air_temperature_c, walkerRainWet);
+                const float walkerSnowRate = (pdWalker.intensity > 0.0f && pdWalker.snow_weight > 0.0f)
+                    ? (pdWalker.intensity * pdWalker.snow_weight)
+                    : 0.0f;
+                physicsWorld->setWalkerWeather(windSystem.state().air_temperature_c, walkerRainWet, walkerSnowRate);
             }
             if (benchmarkRunner.has_value()) {
                 const auto tPhysStart = std::chrono::steady_clock::now();
@@ -4796,6 +4800,10 @@ int main(int argc, char** argv) {
                         sceneUniforms.walker_leg_upper_water[w][1] = std::clamp(dState.leg_upper_wet_start_y_m[w], 0.0f, 1.72f);
                         sceneUniforms.walker_leg_upper_water[w][2] = std::clamp(dState.leg_upper_exposed_wetness[w], 0.0f, 1.0f);
                         sceneUniforms.walker_leg_upper_water[w][3] = std::clamp(dState.leg_upper_washed_start_y_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_snow[w][0] = std::clamp(dState.leg_snow_pack[w], 0.0f, 1.0f);
+                        sceneUniforms.walker_leg_snow[w][1] = std::clamp(dState.leg_snow_height_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_snow[w][2] = std::clamp(dState.leg_upper_snow_start_y_m[w], 0.0f, 1.72f);
+                        sceneUniforms.walker_leg_snow[w][3] = std::clamp(dState.leg_snow_travel_sign[w], -1.0f, 1.0f);
                     } else {
                         sceneUniforms.walker_leg_water[w][0] = 0.0f;
                         sceneUniforms.walker_leg_water[w][1] = 0.0f;
@@ -4805,6 +4813,10 @@ int main(int argc, char** argv) {
                         sceneUniforms.walker_leg_upper_water[w][1] = 0.0f;
                         sceneUniforms.walker_leg_upper_water[w][2] = 0.0f;
                         sceneUniforms.walker_leg_upper_water[w][3] = 0.0f;
+                        sceneUniforms.walker_leg_snow[w][0] = 0.0f;
+                        sceneUniforms.walker_leg_snow[w][1] = 0.0f;
+                        sceneUniforms.walker_leg_snow[w][2] = 0.0f;
+                        sceneUniforms.walker_leg_snow[w][3] = 0.0f;
                         sceneUniforms.wheel_inner_mud[w] = vehicleSurfaceCoat.wheelInnerMud()[w];
                         sceneUniforms.wheel_outer_mud[w] = vehicleSurfaceCoat.wheelOuterMud()[w];
                         sceneUniforms.wheel_wetness[w] = vehicleSurfaceCoat.wheelWetness()[w];
@@ -4841,9 +4853,24 @@ int main(int argc, char** argv) {
             sceneUniforms.wheel_center_local[2][3] = activeSlot().spec.is_tracked ? trackFrostCover[0] : 0.0f;
             sceneUniforms.wheel_center_local[3][3] = activeSlot().spec.is_tracked ? trackFrostCover[1] : 0.0f;
             sceneUniforms.vehicle_bounds_min[3] = frontSnowState.grille_snow_pack;
+            if (activeSlot().spec.is_walker && physicsWorld && physicsWorld->isWalkerVehicle()) {
+                const auto walkerHullDiag = physicsWorld->walkerDiagnostics();
+                const auto& dStateHull = walkerHullDiag.dirt_state;
+                sceneUniforms.walker_hull_snow[0] = std::clamp(dStateHull.chassis_snow_splash, 0.0f, 1.0f);
+                sceneUniforms.walker_hull_snow[1] = std::clamp(dStateHull.chassis_snow_height_m, 0.0f, 2.35f);
+                sceneUniforms.walker_hull_snow[2] = std::clamp(dStateHull.chassis_snow_fall_coat, 0.0f, 1.0f);
+                sceneUniforms.walker_hull_snow[3] = std::clamp(dStateHull.chassis_snow_travel_sign, -1.0f, 1.0f);
+            } else {
+                sceneUniforms.walker_hull_snow[0] = 0.0f;
+                sceneUniforms.walker_hull_snow[1] = 0.0f;
+                sceneUniforms.walker_hull_snow[2] = 0.0f;
+                sceneUniforms.walker_hull_snow[3] = 0.0f;
+            }
             sceneUniforms.vehicle_bounds_max[3] =
                 (activeVehicle() && vehicleWetness.image != VK_NULL_HANDLE &&
                  (walkerCoatActive ||
+                  sceneUniforms.walker_hull_snow[0] > 0.005f ||
+                  sceneUniforms.walker_hull_snow[2] > 0.005f ||
                   vehicleSurfaceCoat.hasActiveWetness() || vehicleSurfaceCoat.hasActiveMud() ||
                   vehicleSurfaceCoat.hasAnyWheelCoat() ||
                   frontSnowState.grille_snow_pack > 0.001f ||

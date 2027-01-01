@@ -147,6 +147,37 @@ public:
         float loadKg
     ) noexcept;
 
+    /// Stamps an oriented snow footprint pad (matching walker foot dimensions) with optional
+    /// subtle perimeter rim berm. Purely additive; leaves wheeled/tracked rut helpers untouched.
+    /// Leading pass (isTrailingPass=false) caps <= 0.60; trailing pass over disturbed snow deepens <= 0.90.
+    void stampSnowFootprint(
+        float worldX,
+        float worldZ,
+        float fwdX,
+        float fwdZ,
+        float widthM,
+        float lengthM,
+        float compactionIntensity,
+        float impactBoost = 0.0f,
+        bool addRimBerm = true,
+        bool isTrailingPass = false
+    ) noexcept;
+
+    /// Carves a continuous snow furrow along a moving leg segment (start -> end), scaled by
+    /// depthFraction [0..1] (how deeply the leg cuts below the snow surface), with subtle side berms.
+    /// Leading pass (isTrailingPass=false) caps <= 0.58; trailing pass over disturbed snow deepens <= 0.88.
+    /// Does nothing if segment length < 0.005 m or snow <= 0.02 m.
+    void carveSnowFurrowSegment(
+        float startX,
+        float startZ,
+        float endX,
+        float endZ,
+        float widthM,
+        float depthFraction,
+        bool addSideBerms = true,
+        bool isTrailingPass = false
+    ) noexcept;
+
     /// Clears a bumper-width swath and pushes a snow berm ahead/to the sides when snow exceeds bumper bottom height.
     /// maxPassCutM limits how deep a single bumper sweep can cut below the top snow surface (default 0.30 m for wheeled vehicles).
     BumperPlowResult pushSnowBumper(

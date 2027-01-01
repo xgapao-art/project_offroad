@@ -97,6 +97,7 @@ struct PhysicsWorld::Impl {
     float walker_ice_break_charge = 0.0f;
     float walker_air_temp_c = 10.0f;
     float walker_rain_intensity = 0.0f;
+    float walker_snow_intensity = 0.0f;
     std::array<float, 2> track_linear_vel_mps{0.0f, 0.0f};
     std::array<float, 2> track_scroll_dist_m{0.0f, 0.0f};
     std::array<float, 2> track_ratio{1.0f, 1.0f};
@@ -1358,12 +1359,42 @@ bool PhysicsWorld::stepFixed(float dt) {
         stepIn.steer_input = impl_->current_steering_input;
         stepIn.hand_brake_input = impl_->current_hand_brake_input;
         stepIn.low_range = impl_->low_range_enabled;
+        float avgLegSnowDepthM = 0.0f;
+        float bellySnowDepthM = 0.0f;
+        float aheadSnowDepthM = 0.0f;
+        float activeSnowWetness = 0.0f;
+        const float rawFwdX = -rootMat[8];
+        const float rawFwdZ = -rootMat[10];
+        const float rawFwdLen = std::hypot(rawFwdX, rawFwdZ);
+        const float travelSign = (impl_->current_forward_input < -0.05f || impl_->target_drive_input < -0.05f) ? -1.0f : 1.0f;
+        const float probeDirX = ((rawFwdLen > 1.0e-4f) ? (rawFwdX / rawFwdLen) : 0.0f) * travelSign;
+        const float probeDirZ = ((rawFwdLen > 1.0e-4f) ? (rawFwdZ / rawFwdLen) : -1.0f) * travelSign;
         for (std::size_t li = 0; li < 4; ++li) {
             const auto& sole = impl_->walker_controller.legs()[li].foot_world_sole;
             const float sandF = offroad::world::getSandFactor(sole[0], sole[2]);
-            const float snowDepthM = impl_->snow_system
-                ? impl_->snow_system->sampleAt(sole[0], sole[2]).effective_depth_m
-                : 0.0f;
+            const auto snowS = impl_->snow_system
+                ? impl_->snow_system->sampleAt(sole[0], sole[2])
+                : offroad::world::SnowSample{};
+            const float snowDepthM = snowS.effective_depth_m;
+            if (impl_->snow_system) {
+                // Probe ahead in the travel direction so forward hits fresh snow walls
+                // while reversing sees the lower already-cleared trench behind the walker.
+                const float legProbeDist = (travelSign > 0.0f) ? 0.75f : 0.45f;
+                const float px = sole[0] + probeDirX * legProbeDist;
+                const float pz = sole[2] + probeDirZ * legProbeDist;
+                const auto aheadS = impl_->snow_system->sampleAt(px, pz);
+                const float aheadDepthM = (!aheadS.on_open_water) ? aheadS.effective_depth_m : 0.0f;
+                if (aheadDepthM > 0.02f) {
+                    float legGroundY = (impl_->terrain_data.has_value() && impl_->terrain_data->isValid())
+                        ? impl_->terrain_data->sampleHeight(px, pz)
+                        : impl_->walker_controller.legs()[li].contact_point_world[1];
+                    if (aheadS.on_ice && impl_->water_config.enabled) {
+                        legGroundY = std::max(legGroundY, impl_->water_config.water_level_y);
+                    }
+                    avgLegSnowDepthM += std::max(0.0f, (legGroundY + aheadDepthM) - sole[1]);
+                    activeSnowWetness = std::max(activeSnowWetness, aheadS.wetness);
+                }
+            }
             float stiff = 1.0f - 0.38f * sandF;
             if (snowDepthM > 0.04f) {
                 stiff *= std::clamp(1.0f - snowDepthM * 0.9f, 0.55f, 1.0f);
@@ -1375,6 +1406,31 @@ bool PhysicsWorld::stepFixed(float dt) {
                                     sole[1] >= impl_->water_config.water_level_y - 0.10f;
             }
         }
+        avgLegSnowDepthM *= 0.25f;
+        if (impl_->snow_system && impl_->snow_system->depthMeters() > 0.02f) {
+            const auto visualRootSnow = impl_->walker_controller.applyBodyMotion(rootMat);
+            // Forward probes fresh bow snow (+2.10 m); reverse probes the cleared trench (-1.50 m).
+            const float hullProbeDist = (travelSign > 0.0f) ? 2.10f : 1.50f;
+            const float bx = visualRootSnow[12] + probeDirX * hullProbeDist;
+            const float by = visualRootSnow[13] + impl_->walker_controller.geometry().belly_clearance_m;
+            const float bz = visualRootSnow[14] + probeDirZ * hullProbeDist;
+            const auto bSnowS = impl_->snow_system->sampleAt(bx, bz);
+            if (!bSnowS.on_open_water && bSnowS.effective_depth_m > 0.02f) {
+                aheadSnowDepthM = bSnowS.effective_depth_m;
+                float bGroundY = (impl_->terrain_data.has_value() && impl_->terrain_data->isValid())
+                    ? impl_->terrain_data->sampleHeight(bx, bz)
+                    : visualRootSnow[13];
+                if (bSnowS.on_ice && impl_->water_config.enabled) {
+                    bGroundY = std::max(bGroundY, impl_->water_config.water_level_y);
+                }
+                bellySnowDepthM = std::max(0.0f, (bGroundY + bSnowS.effective_depth_m) - by);
+                activeSnowWetness = std::max(activeSnowWetness, bSnowS.wetness);
+            }
+        }
+        stepIn.snow_leg_depth_m = avgLegSnowDepthM;
+        stepIn.snow_belly_depth_m = bellySnowDepthM;
+        stepIn.snow_ahead_depth_m = aheadSnowDepthM;
+        stepIn.snow_wetness = activeSnowWetness;
         stepIn.ice_hold_factor = std::clamp(impl_->ice_entrapment, 0.0f, 1.0f);
         stepIn.belly_frozen_hold = impl_->walker_belly_frozen;
         stepIn.leg_frozen = impl_->walker_leg_frozen;
@@ -1410,9 +1466,9 @@ bool PhysicsWorld::stepFixed(float dt) {
         bodyInterface.AddForce(
             impl_->chassis_body_id,
             JPH::Vec3(
-                walkerOut.drive_force_world[0],
-                walkerOut.drive_force_world[1],
-                walkerOut.drive_force_world[2]
+                walkerOut.drive_force_world[0] + walkerOut.snow_drag_force_world[0],
+                walkerOut.drive_force_world[1] + walkerOut.snow_drag_force_world[1],
+                walkerOut.drive_force_world[2] + walkerOut.snow_drag_force_world[2]
             )
         );
         bodyInterface.AddTorque(
@@ -1558,6 +1614,8 @@ bool PhysicsWorld::stepFixed(float dt) {
         impl_->last_force_budget.tire_drive_force_n = anyAnchorLocked
             ? 0.0f
             : std::hypot(walkerOut.drive_force_world[0], walkerOut.drive_force_world[2]);
+        impl_->last_force_budget.plow_drag_n = walkerOut.snow_leg_plow_drag_n;
+        impl_->last_force_budget.belly_drag_n = walkerOut.snow_belly_drag_n;
 
         // Record walker foot events and emit discrete footprints (strictly walker-only path).
         const auto& wGeom = impl_->walker_controller.geometry();
@@ -1576,10 +1634,22 @@ bool PhysicsWorld::stepFixed(float dt) {
                     const auto iceS = impl_->ice_system->sampleAt(fx, fz);
                     onSolidIce = iceS.in_domain && iceS.supportsLoadKg(impl_->chassis_mass_kg);
                 }
-                const float snowDepthM = impl_->snow_system
-                    ? impl_->snow_system->sampleAt(fx, fz).effective_depth_m
-                    : 0.0f;
-                if (!onSolidIce || snowDepthM > 0.02f) {
+                const auto trackSnowS = impl_->snow_system
+                    ? impl_->snow_system->sampleAt(fx, fz)
+                    : offroad::world::SnowSample{};
+                const float snowDepthM = trackSnowS.effective_depth_m;
+                const float globalSnowDepthM = trackSnowS.global_depth_m;
+                const float fadeDepthM = std::max(globalSnowDepthM, snowDepthM);
+                // Smoothly fade high-res trackMask decals from full strength at <= 10 cm snow down
+                // to 0.0 by 22 cm snow (instead of a hard binary 15 cm snap). VulkanTrackMask uses
+                // VK_BLEND_OP_MAX so overlapping stamps stay capped at the attenuated strength.
+                const float fadeT = std::clamp((fadeDepthM - 0.10f) / (0.22f - 0.10f), 0.0f, 1.0f);
+                const float decalFade = 1.0f - fadeT * fadeT * (3.0f - 2.0f * fadeT);
+                const bool allowGroundDecal =
+                    !trackSnowS.on_open_water &&
+                    (decalFade > 0.01f) &&
+                    (!onSolidIce || snowDepthM > 0.02f);
+                if (allowGroundDecal) {
                     const float sandF = offroad::world::getSandFactor(fx, fz);
                     const float softness = std::clamp(0.82f + 0.18f * sandF + std::min(0.18f, snowDepthM * 1.2f), 0.82f, 1.0f);
                     const float loadNorm = std::clamp(0.80f + (ev.spring_force_n / 16000.0f), 0.80f, 1.15f);
@@ -1591,7 +1661,7 @@ bool PhysicsWorld::stepFixed(float dt) {
                     if (ev.is_slip_smear && !ev.is_touchdown) {
                         seg.start_pos = ev.prev_sole_world;
                         seg.end_pos = ev.foot_sole_world;
-                        seg.compaction_intensity = std::clamp(0.62f * softness * loadNorm, 0.45f, 0.85f);
+                        seg.compaction_intensity = std::clamp(0.62f * softness * loadNorm, 0.45f, 0.85f) * decalFade;
                     } else {
                         seg.start_pos = {
                             fx - ev.foot_forward_xz[0] * halfLen,
@@ -1603,19 +1673,138 @@ bool PhysicsWorld::stepFixed(float dt) {
                             fy,
                             fz + ev.foot_forward_xz[1] * halfLen
                         };
-                        seg.compaction_intensity = std::clamp((0.88f + impactBoost) * softness * loadNorm, 0.72f, 1.0f);
+                        seg.compaction_intensity = std::clamp((0.88f + impactBoost) * softness * loadNorm, 0.72f, 1.0f) * decalFade;
                     }
                     seg.start_lateral = {ev.foot_right_xz[0], 0.0f, ev.foot_right_xz[1]};
                     seg.end_lateral = seg.start_lateral;
                     seg.contact_normal = ev.ground_normal;
                     seg.width_m = wGeom.footprint_width_m;
                     seg.base_wheel_width_m = wGeom.footprint_width_m;
-                    seg.slip_intensity = ev.is_slip_smear ? 0.55f : 0.15f;
+                    seg.slip_intensity = (ev.is_slip_smear ? 0.55f : 0.15f) * decalFade;
                     seg.wheel_index = ev.leg_index;
                     seg.tread_profile_id = 0u;
                     impl_->tire_track_system->stampDirectSegment(seg, sandF);
                     if (ev.leg_index < 4) {
                         impl_->walker_last_compaction[ev.leg_index] = seg.compaction_intensity;
+                    }
+                }
+            }
+            if (impl_->snow_system && (ev.is_touchdown || ev.is_slip_smear)) {
+                const float fx = ev.foot_sole_world[0];
+                const float fz = ev.foot_sole_world[2];
+                const auto snowS = impl_->snow_system->sampleAt(fx, fz);
+                if (!snowS.on_open_water && snowS.effective_depth_m > 0.02f) {
+                    const float loadNorm = std::clamp(0.75f + (ev.spring_force_n / 16000.0f), 0.75f, 1.15f);
+                    const float impactBoost = ev.is_touchdown
+                        ? std::clamp(std::abs(ev.vertical_vel_mps) * 0.10f, 0.0f, 0.25f)
+                        : 0.0f;
+                    const bool isLeadingEventLeg = (travelSign >= 0.0f) ? (ev.leg_index < 2u) : (ev.leg_index >= 2u);
+                    const bool isTrailingEventLeg = !isLeadingEventLeg;
+                    if (ev.is_slip_smear && !ev.is_touchdown) {
+                        const float depthFrac = std::clamp(0.45f + snowS.effective_depth_m * 0.80f, 0.45f, 0.90f);
+                        impl_->snow_system->carveSnowFurrowSegment(
+                            ev.prev_sole_world[0],
+                            ev.prev_sole_world[2],
+                            fx,
+                            fz,
+                            wGeom.footprint_width_m,
+                            depthFrac,
+                            true,
+                            isTrailingEventLeg
+                        );
+                    } else {
+                        impl_->snow_system->stampSnowFootprint(
+                            fx,
+                            fz,
+                            ev.foot_forward_xz[0],
+                            ev.foot_forward_xz[1],
+                            wGeom.footprint_width_m,
+                            wGeom.footprint_length_m,
+                            loadNorm,
+                            impactBoost,
+                            true,
+                            isTrailingEventLeg
+                        );
+                    }
+                }
+            }
+        }
+
+        // Per-leg deep-snow furrows (SWING & drag below snow top) + crouched belly press (walker-only).
+        if (impl_->snow_system && impl_->snow_system->depthMeters() > 0.02f) {
+            const auto& wLegs = impl_->walker_controller.legs();
+            for (std::size_t li = 0; li < 4; ++li) {
+                const auto& curr = wLegs[li].foot_world_sole;
+                const auto& prev = wLegs[li].prev_foot_world_sole;
+                const float segDist = std::hypot(curr[0] - prev[0], curr[2] - prev[2]);
+                if (segDist < 0.005f) {
+                    continue;
+                }
+                const auto sn = impl_->snow_system->sampleAt(curr[0], curr[2]);
+                if (sn.on_open_water || sn.effective_depth_m <= 0.02f) {
+                    continue;
+                }
+                float groundY = (impl_->terrain_data.has_value() && impl_->terrain_data->isValid())
+                    ? impl_->terrain_data->sampleHeight(curr[0], curr[2])
+                    : wLegs[li].contact_point_world[1];
+                if (sn.on_ice && impl_->water_config.enabled) {
+                    groundY = std::max(groundY, impl_->water_config.water_level_y);
+                }
+                const float snowTopY = groundY + sn.effective_depth_m;
+                const float penetrationM = snowTopY - curr[1];
+                if (penetrationM > 0.01f) {
+                    // Direction-aware roles: forward -> FL/FR lead, RL/RR trail; reverse -> RL/RR lead, FL/FR trail.
+                    const bool isLeadingLeg = (travelSign >= 0.0f) ? (li < 2u) : (li >= 2u);
+                    const bool isTrailingLeg = !isLeadingLeg;
+                    const float depthFrac = std::clamp(
+                        penetrationM / std::max(0.05f, sn.effective_depth_m),
+                        0.30f,
+                        1.0f
+                    );
+                    const float furrowWidthM = isLeadingLeg
+                        ? (wGeom.footprint_width_m * 1.35f)
+                        : (wGeom.footprint_width_m * 1.08f);
+                    impl_->snow_system->carveSnowFurrowSegment(
+                        prev[0],
+                        prev[2],
+                        curr[0],
+                        curr[2],
+                        furrowWidthM,
+                        depthFrac,
+                        true,
+                        isTrailingLeg
+                    );
+                }
+            }
+            // Flatten central snow ridge whenever the live belly/hull intersects snow
+            // (both while standing/walking through deep snow and while crouching X).
+            {
+                const auto visualRoot = impl_->walker_controller.applyBodyMotion(rootMat);
+                const float bellyX = visualRoot[12];
+                const float bellyY = visualRoot[13] + wGeom.belly_clearance_m;
+                const float bellyZ = visualRoot[14];
+                const auto snBelly = impl_->snow_system->sampleAt(bellyX, bellyZ);
+                if (!snBelly.on_open_water && snBelly.effective_depth_m > 0.04f) {
+                    float bellyGroundY = (impl_->terrain_data.has_value() && impl_->terrain_data->isValid())
+                        ? impl_->terrain_data->sampleHeight(bellyX, bellyZ)
+                        : visualRoot[13];
+                    if (snBelly.on_ice && impl_->water_config.enabled) {
+                        bellyGroundY = std::max(bellyGroundY, impl_->water_config.water_level_y);
+                    }
+                    if (bellyY < bellyGroundY + snBelly.effective_depth_m) {
+                        const float fwdX = -visualRoot[8];
+                        const float fwdZ = -visualRoot[10];
+                        const float clearanceM = std::max(0.0f, bellyY - bellyGroundY);
+                        impl_->snow_system->flattenUnderbodySnow(
+                            bellyX,
+                            bellyZ,
+                            fwdX,
+                            fwdZ,
+                            0.97f,
+                            1.90f,
+                            clearanceM,
+                            true
+                        );
                     }
                 }
             }
@@ -1959,6 +2148,11 @@ bool PhysicsWorld::stepFixed(float dt) {
             dirtIn.horiz_speed_mps = std::hypot(linVel.GetX(), linVel.GetZ());
             dirtIn.air_temperature_c = impl_->walker_air_temp_c;
             dirtIn.rain_intensity = impl_->walker_rain_intensity;
+            dirtIn.snow_fall_rate = impl_->walker_snow_intensity;
+            dirtIn.chassis_snow_belly_depth_m = bellySnowDepthM;
+            dirtIn.chassis_global_snow_depth_m = impl_->snow_system
+                ? impl_->snow_system->depthMeters()
+                : 0.0f;
             if (impl_->water_config.enabled) {
                 // Measure submersion against the LIVE crouched/VMC visual torso pose,
                 // not the un-crouched Jolt physics root height.
@@ -1993,14 +2187,55 @@ bool PhysicsWorld::stepFixed(float dt) {
                 }
             }
             const auto& wLegs = impl_->walker_controller.legs();
+            dirtIn.travel_sign = travelSign;
+            dirtIn.crouch_in_snow = (impl_->walker_controller.crouchAmount() > 0.15f) &&
+                                    impl_->snow_system && (impl_->snow_system->depthMeters() > 0.04f);
             for (std::size_t li = 0; li < 4; ++li) {
                 const float fx = wLegs[li].foot_world_sole[0];
                 const float fy = wLegs[li].foot_world_sole[1];
                 const float fz = wLegs[li].foot_world_sole[2];
                 dirtIn.sand_factor[li] = offroad::world::getSandFactor(fx, fz);
-                dirtIn.snow_depth_m[li] = impl_->snow_system
-                    ? impl_->snow_system->sampleAt(fx, fz).effective_depth_m
-                    : 0.0f;
+                dirtIn.leg_is_leading[li] = (travelSign >= 0.0f) ? (li < 2u) : (li >= 2u);
+                if (impl_->snow_system) {
+                    const auto dirtSnowS = impl_->snow_system->sampleAt(fx, fz);
+                    const auto aheadSnowS = impl_->snow_system->sampleAt(
+                        fx + probeDirX * 0.55f,
+                        fz + probeDirZ * 0.55f
+                    );
+                    // Use max(effective, global) so stepping inside our own cleared snow
+                    // footprint/furrow never re-enables brown dirt accumulation on clean snow.
+                    dirtIn.snow_depth_m[li] = (!dirtSnowS.on_open_water)
+                        ? std::max(dirtSnowS.effective_depth_m, dirtSnowS.global_depth_m)
+                        : 0.0f;
+                    const float snowBankDepthM = (!dirtSnowS.on_open_water && dirtSnowS.global_depth_m > 0.04f)
+                        ? std::max(dirtSnowS.effective_depth_m, aheadSnowS.effective_depth_m)
+                        : 0.0f;
+                    if (snowBankDepthM > 0.04f) {
+                        float legGroundY = (impl_->terrain_data.has_value() && impl_->terrain_data->isValid())
+                            ? impl_->terrain_data->sampleHeight(fx, fz)
+                            : wLegs[li].contact_point_world[1];
+                        if (dirtSnowS.on_ice && impl_->water_config.enabled) {
+                            legGroundY = std::max(legGroundY, impl_->water_config.water_level_y);
+                        }
+                        const float snowTopY = legGroundY + snowBankDepthM;
+                        dirtIn.snow_leg_height_m[li] = QuadWalkerController::computeBentLegWaterlineHeightM(
+                            snowTopY,
+                            fy,
+                            wLegs[li].knee_world_y,
+                            wLegs[li].hip_world_y,
+                            dirtIn.horiz_speed_mps,
+                            impl_->walker_controller.geometry()
+                        );
+                        dirtIn.snow_upper_start_y_m[li] = QuadWalkerController::computeBentLegUpperSubmersionStartYM(
+                            snowTopY,
+                            wLegs[li].knee_world_y,
+                            wLegs[li].hip_world_y,
+                            impl_->walker_controller.geometry()
+                        );
+                    }
+                } else {
+                    dirtIn.snow_depth_m[li] = 0.0f;
+                }
                 const float rawSubM = impl_->walker_water_submersion_m[li];
                 const bool footInWaterBounds =
                     impl_->water_config.enabled &&
@@ -3456,12 +3691,13 @@ QuadWalkerDiagnostics PhysicsWorld::walkerDiagnostics() const noexcept {
     return diag;
 }
 
-void PhysicsWorld::setWalkerWeather(float airTempC, float rainIntensity) noexcept {
+void PhysicsWorld::setWalkerWeather(float airTempC, float rainIntensity, float snowFallRate) noexcept {
     if (!impl_ || !impl_->is_walker) {
         return;
     }
     impl_->walker_air_temp_c = airTempC;
     impl_->walker_rain_intensity = std::clamp(rainIntensity, 0.0f, 1.0f);
+    impl_->walker_snow_intensity = std::clamp(snowFallRate, 0.0f, 1.0f);
 }
 
 void PhysicsWorld::setWalkerCrouch(bool crouched) noexcept {

@@ -957,6 +957,282 @@ void SnowAccumulationSystem::carveWheelRutSegment(
     }
 }
 
+void SnowAccumulationSystem::stampSnowFootprint(
+    float worldX,
+    float worldZ,
+    float fwdX,
+    float fwdZ,
+    float widthM,
+    float lengthM,
+    float compactionIntensity,
+    float impactBoost,
+    bool addRimBerm,
+    bool isTrailingPass
+) noexcept {
+    if (depth_m_ <= 0.02f ||
+        !std::isfinite(worldX) || !std::isfinite(worldZ) ||
+        !std::isfinite(fwdX) || !std::isfinite(fwdZ) ||
+        !std::isfinite(widthM) || !std::isfinite(lengthM) ||
+        !std::isfinite(compactionIntensity) || !std::isfinite(impactBoost) ||
+        widthM <= 0.0f || lengthM <= 0.0f) {
+        return;
+    }
+
+    bool dummyIce = false;
+    if (isOpenWaterCell(worldX, worldZ, ice_system_, dummyIce)) {
+        return;
+    }
+
+    float dirLen = std::hypot(fwdX, fwdZ);
+    const float fX = (dirLen > 1.0e-5f) ? (fwdX / dirLen) : 0.0f;
+    const float fZ = (dirLen > 1.0e-5f) ? (fwdZ / dirLen) : -1.0f;
+    const float rX = -fZ;
+    const float rZ = fX;
+
+    const int res = static_cast<int>(config_.resolution);
+    const float cellSize = config_.world_size_x / static_cast<float>(res);
+    const float halfW = 0.5f * widthM + 0.06f;
+    const float halfL = 0.5f * lengthM + 0.06f;
+    const float outerScale = addRimBerm ? 1.75f : 1.15f;
+    const float extX = (halfW * std::abs(rX) + halfL * std::abs(fX)) * outerScale + cellSize;
+    const float extZ = (halfW * std::abs(rZ) + halfL * std::abs(fZ)) * outerScale + cellSize;
+    const int minX = std::max(0, static_cast<int>(std::floor((worldX - extX - config_.world_min_x) / cellSize)));
+    const int maxX = std::min(res - 1, static_cast<int>(std::ceil((worldX + extX - config_.world_min_x) / cellSize)));
+    const int minZ = std::max(0, static_cast<int>(std::floor((worldZ - extZ - config_.world_min_z) / cellSize)));
+    const int maxZ = std::min(res - 1, static_cast<int>(std::ceil((worldZ + extZ - config_.world_min_z) / cellSize)));
+    if (minX > maxX || minZ > maxZ) {
+        return;
+    }
+
+    const float compNorm = std::clamp(compactionIntensity, 0.25f, 1.15f);
+    // Leading pass carves partial depth (<= 0.60) so trailing/repeat passes visibly deepen
+    // and compact the same snow track up toward the safe 0.90 ceiling (zero brown bleed).
+    const float leadMaxClear = std::clamp(0.50f + 0.08f * compNorm + 0.03f * impactBoost - 0.05f * wetness_, 0.42f, 0.60f);
+    const float leadMaxCompact = std::clamp(0.54f + 0.12f * (0.35f + 0.65f * wetness_), 0.46f, 0.68f);
+    const float leadMaxRimBerm = std::min(config_.max_berm_m, std::min(0.065f, depth_m_ * 0.14f));
+    const float trailMaxClear = std::clamp(0.78f + 0.10f * compNorm + 0.05f * impactBoost - 0.06f * wetness_, 0.68f, 0.90f);
+    const float trailMaxCompact = std::clamp(0.80f + 0.16f * (0.35f + 0.65f * wetness_), 0.72f, 0.96f);
+    const float trailMaxRimBerm = std::min(config_.max_berm_m, std::min(0.10f, depth_m_ * 0.20f));
+
+    for (int gz = minZ; gz <= maxZ; ++gz) {
+        const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+        const float dz = cellZ - worldZ;
+        for (int gx = minX; gx <= maxX; ++gx) {
+            const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+            const float dx = cellX - worldX;
+            const float u = dx * rX + dz * rZ;
+            const float v = dx * fX + dz * fZ;
+            const float uNorm = std::abs(u) / halfW;
+            const float vNorm = std::abs(v) / halfL;
+            const float boxDist = std::max(uNorm, vNorm);
+            if (boxDist > outerScale) {
+                continue;
+            }
+            bool cellIce = false;
+            if (isOpenWaterCell(cellX, cellZ, ice_system_, cellIce)) {
+                continue;
+            }
+            const std::size_t idx =
+                static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                static_cast<std::size_t>(gx);
+            bool cellChanged = false;
+            if (boxDist <= 1.0f) {
+                const bool alreadyDisturbed = (cleared_[idx] > 0.06f);
+                const bool useTrailCap = isTrailingPass && alreadyDisturbed;
+                const float cellMaxClear = useTrailCap ? trailMaxClear : leadMaxClear;
+                const float cellMaxCompact = useTrailCap ? trailMaxCompact : leadMaxCompact;
+                const float falloff = 1.0f - smoothstepf(0.55f, 1.0f, boxDist);
+                const float targetClear = cellMaxClear * falloff;
+                const float targetCompact = cellMaxCompact * std::clamp(0.35f + 0.65f * falloff, 0.0f, 1.0f);
+                const float nextBerm = berm_[idx] * (1.0f - falloff * 0.95f);
+                if (targetClear > cleared_[idx] + 0.002f) {
+                    cleared_[idx] = targetClear;
+                    cellChanged = true;
+                }
+                if (targetCompact > compaction_[idx] + 0.002f) {
+                    compaction_[idx] = targetCompact;
+                    cellChanged = true;
+                }
+                if (berm_[idx] > nextBerm + 0.002f) {
+                    berm_[idx] = nextBerm;
+                    cellChanged = true;
+                }
+            } else if (addRimBerm && depth_m_ > 0.04f) {
+                const float maxRimBerm = isTrailingPass ? trailMaxRimBerm : leadMaxRimBerm;
+                const float rim = 1.0f - smoothstepf(1.0f, 1.75f, boxDist);
+                const float bermTarget = maxRimBerm * rim * std::clamp(compNorm, 0.40f, 1.0f);
+                const float targetCompact = (isTrailingPass ? 0.34f : 0.24f) * rim;
+                if (bermTarget > berm_[idx] + 0.002f) {
+                    berm_[idx] = bermTarget;
+                    cellChanged = true;
+                }
+                if (targetCompact > compaction_[idx] + 0.002f) {
+                    compaction_[idx] = targetCompact;
+                    cellChanged = true;
+                }
+            }
+            if (cellChanged) {
+                updateCellBytes(idx);
+                markActiveCell(gx, gz);
+                markDirtyCell(gx, gz);
+            }
+        }
+    }
+}
+
+void SnowAccumulationSystem::carveSnowFurrowSegment(
+    float startX,
+    float startZ,
+    float endX,
+    float endZ,
+    float widthM,
+    float depthFraction,
+    bool addSideBerms,
+    bool isTrailingPass
+) noexcept {
+    if (depth_m_ <= 0.02f ||
+        !std::isfinite(startX) || !std::isfinite(startZ) ||
+        !std::isfinite(endX) || !std::isfinite(endZ) ||
+        !std::isfinite(widthM) || !std::isfinite(depthFraction) ||
+        widthM <= 0.0f || depthFraction <= 0.01f) {
+        return;
+    }
+
+    const float segDx = endX - startX;
+    const float segDz = endZ - startZ;
+    const float segDist = std::hypot(segDx, segDz);
+    if (segDist < 0.005f) {
+        return;
+    }
+
+    const float dirX = segDx / segDist;
+    const float dirZ = segDz / segDist;
+    const float rX = -dirZ;
+    const float rZ = dirX;
+
+    const int res = static_cast<int>(config_.resolution);
+    const float cellSize = config_.world_size_x / static_cast<float>(res);
+    const float rutRadius = std::clamp(widthM * 1.15f, 0.36f, 0.56f);
+    const float bermRadius = addSideBerms ? (rutRadius * 1.65f) : (rutRadius * 1.25f);
+    const float maxStep = std::max(0.08f, 0.45f * cellSize);
+    const int steps = std::min(32, std::max(1, static_cast<int>(std::ceil(segDist / maxStep))));
+    const float invSteps = 1.0f / static_cast<float>(steps);
+
+    const float dFrac = std::clamp(depthFraction, 0.0f, 1.0f);
+    // Two-pass deepening: leading pass breaks fresh snow to <= 0.58; trailing pass over an
+    // already-disturbed furrow deepens & compacts up toward the safe 0.88 ceiling (zero brown bleed).
+    const float leadMaxClear = std::clamp((0.36f + 0.22f * dFrac) - 0.04f * wetness_, 0.30f, 0.58f);
+    const float leadMaxCompact = std::clamp(0.46f + 0.16f * dFrac, 0.38f, 0.64f);
+    const float leadSideBerm = std::min(config_.max_berm_m, std::min(0.08f, depth_m_ * 0.15f)) * dFrac;
+    const float trailMaxClear = std::clamp((0.56f + 0.32f * dFrac) - 0.05f * wetness_, 0.48f, 0.88f);
+    const float trailMaxCompact = std::clamp(0.72f + 0.22f * dFrac, 0.62f, 0.94f);
+    const float trailSideBerm = std::min(config_.max_berm_m, std::min(0.13f, depth_m_ * 0.24f)) * dFrac;
+    const int radCells = static_cast<int>(std::ceil(bermRadius / cellSize)) + 1;
+
+    // Snapshot cells that were already disturbed BEFORE this segment call so overlapping
+    // substeps inside the same call never self-upgrade fresh snow to trailing-pass depth.
+    const int bboxMinX = std::max(0, static_cast<int>(std::floor((std::min(startX, endX) - config_.world_min_x) / cellSize)) - radCells);
+    const int bboxMaxX = std::min(res - 1, static_cast<int>(std::ceil((std::max(startX, endX) - config_.world_min_x) / cellSize)) + radCells);
+    const int bboxMinZ = std::max(0, static_cast<int>(std::floor((std::min(startZ, endZ) - config_.world_min_z) / cellSize)) - radCells);
+    const int bboxMaxZ = std::min(res - 1, static_cast<int>(std::ceil((std::max(startZ, endZ) - config_.world_min_z) / cellSize)) + radCells);
+    if (bboxMinX > bboxMaxX || bboxMinZ > bboxMaxZ) {
+        return;
+    }
+    const int bboxW = bboxMaxX - bboxMinX + 1;
+    const int bboxH = bboxMaxZ - bboxMinZ + 1;
+    static thread_local std::vector<std::uint8_t> wasDisturbedScratch;
+    if (isTrailingPass) {
+        wasDisturbedScratch.assign(static_cast<std::size_t>(bboxW) * static_cast<std::size_t>(bboxH), 0u);
+        for (int gz = bboxMinZ; gz <= bboxMaxZ; ++gz) {
+            const std::size_t rowOff = static_cast<std::size_t>(gz) * static_cast<std::size_t>(res);
+            const std::size_t sRowOff = static_cast<std::size_t>(gz - bboxMinZ) * static_cast<std::size_t>(bboxW);
+            for (int gx = bboxMinX; gx <= bboxMaxX; ++gx) {
+                if (cleared_[rowOff + static_cast<std::size_t>(gx)] > 0.06f) {
+                    wasDisturbedScratch[sRowOff + static_cast<std::size_t>(gx - bboxMinX)] = 1u;
+                }
+            }
+        }
+    }
+
+    for (int s = 1; s <= steps; ++s) {
+        const float t = static_cast<float>(s) * invSteps;
+        const float px = startX + segDx * t;
+        const float pz = startZ + segDz * t;
+        bool dummyIce = false;
+        if (isOpenWaterCell(px, pz, ice_system_, dummyIce)) {
+            continue;
+        }
+        const float cx = (px - config_.world_min_x) / cellSize;
+        const float cz = (pz - config_.world_min_z) / cellSize;
+        const int minX = std::max(bboxMinX, static_cast<int>(std::floor(cx)) - radCells);
+        const int maxX = std::min(bboxMaxX, static_cast<int>(std::ceil(cx)) + radCells);
+        const int minZ = std::max(bboxMinZ, static_cast<int>(std::floor(cz)) - radCells);
+        const int maxZ = std::min(bboxMaxZ, static_cast<int>(std::ceil(cz)) + radCells);
+        if (minX > maxX || minZ > maxZ) {
+            continue;
+        }
+        for (int gz = minZ; gz <= maxZ; ++gz) {
+            const float cellZ = config_.world_min_z + (static_cast<float>(gz) + 0.5f) * cellSize;
+            const float dz = cellZ - pz;
+            for (int gx = minX; gx <= maxX; ++gx) {
+                const float cellX = config_.world_min_x + (static_cast<float>(gx) + 0.5f) * cellSize;
+                const float dx = cellX - px;
+                const float dist = std::hypot(dx, dz);
+                if (dist > bermRadius) {
+                    continue;
+                }
+                const std::size_t idx =
+                    static_cast<std::size_t>(gz) * static_cast<std::size_t>(res) +
+                    static_cast<std::size_t>(gx);
+                bool cellChanged = false;
+                if (dist <= rutRadius) {
+                    const bool alreadyDisturbed = isTrailingPass &&
+                        (wasDisturbedScratch[static_cast<std::size_t>(gz - bboxMinZ) * static_cast<std::size_t>(bboxW) +
+                                             static_cast<std::size_t>(gx - bboxMinX)] != 0u);
+                    const bool useTrailCap = isTrailingPass && alreadyDisturbed;
+                    const float cellMaxClear = useTrailCap ? trailMaxClear : leadMaxClear;
+                    const float cellMaxCompact = useTrailCap ? trailMaxCompact : leadMaxCompact;
+                    const float falloff = 1.0f - smoothstepf(rutRadius * 0.50f, rutRadius, dist);
+                    const float targetClear = cellMaxClear * falloff;
+                    const float targetCompact = cellMaxCompact * std::clamp(0.35f + 0.65f * falloff, 0.0f, 1.0f);
+                    const float nextBerm = berm_[idx] * (1.0f - falloff * 0.94f);
+                    if (targetClear > cleared_[idx] + 0.002f) {
+                        cleared_[idx] = targetClear;
+                        cellChanged = true;
+                    }
+                    if (targetCompact > compaction_[idx] + 0.002f) {
+                        compaction_[idx] = targetCompact;
+                        cellChanged = true;
+                    }
+                    if (berm_[idx] > nextBerm + 0.002f) {
+                        berm_[idx] = nextBerm;
+                        cellChanged = true;
+                    }
+                } else if (addSideBerms && depth_m_ > 0.05f && dist > 1.0e-4f) {
+                    const float maxSideBerm = isTrailingPass ? trailSideBerm : leadSideBerm;
+                    const float rim = 1.0f - smoothstepf(rutRadius, bermRadius, dist);
+                    const float latWeight = std::abs((dx * rX + dz * rZ) / dist);
+                    const float bermTarget = maxSideBerm * rim * std::max(0.20f, latWeight);
+                    const float targetCompact = (isTrailingPass ? 0.34f : 0.22f) * rim;
+                    if (bermTarget > berm_[idx] + 0.002f) {
+                        berm_[idx] = bermTarget;
+                        cellChanged = true;
+                    }
+                    if (targetCompact > compaction_[idx] + 0.002f) {
+                        compaction_[idx] = targetCompact;
+                        cellChanged = true;
+                    }
+                }
+                if (cellChanged) {
+                    updateCellBytes(idx);
+                    markActiveCell(gx, gz);
+                    markDirtyCell(gx, gz);
+                }
+            }
+        }
+    }
+}
+
 BumperPlowResult SnowAccumulationSystem::pushSnowBumper(
     float bumperWorldX,
     float bumperWorldZ,

@@ -615,14 +615,36 @@ QuadWalkerStepOutput QuadWalkerController::step(
     const float freezeHoldScale = anyFrozen
         ? 0.0f
         : (1.0f - std::clamp(input.ice_hold_factor, 0.0f, 1.0f) * 0.90f);
+    // Physically grounded snow wading limit anchored to belly_clearance_m (~1.20 m).
+    // 0.0-0.60 m: smooth walking with modest drag.
+    // 0.60-1.15 m: progressively heavy slog.
+    // >1.20 m fresh uncleared snow ahead: smooth bog-down to 0.0 m/s (reversing into cleared trench works).
+    const float snowLegDepth = std::clamp(input.snow_leg_depth_m, 0.0f, 2.5f);
+    const float snowBellyDepth = std::clamp(input.snow_belly_depth_m, 0.0f, 1.5f);
+    const float snowAheadDepth = std::clamp(input.snow_ahead_depth_m, 0.0f, 2.5f);
+    const float snowWetMult = 1.0f + 0.35f * std::clamp(input.snow_wetness, 0.0f, 1.0f);
+    const float bellyLimitM = geom_.belly_clearance_m; // 1.20 m
+    const float lowRangeMargin = input.low_range ? 0.04f : 0.0f;
+    const float bogStartM = bellyLimitM - 0.05f + lowRangeMargin;
+    const float bogFullM = bellyLimitM + 0.12f + lowRangeMargin;
+    const float bogT = std::clamp((snowAheadDepth - bogStartM) / std::max(0.05f, bogFullM - bogStartM), 0.0f, 1.0f);
+    const float snowBogFactor = bogT * bogT * (3.0f - 2.0f * bogT);
+
+    const float legFrac = std::clamp(snowLegDepth / bellyLimitM, 0.0f, 1.0f);
+    const float baseSnowSpeed = (snowLegDepth > 0.02f || snowBellyDepth > 0.01f)
+        ? std::clamp(1.0f - 0.78f * std::pow(legFrac, 1.15f), 0.22f, 1.0f)
+        : 1.0f;
+    const float snowSpeedScale = baseSnowSpeed * (1.0f - snowBogFactor);
+
     const float effectiveDrive = (input.hand_brake_input > 0.1f || crouchLocked) ? 0.0f : input.drive_input;
     const float effectiveSteer = (input.hand_brake_input > 0.1f || crouchLocked) ? 0.0f : input.steer_input;
-    const float maxFwdSpeed = 4.0f * lowRangeScale * freezeHoldScale;
-    const float maxRevSpeed = 2.6f * lowRangeScale * freezeHoldScale;
+    const float maxFwdSpeed = 4.0f * lowRangeScale * freezeHoldScale * snowSpeedScale;
+    const float maxRevSpeed = 2.6f * lowRangeScale * freezeHoldScale * snowSpeedScale;
     const float targetFwdSpeed = (effectiveDrive >= 0.0f)
         ? effectiveDrive * maxFwdSpeed
         : effectiveDrive * maxRevSpeed;
-    const float targetYawRate = -effectiveSteer * 1.15f * lowRangeScale * freezeHoldScale; // +steer = right turn = -Y yaw
+    const float snowYawScale = std::clamp(0.35f + 0.65f * snowSpeedScale, 0.35f, 1.0f);
+    const float targetYawRate = -effectiveSteer * 1.15f * lowRangeScale * freezeHoldScale * snowYawScale; // +steer = right turn = -Y yaw
 
     int iceFootCount = 0;
     for (std::size_t li = 0; li < 4; ++li) {
@@ -639,13 +661,16 @@ QuadWalkerStepOutput QuadWalkerController::step(
         anyLegFrozen && !bellyFrozen && !crouchLocked && (freeLegCount > 0) && hasMoveCmd;
     const float effortMag = std::clamp(std::max(std::abs(effectiveDrive), std::abs(effectiveSteer)), 0.0f, 1.0f);
 
-    // Strain vector fed into 6-DOF VMC torso dynamics when free legs tug against frozen anchor(s).
+    // Strain vector fed into 6-DOF VMC torso dynamics when free legs tug against frozen anchor(s)
+    // or when deep snow pushes against legs and belly.
     Vec3 vmcStrainForceWorld{0.0f, 0.0f, 0.0f};
     float vmcStrainYawTorque = 0.0f;
+    float snowLegPlowN = 0.0f;
+    float snowBellyDragN = 0.0f;
 
     if (!anyFrozen) {
         if (groundedFrac > 0.0f) {
-            const float driveGain = ((std::abs(effectiveDrive) < 0.05f || crouchLocked) ? 5.5f : 3.6f) * iceDriveScale;
+            const float driveGain = ((std::abs(effectiveDrive) < 0.05f || crouchLocked || snowBogFactor > 0.90f) ? 6.5f : 3.6f) * iceDriveScale;
             const float fwdErr = targetFwdSpeed - vFwd;
             const float latErr = -vRight;
             const float maxDriveForce = input.mass_kg * 9.5f * groundedFrac * iceDriveScale;
@@ -658,6 +683,45 @@ QuadWalkerStepOutput QuadWalkerController::step(
             const float maxYawTorque = input.mass_kg * 12.0f * groundedFrac * iceDriveScale;
             const float tYaw = std::clamp(yawErr * input.mass_kg * 6.5f * iceDriveScale * groundedFrac, -maxYawTorque, maxYawTorque);
             out.yaw_torque_world = {0.0f, tYaw, 0.0f};
+        }
+        // Leg & belly snow plowing resistance opposing horizontal velocity.
+        if ((snowLegDepth > 0.02f || snowBellyDepth > 0.01f) && horizSpeed > 0.01f) {
+            const float legAreaM2 = 4.0f * geom_.footprint_width_m * snowLegDepth;
+            const float bellyAreaM2 = 1.94f * snowBellyDepth;
+            snowLegPlowN = snowWetMult * legAreaM2 * (950.0f * horizSpeed + 680.0f * horizSpeed * horizSpeed);
+            snowBellyDragN = snowWetMult * bellyAreaM2 * (2400.0f * horizSpeed + 1850.0f * horizSpeed * horizSpeed);
+            const float totalCapN = input.mass_kg * 8.0f;
+            const float totalRawN = snowLegPlowN + snowBellyDragN;
+            if (totalRawN > totalCapN && totalRawN > 1.0e-4f) {
+                const float scale = totalCapN / totalRawN;
+                snowLegPlowN *= scale;
+                snowBellyDragN *= scale;
+            }
+            const float dirX = input.linear_velocity_world[0] / horizSpeed;
+            const float dirZ = input.linear_velocity_world[2] / horizSpeed;
+            const float totalDragN = snowLegPlowN + snowBellyDragN;
+            out.snow_leg_plow_drag_n = snowLegPlowN;
+            out.snow_belly_drag_n = snowBellyDragN;
+            out.snow_drag_force_world = {-dirX * totalDragN, 0.0f, -dirZ * totalDragN};
+            const float strainMag = snowLegPlowN * 0.45f + snowBellyDragN * 0.65f;
+            vmcStrainForceWorld = {-dirX * strainMag, 0.0f, -dirZ * strainMag};
+        }
+        // Static wall resistance reported in F3 & VMC strain when pressing into >1.20 m snow.
+        if (snowBogFactor > 0.01f && std::abs(effectiveDrive) > 0.05f) {
+            const float depthMult = std::clamp(snowAheadDepth / bellyLimitM, 1.0f, 1.6f);
+            const float wallTotalN = std::min(
+                input.mass_kg * 7.5f,
+                snowWetMult * snowBogFactor * std::abs(effectiveDrive) * 14500.0f * depthMult
+            );
+            const float wallLegN = wallTotalN * 0.40f;
+            const float wallBellyN = wallTotalN * 0.60f;
+            snowLegPlowN = std::max(snowLegPlowN, wallLegN);
+            snowBellyDragN = std::max(snowBellyDragN, wallBellyN);
+            out.snow_leg_plow_drag_n = snowLegPlowN;
+            out.snow_belly_drag_n = snowBellyDragN;
+            const float pushSign = (effectiveDrive >= 0.0f) ? 1.0f : -1.0f;
+            const float strainWall = wallTotalN * 0.55f;
+            vmcStrainForceWorld = add3(vmcStrainForceWorld, scale3(flatFwd, -pushSign * strainWall));
         }
     } else {
         // Frozen anchor mode: emit ZERO explicit spring-damper force/torque to avoid
@@ -898,7 +962,8 @@ QuadWalkerStepOutput QuadWalkerController::step(
     const Vec3 inertialForceLocal = scale3(chassisAccelLocal, -totalMass);
     // Low-pass filter struggle pull force & yaw torque so VMC torso leans smoothly without vibrating.
     const float strainFilter = 1.0f - std::exp(-dt / 0.11f);
-    const Vec3 targetStrainForce = strugglingAgainstIce ? vmcStrainForceWorld : Vec3{0.0f, 0.0f, 0.0f};
+    const bool hasSnowDragStrain = (snowLegPlowN + snowBellyDragN) > 50.0f;
+    const Vec3 targetStrainForce = (strugglingAgainstIce || hasSnowDragStrain) ? vmcStrainForceWorld : Vec3{0.0f, 0.0f, 0.0f};
     const float targetStrainYaw = strugglingAgainstIce ? vmcStrainYawTorque : 0.0f;
     smooth_strain_force_world_ = add3(
         smooth_strain_force_world_,
@@ -1395,6 +1460,10 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
             const float rainWash = 0.08f * input.rain_intensity * dt;
             dirt_state_.leg_unwashed_dirt[li] = std::max(0.0f, dirt_state_.leg_unwashed_dirt[li] - rainWash);
             dirt_state_.leg_unwashed_sand[li] = std::max(0.0f, dirt_state_.leg_unwashed_sand[li] - rainWash);
+        } else if (snowM > 0.10f && speedScale > 0.0f) {
+            const float snowBrush = 0.012f * std::clamp(snowM, 0.0f, 1.0f) * speedScale * dt;
+            dirt_state_.leg_unwashed_dirt[li] = std::max(0.0f, dirt_state_.leg_unwashed_dirt[li] - snowBrush);
+            dirt_state_.leg_unwashed_sand[li] = std::max(0.0f, dirt_state_.leg_unwashed_sand[li] - snowBrush);
         }
 
         for (std::size_t si = 0; si < 4; ++si) {
@@ -1422,6 +1491,8 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
                 wash = segWashRate * ramp * dt;
             } else if (input.rain_intensity > 0.01f) {
                 wash = 0.08f * input.rain_intensity * dt;
+            } else if (snowM > 0.10f && speedScale > 0.0f) {
+                wash = 0.012f * std::clamp(snowM, 0.0f, 1.0f) * speedScale * dt;
             }
             const bool segSubmerged = (si <= 1)
                 ? (upperSubActive || subM > segSubThreshold)
@@ -1445,6 +1516,75 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
         }
 
         const auto& footSeg = dirt_state_.legs[li][3];
+        // Dynamic packed snow clinging to legs & hips during snow wading and crouch (X).
+        {
+            const float rawSnowH = std::clamp(input.snow_leg_height_m[li], 0.0f, kMaxLegY);
+            const float rawSnowUpper = (input.snow_upper_start_y_m[li] > 0.0f &&
+                                        input.snow_upper_start_y_m[li] < kMaxLegY - 0.01f)
+                ? std::clamp(input.snow_upper_start_y_m[li], kneeLocalY, hipLocalY)
+                : kMaxLegY;
+            const bool snowSubActive = (rawSnowH > 0.04f);
+            const bool snowUpperActive = (rawSnowUpper < kMaxLegY - 0.01f);
+            const bool inWaterNow = (subM > 0.01f);
+
+            if (!inWaterNow && !input.on_solid_ice[li] && (snowSubActive || snowUpperActive)) {
+                dirt_state_.leg_snow_height_m[li] = std::max(dirt_state_.leg_snow_height_m[li], rawSnowH);
+                dirt_state_.leg_upper_snow_start_y_m[li] = std::min(
+                    dirt_state_.leg_upper_snow_start_y_m[li],
+                    rawSnowUpper
+                );
+                if (input.horiz_speed_mps > 0.08f) {
+                    // Smoothly blend plowing-edge bias instead of snapping binary +1 <-> -1 on stop/reverse.
+                    const float targetSign = (input.travel_sign < 0.0f) ? -1.0f : 1.0f;
+                    const float blend = std::clamp(dt * 1.4f, 0.0f, 1.0f);
+                    dirt_state_.leg_snow_travel_sign[li] += (targetSign - dirt_state_.leg_snow_travel_sign[li]) * blend;
+                }
+                const float depthRamp = std::clamp(
+                    std::max(rawSnowH / 0.85f, snowUpperActive ? 0.65f : 0.0f),
+                    0.25f,
+                    1.0f
+                );
+                const float leadMult = input.leg_is_leading[li] ? 1.35f : 1.00f;
+                float packAdd = 0.0f;
+                if (input.horiz_speed_mps > 0.05f) {
+                    packAdd = 0.48f * depthRamp * leadMult *
+                              std::clamp(input.horiz_speed_mps / 1.0f, 0.40f, 1.6f) * dt;
+                }
+                if (input.crouch_in_snow) {
+                    packAdd = std::max(packAdd, 0.34f * depthRamp * dt);
+                }
+                dirt_state_.leg_snow_pack[li] = std::clamp(
+                    dirt_state_.leg_snow_pack[li] + packAdd,
+                    0.0f,
+                    1.0f
+                );
+            }
+
+            if (dirt_state_.leg_snow_pack[li] > 0.0f) {
+                float totalLoss = 0.0f;
+                if (inWaterNow) {
+                    totalLoss += 1.65f * std::clamp(subM / 0.25f, 0.50f, 1.50f) * dt;
+                }
+                if (airTempC > 0.0f) {
+                    totalLoss += (0.045f + 0.025f * airTempC) * dt;
+                }
+                if (rainWet > 0.01f) {
+                    totalLoss += 0.28f * rainWet * dt;
+                }
+                if (snowM <= 0.02f && !snowSubActive && !snowUpperActive && input.horiz_speed_mps > 0.15f) {
+                    totalLoss += 0.14f * std::clamp(input.horiz_speed_mps / 2.0f, 0.35f, 1.50f) * dt;
+                }
+                if (totalLoss > 0.0f) {
+                    dirt_state_.leg_snow_pack[li] = std::max(0.0f, dirt_state_.leg_snow_pack[li] - totalLoss);
+                    if (dirt_state_.leg_snow_pack[li] <= 0.005f) {
+                        dirt_state_.leg_snow_pack[li] = 0.0f;
+                        dirt_state_.leg_snow_height_m[li] = 0.0f;
+                        dirt_state_.leg_upper_snow_start_y_m[li] = kMaxLegY;
+                    }
+                }
+            }
+        }
+
         // Once completely dry and freshly re-soiled to match the unwashed upper zone,
         // collapse leg_washed_height_m and leg_upper_washed_start_y_m seamlessly with zero visual jump.
         if (subM <= 0.01f &&
@@ -1525,6 +1665,101 @@ void QuadWalkerController::updateDirt(const QuadWalkerDirtInput& input) noexcept
         dirt_state_.chassis_rain_wetness = std::clamp(dirt_state_.chassis_rain_wetness + 0.20f * rainWet * dt, 0.0f, 1.0f);
     } else {
         dirt_state_.chassis_rain_wetness = std::max(0.0f, dirt_state_.chassis_rain_wetness - dryStep);
+    }
+
+    // Dynamic chassis snow splashes, lower-hull plowing buildup & falling-snow dusting.
+    {
+        float avgLegSnow = 0.0f;
+        for (std::size_t li = 0; li < 4; ++li) {
+            avgLegSnow += std::max(0.0f, input.snow_depth_m[li]);
+        }
+        avgLegSnow *= 0.25f;
+        const float bellySnowM = std::max(0.0f, input.chassis_snow_belly_depth_m);
+        const float globalChSnowM = std::max(0.0f, input.chassis_global_snow_depth_m);
+        const bool hullInWater = (bellySubM > 0.02f);
+
+        if (input.horiz_speed_mps > 0.08f) {
+            const float targetSign = (input.travel_sign < 0.0f) ? -1.0f : 1.0f;
+            const float blend = std::clamp(dt * 1.4f, 0.0f, 1.0f);
+            dirt_state_.chassis_snow_travel_sign += (targetSign - dirt_state_.chassis_snow_travel_sign) * blend;
+        }
+
+        // Layer A: Lower-hull/bumper/skirt splashes & plow buildup.
+        if (!hullInWater) {
+            float splashAdd = 0.0f;
+            if (avgLegSnow > 0.06f && input.horiz_speed_mps > 0.05f) {
+                splashAdd += 0.16f * std::clamp(avgLegSnow / 0.85f, 0.20f, 1.0f) *
+                             std::clamp(input.horiz_speed_mps / 1.0f, 0.35f, 1.6f) * dt;
+            }
+            if (bellySnowM > 0.02f && input.horiz_speed_mps > 0.05f) {
+                splashAdd += 0.28f * std::clamp(bellySnowM / 0.50f, 0.30f, 1.2f) * dt;
+            }
+            if (input.crouch_in_snow) {
+                const float cRamp = std::clamp(std::max(avgLegSnow / 0.70f, bellySnowM / 0.40f), 0.35f, 1.0f);
+                splashAdd = std::max(splashAdd, 0.26f * cRamp * dt);
+            }
+            if (splashAdd > 0.0f) {
+                dirt_state_.chassis_snow_splash = std::clamp(
+                    dirt_state_.chassis_snow_splash + splashAdd,
+                    0.0f,
+                    1.0f
+                );
+                const float targetH = std::clamp(
+                    1.28f + 0.42f * std::clamp(avgLegSnow / 0.90f, 0.0f, 1.0f) +
+                    0.36f * std::clamp(bellySnowM / 0.60f, 0.0f, 1.0f) +
+                    (input.crouch_in_snow ? 0.28f : 0.0f),
+                    1.28f,
+                    2.22f
+                );
+                dirt_state_.chassis_snow_height_m = std::max(dirt_state_.chassis_snow_height_m, targetH);
+            }
+        }
+        if (dirt_state_.chassis_snow_splash > 0.0f) {
+            float splashLoss = 0.0f;
+            if (hullInWater) {
+                splashLoss += 1.45f * std::clamp(bellySubM / 0.25f, 0.50f, 1.50f) * dt;
+            }
+            if (airTempC > 0.0f) {
+                splashLoss += (0.040f + 0.022f * airTempC) * dt;
+            }
+            if (rainWet > 0.01f) {
+                splashLoss += 0.24f * rainWet * dt;
+            }
+            if (globalChSnowM <= 0.02f && avgLegSnow <= 0.02f && bellySnowM <= 0.01f && input.horiz_speed_mps > 0.15f) {
+                splashLoss += 0.065f * std::clamp(input.horiz_speed_mps / 2.0f, 0.35f, 1.50f) * dt;
+            }
+            if (splashLoss > 0.0f) {
+                dirt_state_.chassis_snow_splash = std::max(0.0f, dirt_state_.chassis_snow_splash - splashLoss);
+                if (dirt_state_.chassis_snow_splash <= 0.005f) {
+                    dirt_state_.chassis_snow_splash = 0.0f;
+                    dirt_state_.chassis_snow_height_m = 0.0f;
+                }
+            }
+        }
+
+        // Layer B: Falling-snow dusting (accumulates even while parked in cold snowfall).
+        const float snowFall = std::clamp(input.snow_fall_rate, 0.0f, 1.0f);
+        if (airTempC <= 0.5f && snowFall > 0.001f && !hullInWater) {
+            dirt_state_.chassis_snow_fall_coat = std::clamp(
+                dirt_state_.chassis_snow_fall_coat + 0.14f * snowFall * dt,
+                0.0f,
+                1.0f
+            );
+        } else {
+            float fallLoss = 0.0f;
+            if (airTempC > 0.5f) {
+                fallLoss += (0.035f + 0.020f * airTempC) * dt;
+            }
+            if (rainWet > 0.01f) {
+                fallLoss += 0.22f * rainWet * dt;
+            }
+            if (hullInWater) {
+                fallLoss += 0.65f * std::clamp(bellySubM / 0.35f, 0.30f, 1.20f) * dt;
+            }
+            if (fallLoss > 0.0f) {
+                dirt_state_.chassis_snow_fall_coat = std::max(0.0f, dirt_state_.chassis_snow_fall_coat - fallLoss);
+            }
+        }
     }
     if (maxLocalWaterY > 1.20f) {
         dirt_state_.chassis_washed_local_y_m = std::max(dirt_state_.chassis_washed_local_y_m, maxLocalWaterY);

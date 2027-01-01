@@ -1,7 +1,9 @@
 #include "physics/PhysicsWorld.hpp"
 #include "physics/QuadWalkerController.hpp"
 #include "vehicle/VehicleSpec.hpp"
+#include "world/SnowAccumulationSystem.hpp"
 #include "world/TerrainData.hpp"
+#include "world/TireTrackSystem.hpp"
 
 #include <array>
 #include <cmath>
@@ -1538,6 +1540,711 @@ void testInvertedVCrouchUpperLegAndHipWetting() {
     }
 }
 
+void testSnowFootprintsAndFurrows() {
+    using offroad::world::SnowAccumulationConfig;
+    using offroad::world::SnowAccumulationSystem;
+
+    // 1. Shallow snow: discrete footprints leave untouched snow between steps.
+    {
+        SnowAccumulationConfig cfg{};
+        SnowAccumulationSystem snow(cfg);
+        snow.setUniformDepthForTest(0.10f, 0.0f);
+
+        snow.stampSnowFootprint(0.0f, 0.0f, 0.0f, -1.0f, 0.35f, 0.45f, 0.90f, 0.12f, true);
+        snow.stampSnowFootprint(0.0f, -1.8f, 0.0f, -1.0f, 0.35f, 0.45f, 0.90f, 0.12f, true);
+
+        const auto sA = snow.sampleAt(0.0f, 0.0f);
+        const auto sMid = snow.sampleAt(0.0f, -0.9f);
+        const auto sB = snow.sampleAt(0.0f, -1.8f);
+        CHECK(sA.cleared_factor > 0.35f);
+        CHECK(sA.compacted_ratio > 0.45f);
+        CHECK(sB.cleared_factor > 0.35f);
+        CHECK(sMid.cleared_factor == 0.0f);
+        CHECK(sMid.compacted_ratio == 0.0f);
+    }
+
+    // 2. Deep snow two-pass deepening: leading pass carves partial furrow (<= 0.65);
+    //    trailing pass deepens, compacts, and raises side berms up toward safe <= 0.88 ceiling.
+    {
+        SnowAccumulationConfig cfg{};
+        SnowAccumulationSystem snow(cfg);
+        snow.setUniformDepthForTest(0.50f, 0.0f);
+
+        // Pass 1 (leading leg over fresh snow) — repeat once to ensure no single-pass self-saturation.
+        snow.carveSnowFurrowSegment(0.0f, 0.0f, 0.0f, -2.0f, 0.35f, 0.85f, true, false);
+        snow.carveSnowFurrowSegment(0.0f, 0.0f, 0.0f, -2.0f, 0.35f, 0.85f, true, false);
+        const auto leadStart = snow.sampleAt(0.0f, -0.25f);
+        const auto leadMid = snow.sampleAt(0.0f, -1.0f);
+        const auto leadEnd = snow.sampleAt(0.0f, -1.9f);
+        const auto leadSide = snow.sampleAt(0.54f, -1.0f);
+        CHECK(leadStart.cleared_factor > 0.30f && leadStart.cleared_factor <= 0.65f);
+        CHECK(leadMid.cleared_factor > 0.30f && leadMid.cleared_factor <= 0.65f);
+        CHECK(leadEnd.cleared_factor > 0.30f && leadEnd.cleared_factor <= 0.65f);
+        CHECK(leadSide.berm_height_m > 0.004f);
+
+        // Pass 2 (trailing leg over disturbed furrow) deepens, compacts, and lifts side berm further.
+        snow.carveSnowFurrowSegment(0.0f, 0.0f, 0.0f, -2.0f, 0.35f, 0.85f, true, true);
+        const auto trailMid = snow.sampleAt(0.0f, -1.0f);
+        const auto trailSide = snow.sampleAt(0.54f, -1.0f);
+        std::cout << "[QuadWalker Snow2Pass] leadClear=" << leadMid.cleared_factor
+                  << " trailClear=" << trailMid.cleared_factor
+                  << " leadComp=" << leadMid.compacted_ratio
+                  << " trailComp=" << trailMid.compacted_ratio
+                  << " leadBerm=" << leadSide.berm_height_m
+                  << " trailBerm=" << trailSide.berm_height_m << "\n";
+        CHECK(trailMid.cleared_factor > leadMid.cleared_factor + 0.15f);
+        CHECK(trailMid.cleared_factor <= 0.88f);
+        CHECK(trailMid.compacted_ratio > leadMid.compacted_ratio + 0.15f);
+        CHECK(trailSide.berm_height_m > leadSide.berm_height_m);
+
+        // Trailing pass on untouched fresh snow still stays capped at leading depth (no 1-pass jump).
+        snow.carveSnowFurrowSegment(6.0f, 0.0f, 6.0f, -2.0f, 0.35f, 0.85f, true, true);
+        const auto freshTrail = snow.sampleAt(6.0f, -1.0f);
+        CHECK(freshTrail.cleared_factor <= 0.65f);
+
+        // Footprint two-pass check: leading <= 0.60, trailing <= 0.90.
+        snow.stampSnowFootprint(-6.0f, 0.0f, 0.0f, -1.0f, 0.35f, 0.45f, 0.95f, 0.10f, true, false);
+        const auto fpLead = snow.sampleAt(-6.0f, 0.0f);
+        snow.stampSnowFootprint(-6.0f, 0.0f, 0.0f, -1.0f, 0.35f, 0.45f, 0.95f, 0.10f, true, true);
+        const auto fpTrail = snow.sampleAt(-6.0f, 0.0f);
+        CHECK(fpLead.cleared_factor > 0.35f && fpLead.cleared_factor <= 0.62f);
+        CHECK(fpTrail.cleared_factor > fpLead.cleared_factor + 0.15f && fpTrail.cleared_factor <= 0.90f);
+    }
+
+    // 2b. Reverse-mode role swap in PhysicsWorld: RL/RR lead (<= 0.62) and FL/FR trail/deepen (> 0.65).
+    {
+        offroad::physics::PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        std::string err;
+        auto world = offroad::physics::PhysicsWorld::create(pCfg, err);
+        CHECK(world.has_value());
+        offroad::world::TerrainData terrain{};
+        terrain.config.sample_count_x = 65;
+        terrain.config.sample_count_z = 65;
+        terrain.config.cell_size = 2.0f;
+        terrain.config.origin_x = -64.0f;
+        terrain.config.origin_z = -64.0f;
+        terrain.heights.assign(
+            static_cast<std::size_t>(terrain.config.sample_count_x) *
+                static_cast<std::size_t>(terrain.config.sample_count_z),
+            0.0f
+        );
+        CHECK(world->createTerrainCollider(terrain, err));
+        const auto spec = offroad::vehicle::quadWalkerSpec();
+        offroad::physics::VehicleSuspensionConfig vCfg{};
+        vCfg.is_walker = true;
+        vCfg.chassis.mass_kg = spec.mass_kg;
+        vCfg.chassis.half_extents = spec.chassis_half_extents;
+        vCfg.chassis.center_offset_y = spec.chassis_center_offset_y;
+        vCfg.chassis.com_offset_y = spec.com_offset_y;
+        vCfg.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+        CHECK(world->createSuspendedVehicle(vCfg, err));
+
+        SnowAccumulationSystem snow{};
+        snow.configure(&terrain, nullptr);
+        snow.setUniformDepthForTest(0.85f, 0.0f);
+        world->setSnowAccumulationSystem(&snow);
+
+        world->setDriveTarget(-1.0f); // reverse: RL/RR lead (+Z), FL/FR trail!
+        for (int i = 0; i < 240; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        const auto pos = world->chassisPosition();
+        float maxClearedBehind = 0.0f;
+        for (float z = 0.0f; z <= pos[2] + 1.5f; z += 0.30f) {
+            for (float x : {-1.05f, 1.05f}) {
+                maxClearedBehind = std::max(maxClearedBehind, snow.sampleAt(x, z).cleared_factor);
+            }
+        }
+        CHECK(pos[2] > 1.5f);
+        CHECK(maxClearedBehind > 0.70f && maxClearedBehind <= 0.90f);
+    }
+
+    // 3. Stationary idle (< 0.005 m) and bare ground (<= 0.02 m) do not carve.
+    {
+        SnowAccumulationConfig cfg{};
+        SnowAccumulationSystem snow(cfg);
+        snow.setUniformDepthForTest(0.40f, 0.0f);
+        snow.carveSnowFurrowSegment(2.0f, 2.0f, 2.001f, 2.001f, 0.35f, 0.90f, true);
+        CHECK(snow.sampleAt(2.0f, 2.0f).cleared_factor == 0.0f);
+        CHECK(snow.sampleAt(2.0f, 2.0f).compacted_ratio == 0.0f);
+
+        snow.setUniformDepthForTest(0.015f, 0.0f);
+        snow.stampSnowFootprint(2.0f, 2.0f, 0.0f, -1.0f, 0.35f, 0.45f, 1.0f, 0.2f, true);
+        snow.carveSnowFurrowSegment(2.0f, 2.0f, 2.0f, 0.5f, 0.35f, 0.90f, true);
+        CHECK(snow.sampleAt(2.0f, 2.0f).cleared_factor == 0.0f);
+        CHECK(snow.sampleAt(2.0f, 1.2f).cleared_factor == 0.0f);
+    }
+
+    // 4. End-to-end PhysicsWorld walker walking in deep snow carves snow deformation.
+    {
+        offroad::physics::PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        std::string err;
+        auto world = offroad::physics::PhysicsWorld::create(pCfg, err);
+        CHECK(world.has_value());
+
+        offroad::world::TerrainData terrain{};
+        terrain.config.sample_count_x = 65;
+        terrain.config.sample_count_z = 65;
+        terrain.config.cell_size = 2.0f;
+        terrain.config.origin_x = -64.0f;
+        terrain.config.origin_z = -64.0f;
+        terrain.heights.assign(
+            static_cast<std::size_t>(terrain.config.sample_count_x) *
+                static_cast<std::size_t>(terrain.config.sample_count_z),
+            0.0f
+        );
+        CHECK(world->createTerrainCollider(terrain, err));
+
+        const auto spec = offroad::vehicle::quadWalkerSpec();
+        offroad::physics::VehicleSuspensionConfig vCfg{};
+        vCfg.is_walker = true;
+        vCfg.chassis.mass_kg = spec.mass_kg;
+        vCfg.chassis.half_extents = spec.chassis_half_extents;
+        vCfg.chassis.center_offset_y = spec.chassis_center_offset_y;
+        vCfg.chassis.com_offset_y = spec.com_offset_y;
+        vCfg.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+        CHECK(world->createSuspendedVehicle(vCfg, err));
+
+        SnowAccumulationSystem snow{};
+        snow.configure(&terrain, nullptr);
+        snow.setUniformDepthForTest(0.45f, 0.0f);
+        world->setSnowAccumulationSystem(&snow);
+
+        world->setDriveTarget(1.0f);
+        world->setSteeringTarget(0.0f);
+        for (int i = 0; i < 180; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        bool anyCleared = false;
+        for (const auto& b : snow.gpuBytes()) {
+            if (b > 20u) {
+                anyCleared = true;
+                break;
+            }
+        }
+        CHECK(anyCleared);
+    }
+}
+
+void testDeepSnowDragBellyRidgeAndDirtGate() {
+    using offroad::world::SnowAccumulationSystem;
+    using offroad::world::TerrainData;
+
+    auto makeFlatTerrain = []() {
+        TerrainData terrain{};
+        terrain.config.sample_count_x = 65;
+        terrain.config.sample_count_z = 65;
+        terrain.config.cell_size = 2.0f;
+        terrain.config.origin_x = -64.0f;
+        terrain.config.origin_z = -64.0f;
+        terrain.heights.assign(
+            static_cast<std::size_t>(terrain.config.sample_count_x) *
+                static_cast<std::size_t>(terrain.config.sample_count_z),
+            0.0f
+        );
+        return terrain;
+    };
+
+    auto runWalker = [&](float snowDepthM, bool preSoil, float& outSpeedMps, float& outPlowN, float& outBellyN, float& outDirtStart, float& outDirtEnd, float& outCenterCleared) {
+        offroad::physics::PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        std::string err;
+        auto world = offroad::physics::PhysicsWorld::create(pCfg, err);
+        CHECK(world.has_value());
+        const TerrainData terrain = makeFlatTerrain();
+        CHECK(world->createTerrainCollider(terrain, err));
+
+        const auto spec = offroad::vehicle::quadWalkerSpec();
+        offroad::physics::VehicleSuspensionConfig vCfg{};
+        vCfg.is_walker = true;
+        vCfg.chassis.mass_kg = spec.mass_kg;
+        vCfg.chassis.half_extents = spec.chassis_half_extents;
+        vCfg.chassis.center_offset_y = spec.chassis_center_offset_y;
+        vCfg.chassis.com_offset_y = spec.com_offset_y;
+        vCfg.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+        CHECK(world->createSuspendedVehicle(vCfg, err));
+
+        // Optional dry-land pre-soil so we verify dirt never climbs once entering deep snow.
+        if (preSoil) {
+            world->setDriveTarget(1.0f);
+            for (int i = 0; i < 120; ++i) {
+                CHECK(world->stepFixed(1.0f / 60.0f));
+            }
+            outDirtStart = world->walkerDiagnostics().dirt_state.legs[0][3].dirt;
+        }
+
+        SnowAccumulationSystem snow{};
+        snow.configure(&terrain, nullptr);
+        if (snowDepthM > 0.0f) {
+            snow.setUniformDepthForTest(snowDepthM, 0.0f);
+        }
+        world->setSnowAccumulationSystem(&snow);
+
+        offroad::world::TireTrackSystem tracks{};
+        world->setTireTrackSystem(&tracks);
+
+        world->setDriveTarget(1.0f);
+        world->setSteeringTarget(0.0f);
+        float maxPlow = 0.0f;
+        float maxBelly = 0.0f;
+        for (int i = 0; i < 240; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+            const auto tel = world->vehicleTelemetry();
+            maxPlow = std::max(maxPlow, tel.force_budget.plow_drag_n);
+            maxBelly = std::max(maxBelly, tel.force_budget.belly_drag_n);
+        }
+        const auto pos = world->chassisPosition();
+        const auto vel = world->chassisLinearVelocity();
+        outSpeedMps = std::hypot(vel[0], vel[2]);
+        outPlowN = maxPlow;
+        outBellyN = maxBelly;
+        outDirtEnd = world->walkerDiagnostics().dirt_state.legs[0][3].dirt;
+        outCenterCleared = snow.sampleAt(pos[0], pos[2]).cleared_factor;
+        // Deep snow must NOT stamp floating ribbed trackMask decals onto sloped trench walls.
+        if (snowDepthM > 0.15f) {
+            const auto pendingDecals = tracks.consumePendingSegments();
+            CHECK(pendingDecals.empty());
+            // Check front-leg trench clearing is deep yet capped <= 0.90 (clean compacted snow floor).
+            float maxLegCleared = 0.0f;
+            for (int gz = -6; gz <= 6; ++gz) {
+                for (int gx = -6; gx <= 6; ++gx) {
+                    const float c = snow.sampleAt(pos[0] + static_cast<float>(gx) * 0.35f, pos[2] + static_cast<float>(gz) * 0.35f).cleared_factor;
+                    maxLegCleared = std::max(maxLegCleared, c);
+                }
+            }
+            CHECK(maxLegCleared > 0.75f && maxLegCleared <= 0.93f);
+        }
+        CHECK(std::isfinite(outSpeedMps));
+        CHECK(std::isfinite(pos[1]));
+    };
+
+    // 1. Fresh 2.0 m snow: bogs down / stalls (v < 0.05 m/s) with high plow drag, zero dirt gain, zero trackMask decals.
+    float drySpeed = 0.0f, dryPlow = 0.0f, dryBelly = 0.0f, dryD0 = 0.0f, dryD1 = 0.0f, dryC = 0.0f;
+    float snowSpeed = 0.0f, snowPlow = 0.0f, snowBelly = 0.0f, snowD0 = 0.0f, snowD1 = 0.0f, snowC = 0.0f;
+    float modSpeed = 0.0f, modPlow = 0.0f, modBelly = 0.0f, modD0 = 0.0f, modD1 = 0.0f, modC = 0.0f;
+    runWalker(0.0f, false, drySpeed, dryPlow, dryBelly, dryD0, dryD1, dryC);
+    runWalker(0.8f, false, modSpeed, modPlow, modBelly, modD0, modD1, modC);
+    runWalker(2.0f, true, snowSpeed, snowPlow, snowBelly, snowD0, snowD1, snowC);
+
+    std::cout << "[QuadWalker Snow2m] dryV=" << drySpeed << "m/s mod0.8V=" << modSpeed
+              << "m/s stall2mV=" << snowSpeed << "m/s plow=" << snowPlow
+              << "N belly=" << snowBelly << "N dirt=" << snowD0 << "->" << snowD1
+              << " centerClear=" << snowC << "\n";
+
+    CHECK(drySpeed > 3.2f);
+    // Moderate 0.8 m snow traverses steadily (slower than dry ground).
+    CHECK(modSpeed > 0.8f && modSpeed < drySpeed * 0.75f);
+    // Fresh 2.0 m snow exceeds 1.20 m belly clearance -> bogs down and stalls!
+    CHECK(snowSpeed < 0.05f);
+    // Non-zero high leg plowing & belly resistance reported in F3 force_budget.
+    CHECK(snowPlow > 1000.0f);
+    CHECK(snowBelly > 1500.0f);
+    // Hull compresses the central snow ridge underneath the chassis.
+    CHECK(snowC > 0.30f);
+    // Walking purely in clean snow does NOT increase dirt accumulation.
+    CHECK(snowD1 <= snowD0 + 1.0e-4f);
+
+    // 2. Reversing out along the cleared trench behind the stalled walker works cleanly.
+    {
+        offroad::physics::PhysicsConfig pCfg{};
+        pCfg.start_paused = false;
+        std::string err;
+        auto world = offroad::physics::PhysicsWorld::create(pCfg, err);
+        CHECK(world.has_value());
+        const TerrainData terrain = makeFlatTerrain();
+        CHECK(world->createTerrainCollider(terrain, err));
+        const auto spec = offroad::vehicle::quadWalkerSpec();
+        offroad::physics::VehicleSuspensionConfig vCfg{};
+        vCfg.is_walker = true;
+        vCfg.chassis.mass_kg = spec.mass_kg;
+        vCfg.chassis.half_extents = spec.chassis_half_extents;
+        vCfg.chassis.center_offset_y = spec.chassis_center_offset_y;
+        vCfg.chassis.com_offset_y = spec.com_offset_y;
+        vCfg.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+        CHECK(world->createSuspendedVehicle(vCfg, err));
+
+        SnowAccumulationSystem snow{};
+        snow.configure(&terrain, nullptr);
+        snow.setUniformDepthForTest(2.0f, 0.0f);
+        world->setSnowAccumulationSystem(&snow);
+
+        // Push forward into fresh 2.0 m snow -> stalls near z=0 while clearing trench behind/underneath.
+        world->setDriveTarget(1.0f);
+        for (int i = 0; i < 120; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        const float zStalled = world->chassisPosition()[2];
+        const float vFwdStalled = std::hypot(world->chassisLinearVelocity()[0], world->chassisLinearVelocity()[2]);
+        CHECK(vFwdStalled < 0.05f);
+
+        // Reverse back into the cleared ~0.84 m trench -> moves cleanly backward (+Z)!
+        world->setDriveTarget(-1.0f);
+        for (int i = 0; i < 120; ++i) {
+            CHECK(world->stepFixed(1.0f / 60.0f));
+        }
+        const float zReversed = world->chassisPosition()[2];
+        std::cout << "[QuadWalker SnowRev] zStalled=" << zStalled << " zReversed=" << zReversed << "\n";
+        CHECK(zReversed > zStalled + 0.35f);
+    }
+
+    // 3. Smooth snow decal fade-out between 0.10 m and 0.22 m (monotonic attenuation, zero segments >= 0.22 m).
+    {
+        auto measureMaxDecalStrength = [&](float snowDepthM) -> float {
+            offroad::physics::PhysicsConfig pCfg{};
+            pCfg.start_paused = false;
+            std::string err;
+            auto world = offroad::physics::PhysicsWorld::create(pCfg, err);
+            CHECK(world.has_value());
+            const TerrainData terrain = makeFlatTerrain();
+            CHECK(world->createTerrainCollider(terrain, err));
+            const auto spec = offroad::vehicle::quadWalkerSpec();
+            offroad::physics::VehicleSuspensionConfig vCfg{};
+            vCfg.is_walker = true;
+            vCfg.chassis.mass_kg = spec.mass_kg;
+            vCfg.chassis.half_extents = spec.chassis_half_extents;
+            vCfg.chassis.center_offset_y = spec.chassis_center_offset_y;
+            vCfg.chassis.com_offset_y = spec.com_offset_y;
+            vCfg.chassis.initial_position = {0.0f, 0.05f, 0.0f};
+            CHECK(world->createSuspendedVehicle(vCfg, err));
+
+            SnowAccumulationSystem snow{};
+            snow.configure(&terrain, nullptr);
+            snow.setUniformDepthForTest(snowDepthM, 0.0f);
+            world->setSnowAccumulationSystem(&snow);
+            offroad::world::TireTrackSystem tracks{};
+            world->setTireTrackSystem(&tracks);
+
+            world->setDriveTarget(1.0f);
+            for (int i = 0; i < 120; ++i) {
+                CHECK(world->stepFixed(1.0f / 60.0f));
+            }
+            const auto segs = tracks.consumePendingSegments();
+            float maxComp = 0.0f;
+            for (const auto& s : segs) {
+                maxComp = std::max(maxComp, s.compaction_intensity);
+            }
+            return maxComp;
+        };
+
+        const float c10 = measureMaxDecalStrength(0.10f);
+        const float c14 = measureMaxDecalStrength(0.14f);
+        const float c16 = measureMaxDecalStrength(0.16f);
+        const float c19 = measureMaxDecalStrength(0.19f);
+        const float c25 = measureMaxDecalStrength(0.25f);
+        std::cout << "[QuadWalker DecalFade] d0.10=" << c10
+                  << " d0.14=" << c14
+                  << " d0.16=" << c16
+                  << " d0.19=" << c19
+                  << " d0.25=" << c25 << "\n";
+        CHECK(c10 > 0.70f);
+        CHECK(c14 > 0.40f && c14 < c10);
+        CHECK(c16 > 0.25f && c16 < c14);
+        CHECK(c19 > 0.05f && c19 < c16);
+        CHECK(c25 == 0.0f);
+    }
+}
+
+void testDynamicLegSnowBuildupAndShedding() {
+    using offroad::physics::QuadWalkerController;
+    using offroad::physics::QuadWalkerDirtInput;
+    using offroad::physics::QuadWalkerDirtState;
+    using offroad::physics::QuadWalkerGeometry;
+    const QuadWalkerGeometry geom{};
+    const float kneeLocalY = geom.ankle_to_sole_m - geom.foot_local_offsets[0][1];
+    const float hipLocalY = kneeLocalY - geom.lower_local_offsets[0][1];
+
+    // 1. Bare dry ground keeps leg_snow_pack == 0.
+    {
+        QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+        QuadWalkerDirtInput dryIn{};
+        dryIn.dt = 1.0f / 60.0f;
+        dryIn.air_temperature_c = -6.0f;
+        dryIn.horiz_speed_mps = 2.0f;
+        for (int i = 0; i < 120; ++i) {
+            ctrl.updateDirt(dryIn);
+        }
+        const auto& ds = ctrl.dirtState();
+        for (std::size_t li = 0; li < 4; ++li) {
+            CHECK(ds.leg_snow_pack[li] == 0.0f);
+            CHECK(ds.leg_snow_height_m[li] == 0.0f);
+        }
+    }
+
+    // 2. Deep snow wading (~0.85 m): accumulates > 0.5, leading legs >= trailing legs.
+    QuadWalkerController packedCtrl;
+    packedCtrl.reset(kIdentity);
+    {
+        QuadWalkerDirtInput wadeIn{};
+        wadeIn.dt = 1.0f / 60.0f;
+        wadeIn.air_temperature_c = -8.0f;
+        wadeIn.horiz_speed_mps = 1.2f;
+        wadeIn.snow_depth_m.fill(0.85f);
+        wadeIn.snow_leg_height_m.fill(0.85f);
+        wadeIn.leg_is_leading = {true, true, false, false};
+        wadeIn.travel_sign = 1.0f;
+        for (int i = 0; i < 120; ++i) { // 2.0 s wading forward
+            packedCtrl.updateDirt(wadeIn);
+        }
+        const auto& ds = packedCtrl.dirtState();
+        CHECK(ds.leg_snow_pack[0] >= 0.75f);
+        CHECK(ds.leg_snow_pack[1] >= 0.75f);
+        CHECK(ds.leg_snow_pack[0] >= ds.leg_snow_pack[2]);
+        CHECK(ds.leg_snow_height_m[0] >= 0.80f);
+        CHECK(ds.leg_snow_travel_sign[0] == 1.0f);
+    }
+
+    // 2b. Reversing inside a cleared trench in deep snow preserves height/pack and blends sign smoothly.
+    {
+        QuadWalkerController revCtrl = packedCtrl;
+        const float packBefore = revCtrl.dirtState().leg_snow_pack[0];
+        const float heightBefore = revCtrl.dirtState().leg_snow_height_m[0];
+        QuadWalkerDirtInput revIn{};
+        revIn.dt = 1.0f / 60.0f;
+        revIn.air_temperature_c = -8.0f;
+        revIn.horiz_speed_mps = 1.0f;
+        revIn.snow_depth_m.fill(0.85f);       // global snow is still deep!
+        revIn.snow_leg_height_m.fill(0.15f);  // lowered trench bottom
+        revIn.leg_is_leading = {false, false, true, true};
+        revIn.travel_sign = -1.0f;
+        for (int i = 0; i < 15; ++i) { // 0.25 s reversing: sign must NOT snap instantly to -1.0
+            revCtrl.updateDirt(revIn);
+        }
+        const auto& ds = revCtrl.dirtState();
+        CHECK(ds.leg_snow_pack[0] >= packBefore);
+        CHECK(ds.leg_snow_height_m[0] >= heightBefore);
+        CHECK(ds.leg_snow_travel_sign[0] < 1.0f && ds.leg_snow_travel_sign[0] > -0.95f);
+    }
+
+    // 3. Freezing idle air preserves packed snow.
+    {
+        const float before = packedCtrl.dirtState().leg_snow_pack[0];
+        QuadWalkerDirtInput idleCold{};
+        idleCold.dt = 1.0f / 60.0f;
+        idleCold.air_temperature_c = -8.0f;
+        idleCold.horiz_speed_mps = 0.0f;
+        for (int i = 0; i < 300; ++i) { // 5 s idle in sub-zero air
+            packedCtrl.updateDirt(idleCold);
+        }
+        CHECK(std::abs(packedCtrl.dirtState().leg_snow_pack[0] - before) < 1.0e-4f);
+    }
+
+    // 4. Walking on bare ground sheds packed snow gradually.
+    {
+        QuadWalkerController shedCtrl = packedCtrl;
+        const float before = shedCtrl.dirtState().leg_snow_pack[0];
+        QuadWalkerDirtInput bareWalk{};
+        bareWalk.dt = 1.0f / 60.0f;
+        bareWalk.air_temperature_c = -6.0f;
+        bareWalk.horiz_speed_mps = 2.5f;
+        for (int i = 0; i < 180; ++i) { // 3 s on dry bare ground
+            shedCtrl.updateDirt(bareWalk);
+        }
+        const float after = shedCtrl.dirtState().leg_snow_pack[0];
+        CHECK(after < before - 0.30f);
+    }
+
+    // 5. Lagoon water melts/washes packed snow off rapidly.
+    {
+        QuadWalkerController wetCtrl = packedCtrl;
+        QuadWalkerDirtInput waterIn{};
+        waterIn.dt = 1.0f / 60.0f;
+        waterIn.air_temperature_c = -2.0f;
+        waterIn.water_submersion_m.fill(0.45f);
+        for (int i = 0; i < 60; ++i) { // 1 s in water
+            wetCtrl.updateDirt(waterIn);
+        }
+        CHECK(wetCtrl.dirtState().leg_snow_pack[0] == 0.0f);
+        CHECK(wetCtrl.dirtState().leg_snow_height_m[0] == 0.0f);
+    }
+
+    // 6. Warm air (> 0 C) melts packed snow off.
+    {
+        QuadWalkerController warmCtrl = packedCtrl;
+        const float before = warmCtrl.dirtState().leg_snow_pack[0];
+        QuadWalkerDirtInput warmIn{};
+        warmIn.dt = 1.0f / 60.0f;
+        warmIn.air_temperature_c = 10.0f;
+        for (int i = 0; i < 180; ++i) { // 3 s at 10 C
+            warmCtrl.updateDirt(warmIn);
+        }
+        CHECK(warmCtrl.dirtState().leg_snow_pack[0] < before - 0.50f);
+    }
+
+    // 7. Crouch (X) in deep snow coats submerged hip & upper-leg region.
+    {
+        QuadWalkerController crouchCtrl;
+        crouchCtrl.reset(kIdentity);
+        const float upperSnowStart =
+            QuadWalkerController::computeBentLegUpperSubmersionStartYM(0.85f, 1.12f, 0.60f, geom);
+        QuadWalkerDirtInput crouchSnow{};
+        crouchSnow.dt = 1.0f / 60.0f;
+        crouchSnow.air_temperature_c = -8.0f;
+        crouchSnow.horiz_speed_mps = 0.0f;
+        crouchSnow.crouch_in_snow = true;
+        crouchSnow.snow_depth_m.fill(0.85f);
+        crouchSnow.snow_leg_height_m.fill(0.85f);
+        crouchSnow.snow_upper_start_y_m.fill(upperSnowStart);
+        for (int i = 0; i < 180; ++i) { // 3 s crouched in deep snow
+            crouchCtrl.updateDirt(crouchSnow);
+        }
+        const auto& ds = crouchCtrl.dirtState();
+        CHECK(ds.leg_snow_pack[0] > 0.45f);
+        CHECK(ds.leg_upper_snow_start_y_m[0] < hipLocalY);
+        CHECK(ds.leg_upper_snow_start_y_m[0] > kneeLocalY);
+        CHECK(ds.leg_snow_height_m[0] >= 0.80f);
+    }
+}
+
+void testChassisSnowSplashesAndDusting() {
+    using offroad::physics::QuadWalkerController;
+    using offroad::physics::QuadWalkerDirtInput;
+
+    // 1. Bare dry ground keeps chassis_snow_splash == 0.0 and fall_coat == 0.0.
+    {
+        QuadWalkerController ctrl;
+        ctrl.reset(kIdentity);
+        QuadWalkerDirtInput dryIn{};
+        dryIn.dt = 1.0f / 60.0f;
+        dryIn.air_temperature_c = -6.0f;
+        dryIn.horiz_speed_mps = 2.0f;
+        for (int i = 0; i < 120; ++i) {
+            ctrl.updateDirt(dryIn);
+        }
+        const auto& ds = ctrl.dirtState();
+        CHECK(ds.chassis_snow_splash == 0.0f);
+        CHECK(ds.chassis_snow_height_m == 0.0f);
+        CHECK(ds.chassis_snow_fall_coat == 0.0f);
+    }
+
+    // 2. Deep snow wading + belly plowing raises splash & height above belly level (~1.20 m).
+    QuadWalkerController plowCtrl;
+    plowCtrl.reset(kIdentity);
+    {
+        QuadWalkerDirtInput plowIn{};
+        plowIn.dt = 1.0f / 60.0f;
+        plowIn.air_temperature_c = -8.0f;
+        plowIn.horiz_speed_mps = 1.2f;
+        plowIn.snow_depth_m.fill(0.95f);
+        plowIn.chassis_global_snow_depth_m = 0.95f;
+        plowIn.chassis_snow_belly_depth_m = 0.35f;
+        plowIn.travel_sign = 1.0f;
+        for (int i = 0; i < 150; ++i) { // 2.5 s wading & belly plowing
+            plowCtrl.updateDirt(plowIn);
+        }
+        const auto& ds = plowCtrl.dirtState();
+        CHECK(ds.chassis_snow_splash > 0.65f);
+        CHECK(ds.chassis_snow_height_m > 1.55f);
+        CHECK(ds.chassis_snow_travel_sign == 1.0f);
+    }
+
+    // 3. Crouch (X) in deep snow accelerates lower-hull/skirt splash buildup.
+    {
+        QuadWalkerController crouchCtrl;
+        crouchCtrl.reset(kIdentity);
+        QuadWalkerDirtInput crouchIn{};
+        crouchIn.dt = 1.0f / 60.0f;
+        crouchIn.air_temperature_c = -8.0f;
+        crouchIn.horiz_speed_mps = 0.0f;
+        crouchIn.crouch_in_snow = true;
+        crouchIn.snow_depth_m.fill(0.85f);
+        crouchIn.chassis_global_snow_depth_m = 0.85f;
+        crouchIn.chassis_snow_belly_depth_m = 0.45f;
+        for (int i = 0; i < 120; ++i) { // 2 s crouched in deep snow
+            crouchCtrl.updateDirt(crouchIn);
+        }
+        CHECK(crouchCtrl.dirtState().chassis_snow_splash > 0.45f);
+        CHECK(crouchCtrl.dirtState().chassis_snow_height_m > 1.65f);
+    }
+
+    // 4. Falling-snow dusting builds up even while stationary on bare or snowy ground.
+    QuadWalkerController snowFallCtrl;
+    snowFallCtrl.reset(kIdentity);
+    {
+        QuadWalkerDirtInput fallIn{};
+        fallIn.dt = 1.0f / 60.0f;
+        fallIn.air_temperature_c = -6.0f;
+        fallIn.horiz_speed_mps = 0.0f;
+        fallIn.snow_fall_rate = 1.0f;
+        for (int i = 0; i < 180; ++i) { // 3 s stationary in heavy snowfall
+            snowFallCtrl.updateDirt(fallIn);
+        }
+        CHECK(snowFallCtrl.dirtState().chassis_snow_fall_coat > 0.35f);
+    }
+
+    // 5. Reversing inside a cleared trench in deep snow preserves splash/height & blends sign smoothly.
+    {
+        QuadWalkerController revCtrl = plowCtrl;
+        const float splashBefore = revCtrl.dirtState().chassis_snow_splash;
+        const float heightBefore = revCtrl.dirtState().chassis_snow_height_m;
+        QuadWalkerDirtInput revIn{};
+        revIn.dt = 1.0f / 60.0f;
+        revIn.air_temperature_c = -8.0f;
+        revIn.horiz_speed_mps = 1.0f;
+        revIn.snow_depth_m.fill(0.95f);
+        revIn.chassis_global_snow_depth_m = 0.95f;
+        revIn.chassis_snow_belly_depth_m = 0.0f; // cleared belly trench
+        revIn.travel_sign = -1.0f;
+        for (int i = 0; i < 15; ++i) { // 0.25 s reversing
+            revCtrl.updateDirt(revIn);
+        }
+        const auto& ds = revCtrl.dirtState();
+        CHECK(ds.chassis_snow_splash >= splashBefore);
+        CHECK(ds.chassis_snow_height_m >= heightBefore);
+        CHECK(ds.chassis_snow_travel_sign < 1.0f && ds.chassis_snow_travel_sign > -0.95f);
+    }
+
+    // 6. Freezing idle preserves; water melts rapidly; warm air melts; bare dry ground sheds slowly.
+    {
+        QuadWalkerController idleCtrl = plowCtrl;
+        idleCtrl.dirtState(); // sanity
+        const float beforeIdle = idleCtrl.dirtState().chassis_snow_splash;
+        QuadWalkerDirtInput idleCold{};
+        idleCold.dt = 1.0f / 60.0f;
+        idleCold.air_temperature_c = -8.0f;
+        idleCold.horiz_speed_mps = 0.0f;
+        for (int i = 0; i < 240; ++i) {
+            idleCtrl.updateDirt(idleCold);
+        }
+        CHECK(std::abs(idleCtrl.dirtState().chassis_snow_splash - beforeIdle) < 1.0e-4f);
+
+        QuadWalkerController waterCtrl = plowCtrl;
+        QuadWalkerDirtInput waterIn{};
+        waterIn.dt = 1.0f / 60.0f;
+        waterIn.air_temperature_c = -2.0f;
+        waterIn.chassis_belly_submersion_m = 0.40f;
+        for (int i = 0; i < 60; ++i) {
+            waterCtrl.updateDirt(waterIn);
+        }
+        CHECK(waterCtrl.dirtState().chassis_snow_splash == 0.0f);
+        CHECK(waterCtrl.dirtState().chassis_snow_height_m == 0.0f);
+
+        QuadWalkerController warmCtrl = plowCtrl;
+        const float beforeWarm = warmCtrl.dirtState().chassis_snow_splash;
+        QuadWalkerDirtInput warmIn{};
+        warmIn.dt = 1.0f / 60.0f;
+        warmIn.air_temperature_c = 10.0f;
+        for (int i = 0; i < 180; ++i) {
+            warmCtrl.updateDirt(warmIn);
+        }
+        CHECK(warmCtrl.dirtState().chassis_snow_splash < beforeWarm - 0.50f);
+
+        QuadWalkerController bareCtrl = plowCtrl;
+        const float beforeBare = bareCtrl.dirtState().chassis_snow_splash;
+        QuadWalkerDirtInput bareWalk{};
+        bareWalk.dt = 1.0f / 60.0f;
+        bareWalk.air_temperature_c = -6.0f;
+        bareWalk.horiz_speed_mps = 2.5f;
+        bareWalk.chassis_global_snow_depth_m = 0.0f;
+        for (int i = 0; i < 180; ++i) {
+            bareCtrl.updateDirt(bareWalk);
+        }
+        CHECK(bareCtrl.dirtState().chassis_snow_splash < beforeBare - 0.15f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1552,6 +2259,10 @@ int main() {
     testPerLegFreezeBreakoutAndBellyLock();
     testTiltedWaterlineChassisWetting();
     testInvertedVCrouchUpperLegAndHipWetting();
+    testSnowFootprintsAndFurrows();
+    testDeepSnowDragBellyRidgeAndDirtGate();
+    testDynamicLegSnowBuildupAndShedding();
+    testChassisSnowSplashesAndDusting();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

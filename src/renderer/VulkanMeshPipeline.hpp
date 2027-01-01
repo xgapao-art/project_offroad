@@ -51,9 +51,11 @@ struct SceneUniforms {
     float tree_frost_params[4]{0.0f, 0.0f, 0.0f, 0.0f}; // x=cold_frost_factor [0..1] (matches grass)
     float walker_leg_water[4][4]{}; // walker-only: x=live_sub_h_m, y=wet_h_m, z=exposed_wetness, w=rain_wetness
     float walker_leg_upper_water[4][4]{}; // walker-only: x=u_live_start_y, y=u_wet_start_y, z=u_exposed_wet, w=u_wash_start_y
+    float walker_leg_snow[4][4]{}; // walker-only: x=snow_pack, y=snow_h_m, z=u_snow_start_y_m, w=travel_sign
+    float walker_hull_snow[4]{};   // walker-only: x=splash, y=height_m, z=fall_coat, w=travel_sign
 };
 
-static_assert(sizeof(SceneUniforms) == 1120);
+static_assert(sizeof(SceneUniforms) == 1200);
 
 struct StaticMeshPushConstants {
     float model[16]{};
